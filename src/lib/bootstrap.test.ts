@@ -90,11 +90,34 @@ describe('loadBootstrap', () => {
     await expect(loadBootstrap(path)).rejects.toBeInstanceOf(BootstrapError);
   });
 
-  it('refuses invalid JSON and never echoes the file content', async () => {
-    const path = await write('{"security":{"password":"leak-me"');
+  it('refuses invalid JSON and never echoes the file content, not even in a cause', async () => {
+    // A YAML-style mistake: V8 quotes the start of the text in its parse error message.
+    const content = 'security:\n  password: leak-me-0123456789\nidentity: LC01\n';
+    const path = await write(content);
     const error = await loadBootstrap(path).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(BootstrapError);
-    expect(String(error)).not.toContain('leak-me');
+    expect((error as BootstrapError).cause).toBeUndefined();
+    expect((error as BootstrapError).message).toMatch(/is not valid JSON( \(at position \d+\))?$/);
+    const everything = JSON.stringify(error, Object.getOwnPropertyNames(error));
+    for (const fragment of ['leak-me', 'security', 'password', 'identity']) {
+      expect(everything).not.toContain(fragment);
+    }
+  });
+
+  it('never echoes a value from a schema error, whatever its type or field', async () => {
+    const path = await write({
+      ...valid,
+      identity: 'bad identity 7f3a9c',
+      csmsUrl: 'ws://user:pw-8d2e1b@csms.example.test/ocpp',
+      security: { profile: 2, password: 918273645546372 },
+    });
+    const error = await loadBootstrap(path).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(BootstrapError);
+    expect((error as BootstrapError).cause).toBeUndefined();
+    const everything = JSON.stringify(error, Object.getOwnPropertyNames(error));
+    for (const fragment of ['7f3a9c', 'pw-8d2e1b', '918273645546372']) {
+      expect(everything).not.toContain(fragment);
+    }
   });
 
   it('refuses a missing file', async () => {

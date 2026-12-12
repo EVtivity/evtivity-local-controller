@@ -69,7 +69,13 @@ export async function loadBootstrap(path: string): Promise<Bootstrap> {
   try {
     json = JSON.parse(text);
   } catch (err) {
-    throw new BootstrapError(`the bootstrap file ${path} is not valid JSON`, { cause: err });
+    // The parse error message quotes a snippet of the file, which holds credentials. Keep at
+    // most the position and never attach the original error as the cause.
+    if (!(err instanceof SyntaxError)) throw err;
+    const position = /position (\d+)/.exec(err.message)?.[1];
+    throw new BootstrapError(
+      `the bootstrap file ${path} is not valid JSON${position === undefined ? '' : ` (at position ${position})`}`,
+    );
   }
   const parsed = bootstrapSchema.safeParse(json);
   if (!parsed.success) {

@@ -48,10 +48,20 @@ export async function run(options: RunOptions): Promise<Bootstrap> {
   return bootstrap;
 }
 
-if (import.meta.main) {
-  const logger = createLogger();
-  run({ bootstrapPath: process.env[BOOTSTRAP_ENV], logger }).catch((err: unknown) => {
+/**
+ * Process entry: runs the LC and logs a startup failure once. Resolves with the exit code.
+ * Startup errors carry no file content (the bootstrap loader keeps secrets out of them).
+ */
+export async function main(env: NodeJS.ProcessEnv, logger: Logger): Promise<number> {
+  try {
+    await run({ bootstrapPath: env[BOOTSTRAP_ENV], logger });
+    return 0;
+  } catch (err) {
     logger.fatal({ err }, 'local controller failed to start');
-    process.exitCode = 1;
-  });
+    return 1;
+  }
+}
+
+if (import.meta.main) {
+  process.exitCode = await main(process.env, createLogger());
 }
