@@ -1,0 +1,110 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { BootstrapError, loadBootstrap } from './bootstrap.js';
+
+const valid = {
+  identity: 'LC01',
+  csmsUrl: 'wss://csms.example.test/ocpp',
+  csmsRootCaFile: 'ca.pem',
+  security: { profile: 2, password: 'commissioning-password' },
+  stationListen: { host: '0.0.0.0', port: 8443 },
+};
+
+let dir: string;
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'lc-bootstrap-'));
+  await writeFile(join(dir, 'ca.pem'), 'ca');
+});
+
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+async function write(content: unknown): Promise<string> {
+  const path = join(dir, 'bootstrap.json');
+  await writeFile(path, typeof content === 'string' ? content : JSON.stringify(content));
+  return path;
+}
+
+describe('loadBootstrap', () => {
+  it('loads a valid profile 2 file and resolves the CA path against its folder', async () => {
+    const bootstrap = await loadBootstrap(await write(valid));
+    expect(bootstrap.identity).toBe('LC01');
+    expect(bootstrap.csmsRootCaFile).toBe(join(dir, 'ca.pem'));
+    expect(bootstrap.security).toEqual({ profile: 2, password: 'commissioning-password' });
+  });
+
+  it('loads the committed fixture', async () => {
+    const path = join(import.meta.dirname, '../../test/fixtures/bootstrap/valid-profile2.json');
+    await expect(loadBootstrap(path)).resolves.toMatchObject({ identity: 'LC01' });
+  });
+
+  it('resolves profile 3 certificate and key paths', async () => {
+    const bootstrap = await loadBootstrap(
+      await write({
+        ...valid,
+        security: { profile: 3, clientCertificateFile: 'lc.crt', clientKeyFile: '/keys/lc.p8' },
+      }),
+    );
+    expect(bootstrap.security).toEqual({
+      profile: 3,
+      clientCertificateFile: join(dir, 'lc.crt'),
+      clientKeyFile: '/keys/lc.p8',
+    });
+  });
+
+  it('refuses a ws:// CSMS URL (TLS only, D8)', async () => {
+    const path = await write({ ...valid, csmsUrl: 'ws://csms.example.test/ocpp' });
+    await expect(loadBootstrap(path)).rejects.toThrow(/csmsUrl: must use wss:\/\//);
+  });
+
+  it('refuses a missing CA file', async () => {
+    const path = await write({ ...valid, csmsRootCaFile: 'missing.pem' });
+    await expect(loadBootstrap(path)).rejects.toThrow(/CSMS root CA file .* does not exist/);
+  });
+
+  it('refuses an empty CA file', async () => {
+    await writeFile(join(dir, 'empty.pem'), '');
+    const path = await write({ ...valid, csmsRootCaFile: 'empty.pem' });
+    await expect(loadBootstrap(path)).rejects.toThrow(/CSMS root CA file .* is empty/);
+  });
+
+  it('refuses security profile 1', async () => {
+    const path = await write({ ...valid, security: { profile: 1 } });
+    await expect(loadBootstrap(path)).rejects.toBeInstanceOf(BootstrapError);
+  });
+
+  it('refuses an identity outside identifierString', async () => {
+    const path = await write({ ...valid, identity: 'LC 01' });
+    await expect(loadBootstrap(path)).rejects.toThrow(/identity:/);
+  });
+
+  it('refuses unknown keys', async () => {
+    const path = await write({ ...valid, insecure: true });
+    await expect(loadBootstrap(path)).rejects.toBeInstanceOf(BootstrapError);
+  });
+
+  it('refuses invalid JSON and never echoes the file content', async () => {
+    const path = await write('{"security":{"password":"leak-me"');
+    const error = await loadBootstrap(path).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(BootstrapError);
+    expect(String(error)).not.toContain('leak-me');
+  });
+
+  it('refuses a missing file', async () => {
+    await expect(loadBootstrap(join(dir, 'none.json'))).rejects.toThrow(/cannot read/);
+  });
+
+  it('never puts the password in a validation error', async () => {
+    const path = await write({ ...valid, security: { profile: 2, password: 'x'.repeat(65) } });
+    const error = await loadBootstrap(path).catch((err: unknown) => err);
+    expect(String(error)).toContain('security.password');
+    expect(String(error)).not.toContain('x'.repeat(65));
+  });
+});

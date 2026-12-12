@@ -1,0 +1,20 @@
+# EVtivity Local Controller updater (plan 7.1, D7, F2). Skeleton: plan task 6.2 implements it.
+# The LC container never receives the container runtime socket; only this host service drives
+# Docker or Podman.
+[Unit]
+Description=EVtivity Local Controller updater
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/evtivity-lc/evtivity-lc-updater.sh
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
