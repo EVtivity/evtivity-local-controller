@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The base image rule (plan 19.3, 7.10, F18; the CSMS base image rule of 2026-12-12):
 #   1. the Dockerfile's Node image is pinned by digest (@sha256:<64 hex>);
-#   2. its Node major equals .nvmrc;
+#   2. its Node major equals .nvmrc, and its full version too when .nvmrc names one (CI then
+#      runs the Node the image runs);
 #   3. the pinned Node version is at least 14 days old, unless the nodejs.org dist index marks
 #      it `security: true` (an official security release is taken at once).
 # Prints one PASS or FAIL line per check; exit 1 on any failure.
@@ -43,12 +44,19 @@ else
   exit 1
 fi
 
-want_major=$(tr -d '[:space:]v' < "$nvmrc")
-want_major="${want_major%%.*}"
+want=$(tr -d '[:space:]v' < "$nvmrc")
+want_major="${want%%.*}"
 if [ "$major" = "$want_major" ]; then
   pass "node major $major equals .nvmrc"
 else
   fail "node major $major differs from .nvmrc ($want_major)"
+fi
+if [[ "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if [ "$version" = "$want" ]; then
+    pass "node $version equals .nvmrc"
+  else
+    fail "node $version differs from .nvmrc ($want)"
+  fi
 fi
 
 if [ -n "${NODE_DIST_INDEX:-}" ]; then

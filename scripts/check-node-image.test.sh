@@ -40,6 +40,10 @@ if NODE_DIST_INDEX="$tmp/index.json" CHECK_DATE=2026-12-12 NVMRC="$tmp/nvmrc" \
   fails=$((fails + 1))
 fi
 
+echo 26.15.0 > "$tmp/nvmrc"
+expect "full .nvmrc matches the image" pass "node:26.15.0-trixie-slim@sha256:$digest"
+expect "full .nvmrc differs from the image" fail "node:26.14.0-trixie-slim@sha256:$digest"
+
 if [ "$fails" -ne 0 ]; then
   echo "check-node-image tests: $fails failed"
   exit 1

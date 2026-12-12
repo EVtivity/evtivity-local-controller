@@ -24,7 +24,7 @@ Keep output small: `NO_COLOR=1 FORCE_COLOR=0`, `--silent=passed-only` for Vitest
 
 ## Toolchain
 
-- Node 26 (`engines` `^26.15.0`, `.nvmrc` 26, `engine-strict=true` in `.npmrc`).
+- Node 26 (`engines` `^26.15.0`, `.nvmrc` 26.15.0 (the image Node; a bare 26 let setup-node pick an older cached 26.x), `engine-strict=true` in `.npmrc`).
 - TypeScript 7.0.2 compiles and type checks. It ships no compiler API, so `typescript` in `package.json` is an npm alias of `@typescript/typescript6` for typescript-eslint, and `@typescript/native` is the alias of `typescript@7.0.2` that provides `tsc` (the TypeScript 7.0 release notes' side-by-side setup, plan F17).
 - `tsconfig.json`: ES2024, NodeNext, the CSMS strict flags (`strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noImplicitReturns`), `verbatimModuleSyntax`, explicit `rootDir` `src` and `types` `["node"]`, `skipLibCheck` false. `test/tsconfig.json` covers `test/`.
 - Every `.ts` and `.js` file starts with the BSL 1.1 header (`eslint --fix` adds it):
