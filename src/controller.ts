@@ -128,6 +128,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     handshakeTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
     pingIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'WebSocketPingInterval'),
     credentials,
+    ...(keys.lcClient === undefined ? {} : { lcClient: keys.lcClient }),
     createSession:
       o.createSession ??
       ((pair) =>

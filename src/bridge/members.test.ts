@@ -1,7 +1,9 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
+import type { WebSocket } from 'ws';
 import type { CsmsConnectOptions, CsmsConnectResult } from '../csms-link/connect.js';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger } from '../testing/fakes.js';
@@ -17,7 +19,11 @@ const request: AdmitRequest = {
   remoteAddress: '127.0.0.1',
 };
 
-function setup(result: CsmsConnectResult) {
+function setup(
+  result: CsmsConnectResult,
+  lcClient?: { cert: string; key: string },
+  cached: string[] = [],
+) {
   const written: [string, string][] = [];
   const states = new ConnectionStates(
     {
@@ -37,6 +43,15 @@ function setup(result: CsmsConnectResult) {
     states,
     handshakeTimeoutS: () => 30,
     pingIntervalS: () => 0,
+    ...(lcClient === undefined ? {} : { lcClient }),
+    credentials: {
+      newAttempt: () => 1,
+      accepted: (id: string) => {
+        cached.push(id);
+        return Promise.resolve(true);
+      },
+      rejected: () => Promise.resolve(),
+    },
     createSession: () => ({
       stop: () => undefined,
       callStation: () => Promise.reject(new Error('none')),
@@ -94,7 +109,7 @@ describe('member admission (LC.050, LC.051, LC.060)', () => {
     expect(attempts).toEqual([]);
   });
 
-  it('refuses a station with no Basic credentials until profile 3 relays exist', async () => {
+  it('refuses a station with no credentials to relay (401)', async () => {
     const { members } = setup({ ok: false, reason: 'unreachable', error: 'x' });
     expect(await members.admit({ ...request, credentials: {} })).toMatchObject({
       accept: false,
@@ -150,5 +165,73 @@ describe('member list (F15)', () => {
     await list.replace(['CS01', 'CS02']);
     expect(await list.replace(['CS02'])).toEqual(['CS01']);
     expect(new MemberList(store).list()).toEqual(['CS02']);
+  });
+});
+
+describe('profile 3 members (LC.081, LC.082)', () => {
+  const certRequest: AdmitRequest = {
+    ...request,
+    credentials: { certificate: { commonName: 'CS01', fingerprint256: 'AA' } },
+  };
+
+  it('LC.082 opens the CSMS socket for a certificate station with the LC client certificate', async () => {
+    const { members, attempts } = setup(
+      { ok: false, reason: 'unauthorized', status: 401 },
+      { cert: 'LC-CERT', key: 'LC-KEY' },
+    );
+    await members.admit(certRequest);
+    expect(attempts[0]?.auth).toEqual({ kind: 'certificate', cert: 'LC-CERT', key: 'LC-KEY' });
+    expect(attempts[0]?.identity).toBe('CS01');
+  });
+
+  it('prefers the certificate when a station sends a password too', async () => {
+    const { members, attempts } = setup(
+      { ok: false, reason: 'unauthorized', status: 401 },
+      { cert: 'C', key: 'K' },
+    );
+    await members.admit({
+      ...certRequest,
+      credentials: {
+        ...certRequest.credentials,
+        basic: { header: 'Basic x', username: 'CS01', password: 'p' },
+      },
+    });
+    expect(attempts[0]?.auth.kind).toBe('certificate');
+  });
+
+  it('refuses a certificate station (401) when the LC has no client certificate to relay it', async () => {
+    const { members, attempts } = setup({ ok: false, reason: 'unreachable', error: 'x' });
+    expect(await members.admit(certRequest)).toMatchObject({ accept: false, status: 401 });
+    expect(attempts).toEqual([]);
+  });
+});
+
+describe('what admission caches (LC.052, LC.055)', () => {
+  const open = (): CsmsConnectResult => ({
+    ok: true,
+    socket: new EventEmitter() as unknown as WebSocket,
+    protocol: 'ocpp2.1',
+    compressed: true,
+  });
+
+  it('caches the password of a profile 2 station the CSMS accepted', async () => {
+    const cached: string[] = [];
+    const { members } = setup(open(), undefined, cached);
+    expect(await members.admit(request)).toMatchObject({ accept: true });
+    expect(cached).toEqual(['CS01']);
+  });
+
+  it('caches no password for a certificate station that sends one too', async () => {
+    const cached: string[] = [];
+    const { members } = setup(open(), { cert: 'C', key: 'K' }, cached);
+    const both: AdmitRequest = {
+      ...request,
+      credentials: {
+        ...request.credentials,
+        certificate: { commonName: 'CS01', fingerprint256: 'AA' },
+      },
+    };
+    expect(await members.admit(both)).toMatchObject({ accept: true });
+    expect(cached).toEqual([]);
   });
 });

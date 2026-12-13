@@ -35,6 +35,8 @@ export interface MemberConnectionsOptions {
   createSession: SessionFactory;
   /** Opens the CSMS socket; injected so tests can count and steer attempts. */
   connect?: typeof connectCsms;
+  /** The LC client certificate: the CSMS side of every profile 3 member (LC.082). */
+  lcClient?: { cert: string; key: string; passphrase?: string };
   /** The credentials cache of profile 2 members (Task 2.5). */
   credentials?: CredentialsCacheHooks;
 }
@@ -116,7 +118,8 @@ export class MemberConnections implements MemberLinkGate {
     const auth = this.#authFor(request);
     if (auth === null) return { accept: false, status: 401, reason: 'no credentials to relay' };
     this.#o.states.move(stationId, 'pending_csms');
-    const basic = request.credentials.basic;
+    // A profile 3 station relays no password, so nothing is cached for it (LC.052 is profile 2).
+    const basic = auth.kind === 'basic' ? request.credentials.basic : undefined;
     const attempt = basic === undefined ? undefined : this.#o.credentials?.newAttempt();
     const connect = this.#o.connect ?? connectCsms;
     const result: CsmsConnectResult = await connect({
@@ -189,7 +192,23 @@ export class MemberConnections implements MemberLinkGate {
     };
   }
 
+  /**
+   * The credentials of the CSMS socket: for a station that presented a valid client certificate
+   * (profile 3, LC.081) the LC's own client certificate (LC.082), which the CSMS checks against
+   * its member list (LC.083); else the station's Basic header as presented (profile 2, LC.050).
+   * A certificate station behind an LC without a client certificate cannot be relayed.
+   */
   #authFor(request: AdmitRequest): CsmsAuth | null {
+    if (request.credentials.certificate !== undefined) {
+      const client = this.#o.lcClient;
+      if (client === undefined) return null;
+      return {
+        kind: 'certificate',
+        cert: client.cert,
+        key: client.key,
+        ...(client.passphrase === undefined ? {} : { passphrase: client.passphrase }),
+      };
+    }
     const basic = request.credentials.basic;
     if (basic !== undefined) return { kind: 'basic', header: basic.header };
     return null;

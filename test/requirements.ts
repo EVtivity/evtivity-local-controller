@@ -40,6 +40,9 @@ export const REQUIRED_IDS: readonly string[] = [
   'LC.053',
   'LC.054',
   'LC.055',
+  // Task 2.6: profile 3.
+  'LC.081',
+  'LC.082',
 ];
 
 /** A test name that starts with a requirement id, such as `LC.121 answers {} and queues`. */
