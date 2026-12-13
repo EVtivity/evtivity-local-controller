@@ -1,6 +1,5 @@
 # Store load test (plan task 2.9, 19.4): weekly and on demand, inside the image on Node 26.
-# Inert until task 2.9 adds test/load/store-load.test.ts and the test:load script: the job
-# stops with a notice while either is missing. The reference gateway run (F13) is a manual
+# The reference gateway run (F13) is a manual
 # release step for a stable release.
 name: Load
 
@@ -35,7 +34,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          target: build
+          target: loadtest
           load: true
           push: false
           tags: evtivity-local-controller:load

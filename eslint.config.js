@@ -25,6 +25,7 @@ export default defineConfig(
             'eslint.config.js',
             'vitest.config.ts',
             'vitest.integration.config.ts',
+            'vitest.load.config.ts',
           ],
         },
         tsconfigRootDir: import.meta.dirname,

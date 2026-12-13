@@ -15,7 +15,9 @@ npm run build         # tsc -p tsconfig.build.json to dist/
 npm run typecheck     # tsc 7.0.2 on src/ and test/
 npm run lint          # eslint . (typescript-eslint on @typescript/typescript6)
 npm run format:check  # prettier --check
-npm test              # vitest run (unit tests and the requirement list check)
+npm test              # vitest run (unit tests, source guards, the requirement list check)
+npm run test:integration -- test/integration/<file>.test.ts  # one integration file
+npm run test:load     # store load test (Task 2.9), run in the image: docker build --target loadtest
 npm run test:scripts  # shell tests of scripts/ and the updater skeleton
 npm run check:node-image  # base image rule
 ```

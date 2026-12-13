@@ -23,6 +23,15 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npx tsc -p tsconfig.build.json
 
+# The store load test of plan Task 2.9 runs here, on the image's Node 26 with the dev
+# dependencies: docker build --target loadtest, then `npm run test:load` in it (load.yml).
+FROM build AS loadtest
+# openssl generates the throwaway test PKI of the relay part; this stage never ships.
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+COPY vitest.config.ts vitest.load.config.ts ./
+COPY test ./test
+CMD ["npm", "run", "test:load"]
+
 FROM build AS prod-deps
 RUN npm prune --omit=dev --no-audit --no-fund --loglevel=error --ignore-scripts
 
