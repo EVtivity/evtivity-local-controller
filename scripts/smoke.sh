@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Image smoke test (plan 19.4). Starts the image read-only as the non-root user with the
 # fixture bootstrap file and checks it logs its startup line on the expected Node version.
-# Plan task 2.1 adds the native module check, task 2.3 the CSMS stub and one relayed
-# BootNotification.
+# It first runs the native module check of plan 7.10 (encrypted SQLite, argon2id).
+# Plan task 2.8 adds the CSMS stub and one relayed BootNotification.
 #
 # Usage: scripts/smoke.sh <image> [platform]
 set -euo pipefail
@@ -13,6 +13,12 @@ args=(--rm --read-only --tmpfs /tmp -e LC_BOOTSTRAP_FILE=/bootstrap/valid-profil
   -v "$root/test/fixtures/bootstrap:/bootstrap:ro")
 if [ -n "$platform" ]; then args+=(--platform "$platform"); fi
 
+native=$(docker run "${args[@]}" "$image" node dist/lib/native-check.js)
+if ! printf "%s" "$native" | grep -q '"nativeCheck":"PASS"'; then
+  echo "FAIL native module check"
+  printf "%s\n" "$native" | tail -5
+  exit 1
+fi
 user=$(docker run "${args[@]}" --entrypoint id "$image" -un)
 if [ "$user" != node ]; then
   echo "FAIL image runs as $user, expected node"

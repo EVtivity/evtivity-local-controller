@@ -1,0 +1,649 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import Database from 'better-sqlite3-multiple-ciphers';
+import type { Database as Db } from 'better-sqlite3-multiple-ciphers';
+import { systemScheduler, type Scheduler } from '../lib/scheduler.js';
+import { GroupCommit } from './group-commit.js';
+import {
+  StaleWriterError,
+  StoreError,
+  StoreKeyError,
+  StoreLockedError,
+  StoreSchemaError,
+} from './errors.js';
+import { CONNECTION_STATES, MIGRATIONS, SCHEMA_VERSION } from './schema.js';
+
+export type ConnectionStateName = (typeof CONNECTION_STATES)[number];
+
+/** Store key length in bytes: a 256-bit raw SQLCipher key (D9, docs/decisions.md LCD-03). */
+export const STORE_KEY_BYTES = 32;
+
+/** Group commit window of the FULL connection (plan 7.9). */
+export const FULL_COMMIT_WINDOW_MS = 50;
+/** Batch window of the NORMAL connection: readings and status, one transaction per second (7.9). */
+export const NORMAL_COMMIT_WINDOW_MS = 1000;
+
+export interface StoreCoreOptions {
+  /** Path of the SQLite file on the persistent volume. */
+  path: string;
+  /** The store key from the key store (Task 2.7); the file is always encrypted. */
+  key: Uint8Array;
+  scheduler?: Scheduler;
+  fullWindowMs?: number;
+  normalWindowMs?: number;
+}
+
+export interface FencedText {
+  version: number;
+  value: string | null;
+  updatedAt: number;
+}
+
+export interface CredentialRow {
+  stationId: string;
+  hash: string;
+  attemptId: string;
+  acceptedAt: number;
+}
+
+export interface QueuedMessage {
+  stationId: string;
+  seq: number;
+  action: string;
+  payload: string;
+  enqueuedAt: number;
+  attempts: number;
+  nextAttemptAt: number;
+}
+
+export interface StatusRow {
+  stationId: string;
+  evseId: number;
+  connectorId: number;
+  payload: string;
+  updatedAt: number;
+}
+
+export interface ReadingRow {
+  stationId: string;
+  evseId: number;
+  payload: string;
+  updatedAt: number;
+}
+
+export interface AuthCacheRow {
+  idToken: string;
+  idTokenInfo: string;
+  expiresAt: number | null;
+  updatedAt: number;
+}
+
+export interface InterceptedProfileRow {
+  stationId: string;
+  evseId: number;
+  purpose: string;
+  profileId: number;
+  profile: string;
+  receivedAt: number;
+}
+
+function isSqliteError(error: unknown, ...codes: string[]): boolean {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    codes.some((code) => (error as { code: string }).code.startsWith(code))
+  );
+}
+
+function applyKey(db: Db, key: Uint8Array): void {
+  if (key.length !== STORE_KEY_BYTES) {
+    throw new StoreError(`the store key must be ${String(STORE_KEY_BYTES)} bytes`);
+  }
+  // SQLCipher 4 compatible scheme of SQLite3 Multiple Ciphers, raw 256-bit key (no KDF on a
+  // passphrase: the key already comes from the key store).
+  db.pragma(`cipher='sqlcipher'`);
+  db.pragma('legacy=4');
+  db.pragma(`key="x'${Buffer.from(key).toString('hex')}'"`);
+}
+
+function openConnection(path: string, key: Uint8Array, synchronous: 'FULL' | 'NORMAL'): Db {
+  const db = new Database(path);
+  try {
+    applyKey(db, key);
+    try {
+      db.prepare('SELECT count(*) AS n FROM sqlite_master').get();
+    } catch (error) {
+      if (isSqliteError(error, 'SQLITE_NOTADB')) throw new StoreKeyError(path);
+      throw error;
+    }
+    db.pragma('busy_timeout = 5000');
+    db.pragma('journal_mode = WAL');
+    db.pragma(`synchronous = ${synchronous}`);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/**
+ * Holds an OS file lock for the life of the process: a lock database opened in EXCLUSIVE locking
+ * mode keeps its write lock after the first write, and the OS drops it when the process dies, so
+ * a crash leaves no stale lock. A second LC process gets SQLITE_BUSY and stops (10.3).
+ */
+function acquireProcessLock(path: string): Db {
+  const lock = new Database(`${path}.lock`);
+  try {
+    lock.pragma('busy_timeout = 0');
+    lock.pragma('locking_mode = EXCLUSIVE');
+    lock.exec('CREATE TABLE IF NOT EXISTS holder (pid INTEGER NOT NULL)');
+    lock.exec('BEGIN EXCLUSIVE');
+    lock.exec('DELETE FROM holder');
+    lock.prepare('INSERT INTO holder (pid) VALUES (?)').run(process.pid);
+    lock.exec('COMMIT');
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (isSqliteError(error, 'SQLITE_BUSY', 'SQLITE_LOCKED')) throw new StoreLockedError(path);
+    throw error;
+  }
+}
+
+/** Runs the pending migrations on `db`, each in one transaction. Returns the final version. */
+export function migrate(db: Db): number {
+  const current = db.pragma('user_version', { simple: true }) as number;
+  if (current > SCHEMA_VERSION) throw new StoreSchemaError(current, SCHEMA_VERSION);
+  for (const migration of MIGRATIONS) {
+    if (migration.version <= current) continue;
+    db.transaction(() => {
+      for (const statement of migration.statements) db.exec(statement);
+      db.pragma(`user_version = ${String(migration.version)}`);
+    })();
+  }
+  return db.pragma('user_version', { simple: true }) as number;
+}
+
+/**
+ * The store's synchronous core, run inside the store worker thread (plan 7.9). Two connections
+ * on one WAL file: FULL for what must survive a power loss once acknowledged (limit records,
+ * budget, offline queue, credentials, configuration, connection states, auth data, intercepted
+ * profiles), NORMAL for readings, status and the allocation log.
+ */
+export class StoreCore {
+  readonly #lock: Db;
+  readonly #full: Db;
+  readonly #normal: Db;
+  readonly #scheduler: Scheduler;
+  readonly #fullCommit: GroupCommit;
+  readonly #normalCommit: GroupCommit;
+  #closed = false;
+
+  private constructor(lock: Db, full: Db, normal: Db, options: StoreCoreOptions) {
+    this.#lock = lock;
+    this.#full = full;
+    this.#normal = normal;
+    this.#scheduler = options.scheduler ?? systemScheduler;
+    this.#fullCommit = new GroupCommit(
+      full,
+      this.#scheduler,
+      options.fullWindowMs ?? FULL_COMMIT_WINDOW_MS,
+    );
+    this.#normalCommit = new GroupCommit(
+      normal,
+      this.#scheduler,
+      options.normalWindowMs ?? NORMAL_COMMIT_WINDOW_MS,
+    );
+  }
+
+  static open(options: StoreCoreOptions): StoreCore {
+    if (options.path === ':memory:' || options.path === '') {
+      throw new StoreError('the store needs a file path on the persistent volume');
+    }
+    const lock = acquireProcessLock(options.path);
+    let full: Db | undefined;
+    let normal: Db | undefined;
+    try {
+      full = openConnection(options.path, options.key, 'FULL');
+      migrate(full);
+      normal = openConnection(options.path, options.key, 'NORMAL');
+      return new StoreCore(lock, full, normal, options);
+    } catch (error) {
+      normal?.close();
+      full?.close();
+      lock.close();
+      throw error;
+    }
+  }
+
+  #now(): number {
+    return this.#scheduler.now();
+  }
+
+  schemaVersion(): number {
+    return this.#full.pragma('user_version', { simple: true }) as number;
+  }
+
+  /** The `synchronous` value each connection reports (0 OFF, 1 NORMAL, 2 FULL, 3 EXTRA). */
+  synchronousSettings(): { full: number; normal: number } {
+    return {
+      full: this.#full.pragma('synchronous', { simple: true }) as number,
+      normal: this.#normal.pragma('synchronous', { simple: true }) as number,
+    };
+  }
+
+  journalModes(): { full: string; normal: string } {
+    return {
+      full: this.#full.pragma('journal_mode', { simple: true }) as string,
+      normal: this.#normal.pragma('journal_mode', { simple: true }) as string,
+    };
+  }
+
+  /** Commits both waiting batches now (shutdown, tests). */
+  flush(): void {
+    this.#fullCommit.flush();
+    this.#normalCommit.flush();
+  }
+
+  pendingWrites(): { full: number; normal: number } {
+    return { full: this.#fullCommit.pendingCount(), normal: this.#normalCommit.pendingCount() };
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#fullCommit.close();
+    this.#normalCommit.close();
+    this.#normal.close();
+    this.#full.close();
+    this.#lock.close();
+  }
+
+  // Configuration (device model values, member list, zone configuration): FULL.
+
+  getConfig(key: string): string | null {
+    const row = this.#full.prepare('SELECT value FROM config WHERE key = ?').get(key) as
+      { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  getAllConfig(): Record<string, string> {
+    const rows = this.#full.prepare('SELECT key, value FROM config').all() as {
+      key: string;
+      value: string;
+    }[];
+    return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  }
+
+  setConfig(entries: Record<string, string>): Promise<void> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) => {
+      const put = db.prepare(
+        'INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      );
+      for (const [key, value] of Object.entries(entries)) put.run(key, value, now);
+    });
+  }
+
+  // Zone records and budget: FULL, fenced by version (10.2). Read only by their state functions.
+
+  readZoneRecords(): FencedText {
+    const row = this.#full
+      .prepare('SELECT version, records, updated_at FROM zone_records WHERE id = 1')
+      .get() as { version: number; records: string; updated_at: number };
+    return { version: row.version, value: row.records, updatedAt: row.updated_at };
+  }
+
+  /** Writes the records when the stored version equals `expectedVersion`; returns the new one. */
+  writeZoneRecords(expectedVersion: number, records: string): Promise<number> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) =>
+      fencedWrite(db, 'zone_records', 'records', expectedVersion, records, now),
+    );
+  }
+
+  readBudgetRecord(): FencedText {
+    const row = this.#full
+      .prepare('SELECT version, record, updated_at FROM budget_record WHERE id = 1')
+      .get() as { version: number; record: string | null; updated_at: number };
+    return { version: row.version, value: row.record, updatedAt: row.updated_at };
+  }
+
+  writeBudgetRecord(expectedVersion: number, record: string): Promise<number> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) =>
+      fencedWrite(db, 'budget_record', 'record', expectedVersion, record, now),
+    );
+  }
+
+  // Credentials cache: salted hashes only (LC.053). FULL.
+
+  getCredential(stationId: string): CredentialRow | null {
+    const row = this.#full
+      .prepare(
+        'SELECT station_id, hash, attempt_id, accepted_at FROM credentials WHERE station_id = ?',
+      )
+      .get(stationId) as
+      { station_id: string; hash: string; attempt_id: string; accepted_at: number } | undefined;
+    return row === undefined
+      ? null
+      : {
+          stationId: row.station_id,
+          hash: row.hash,
+          attemptId: row.attempt_id,
+          acceptedAt: row.accepted_at,
+        };
+  }
+
+  putCredential(row: CredentialRow): Promise<void> {
+    return this.#fullCommit.submit((db) => {
+      db.prepare(
+        'INSERT INTO credentials (station_id, hash, attempt_id, accepted_at) VALUES (?, ?, ?, ?) ON CONFLICT (station_id) DO UPDATE SET hash = excluded.hash, attempt_id = excluded.attempt_id, accepted_at = excluded.accepted_at',
+      ).run(row.stationId, row.hash, row.attemptId, row.acceptedAt);
+    });
+  }
+
+  deleteCredential(stationId: string): Promise<boolean> {
+    return this.#fullCommit.submit(
+      (db) => db.prepare('DELETE FROM credentials WHERE station_id = ?').run(stationId).changes > 0,
+    );
+  }
+
+  /** Removes credentials last accepted before `cutoffMs` (LC.054); returns the station ids. */
+  deleteCredentialsAcceptedBefore(cutoffMs: number): Promise<string[]> {
+    return this.#fullCommit.submit((db) => {
+      const ids = (
+        db.prepare('SELECT station_id FROM credentials WHERE accepted_at < ?').all(cutoffMs) as {
+          station_id: string;
+        }[]
+      ).map((r) => r.station_id);
+      db.prepare('DELETE FROM credentials WHERE accepted_at < ?').run(cutoffMs);
+      return ids;
+    });
+  }
+
+  // Offline queue: FULL, ordered by seq per station (10.2).
+
+  enqueue(stationId: string, action: string, payload: string): Promise<number> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) => {
+      const { next } = db
+        .prepare('SELECT coalesce(max(seq), 0) + 1 AS next FROM offline_queue WHERE station_id = ?')
+        .get(stationId) as { next: number };
+      db.prepare(
+        'INSERT INTO offline_queue (station_id, seq, action, payload, enqueued_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(stationId, next, action, payload, now);
+      return next;
+    });
+  }
+
+  peekQueue(stationId: string, limit: number): QueuedMessage[] {
+    const rows = this.#full
+      .prepare(
+        'SELECT station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at FROM offline_queue WHERE station_id = ? ORDER BY seq LIMIT ?',
+      )
+      .all(stationId, limit) as {
+      station_id: string;
+      seq: number;
+      action: string;
+      payload: string;
+      enqueued_at: number;
+      attempts: number;
+      next_attempt_at: number;
+    }[];
+    return rows.map((r) => ({
+      stationId: r.station_id,
+      seq: r.seq,
+      action: r.action,
+      payload: r.payload,
+      enqueuedAt: r.enqueued_at,
+      attempts: r.attempts,
+      nextAttemptAt: r.next_attempt_at,
+    }));
+  }
+
+  markAttempt(stationId: string, seq: number, nextAttemptAt: number): Promise<void> {
+    return this.#fullCommit.submit((db) => {
+      db.prepare(
+        'UPDATE offline_queue SET attempts = attempts + 1, next_attempt_at = ? WHERE station_id = ? AND seq = ?',
+      ).run(nextAttemptAt, stationId, seq);
+    });
+  }
+
+  deleteQueued(stationId: string, seq: number): Promise<boolean> {
+    return this.#fullCommit.submit(
+      (db) =>
+        db.prepare('DELETE FROM offline_queue WHERE station_id = ? AND seq = ?').run(stationId, seq)
+          .changes > 0,
+    );
+  }
+
+  queueDepth(): number {
+    return (this.#full.prepare('SELECT count(*) AS n FROM offline_queue').get() as { n: number }).n;
+  }
+
+  // Latest status per EVSE and connector (LC.120): NORMAL.
+
+  putStatus(row: Omit<StatusRow, 'updatedAt'>): Promise<void> {
+    const now = this.#now();
+    return this.#normalCommit.submit((db) => {
+      db.prepare(
+        'INSERT INTO latest_status (station_id, evse_id, connector_id, payload, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (station_id, evse_id, connector_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at',
+      ).run(row.stationId, row.evseId, row.connectorId, row.payload, now);
+    });
+  }
+
+  listStatus(stationId: string): StatusRow[] {
+    return (
+      this.#normal
+        .prepare(
+          'SELECT station_id, evse_id, connector_id, payload, updated_at FROM latest_status WHERE station_id = ? ORDER BY evse_id, connector_id',
+        )
+        .all(stationId) as {
+        station_id: string;
+        evse_id: number;
+        connector_id: number;
+        payload: string;
+        updated_at: number;
+      }[]
+    ).map((r) => ({
+      stationId: r.station_id,
+      evseId: r.evse_id,
+      connectorId: r.connector_id,
+      payload: r.payload,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  // Latest reading per EVSE (7.9): NORMAL, overwritten.
+
+  putReading(row: Omit<ReadingRow, 'updatedAt'>): Promise<void> {
+    const now = this.#now();
+    return this.#normalCommit.submit((db) => {
+      db.prepare(
+        'INSERT INTO latest_reading (station_id, evse_id, payload, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (station_id, evse_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at',
+      ).run(row.stationId, row.evseId, row.payload, now);
+    });
+  }
+
+  listReadings(): ReadingRow[] {
+    return (
+      this.#normal
+        .prepare('SELECT station_id, evse_id, payload, updated_at FROM latest_reading')
+        .all() as { station_id: string; evse_id: number; payload: string; updated_at: number }[]
+    ).map((r) => ({
+      stationId: r.station_id,
+      evseId: r.evse_id,
+      payload: r.payload,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  // Allocation log (diagnostics, 7 days): NORMAL.
+
+  appendAllocationLog(payload: string): Promise<void> {
+    const now = this.#now();
+    return this.#normalCommit.submit((db) => {
+      db.prepare('INSERT INTO allocation_log (cycle_at, payload) VALUES (?, ?)').run(now, payload);
+    });
+  }
+
+  /** Deletes up to `batch` log rows older than `cutoffMs`; returns how many went. */
+  pruneAllocationLog(cutoffMs: number, batch = 1000): Promise<number> {
+    return this.#normalCommit.submit(
+      (db) =>
+        db
+          .prepare(
+            'DELETE FROM allocation_log WHERE id IN (SELECT id FROM allocation_log WHERE cycle_at < ? ORDER BY id LIMIT ?)',
+          )
+          .run(cutoffMs, batch).changes,
+    );
+  }
+
+  allocationLogSize(): number {
+    return (this.#normal.prepare('SELECT count(*) AS n FROM allocation_log').get() as { n: number })
+      .n;
+  }
+
+  // Authorization cache and local list (LC02): FULL.
+
+  putAuthCache(row: Omit<AuthCacheRow, 'updatedAt'>): Promise<void> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) => {
+      db.prepare(
+        'INSERT INTO auth_cache (id_token, id_token_info, expires_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (id_token) DO UPDATE SET id_token_info = excluded.id_token_info, expires_at = excluded.expires_at, updated_at = excluded.updated_at',
+      ).run(row.idToken, row.idTokenInfo, row.expiresAt, now);
+    });
+  }
+
+  getAuthCache(idToken: string): AuthCacheRow | null {
+    const row = this.#full
+      .prepare(
+        'SELECT id_token, id_token_info, expires_at, updated_at FROM auth_cache WHERE id_token = ?',
+      )
+      .get(idToken) as
+      | { id_token: string; id_token_info: string; expires_at: number | null; updated_at: number }
+      | undefined;
+    return row === undefined
+      ? null
+      : {
+          idToken: row.id_token,
+          idTokenInfo: row.id_token_info,
+          expiresAt: row.expires_at,
+          updatedAt: row.updated_at,
+        };
+  }
+
+  clearAuthCache(): Promise<void> {
+    return this.#fullCommit.submit((db) => {
+      db.prepare('DELETE FROM auth_cache').run();
+    });
+  }
+
+  /** Replaces or updates the local list and its version in one commit (LC02.FR.130). */
+  writeLocalList(
+    mode: 'Full' | 'Differential',
+    version: number,
+    entries: { idToken: string; idTokenInfo: string | null }[],
+  ): Promise<void> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) => {
+      if (mode === 'Full') db.prepare('DELETE FROM local_list').run();
+      const put = db.prepare(
+        'INSERT INTO local_list (id_token, id_token_info) VALUES (?, ?) ON CONFLICT (id_token) DO UPDATE SET id_token_info = excluded.id_token_info',
+      );
+      const remove = db.prepare('DELETE FROM local_list WHERE id_token = ?');
+      for (const entry of entries) {
+        if (entry.idTokenInfo === null) remove.run(entry.idToken);
+        else put.run(entry.idToken, entry.idTokenInfo);
+      }
+      db.prepare(
+        "INSERT INTO config (key, value, updated_at) VALUES ('LocalAuthListCtrlr.Version', ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+      ).run(String(version), now);
+    });
+  }
+
+  getLocalListEntry(idToken: string): string | null {
+    const row = this.#full
+      .prepare('SELECT id_token_info FROM local_list WHERE id_token = ?')
+      .get(idToken) as { id_token_info: string } | undefined;
+    return row?.id_token_info ?? null;
+  }
+
+  // Member connection states (10.2), written only through connectionTransition: FULL.
+
+  setConnectionState(stationId: string, state: ConnectionStateName): Promise<void> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) => {
+      db.prepare(
+        'INSERT INTO connections (station_id, state, updated_at) VALUES (?, ?, ?) ON CONFLICT (station_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at',
+      ).run(stationId, state, now);
+    });
+  }
+
+  connectionStates(): Record<string, ConnectionStateName> {
+    const rows = this.#full.prepare('SELECT station_id, state FROM connections').all() as {
+      station_id: string;
+      state: ConnectionStateName;
+    }[];
+    return Object.fromEntries(rows.map((r) => [r.station_id, r.state]));
+  }
+
+  // CSMS profiles for members, intercepted at the bridge (table 7.4, LC01.FR.030): FULL.
+
+  putInterceptedProfile(row: Omit<InterceptedProfileRow, 'receivedAt'>): Promise<void> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) => {
+      db.prepare(
+        'INSERT INTO intercepted_profiles (station_id, evse_id, purpose, profile_id, profile, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (station_id, evse_id, purpose, profile_id) DO UPDATE SET profile = excluded.profile, received_at = excluded.received_at',
+      ).run(row.stationId, row.evseId, row.purpose, row.profileId, row.profile, now);
+    });
+  }
+
+  listInterceptedProfiles(stationId: string): InterceptedProfileRow[] {
+    return (
+      this.#full
+        .prepare(
+          'SELECT station_id, evse_id, purpose, profile_id, profile, received_at FROM intercepted_profiles WHERE station_id = ? ORDER BY evse_id, purpose, profile_id',
+        )
+        .all(stationId) as {
+        station_id: string;
+        evse_id: number;
+        purpose: string;
+        profile_id: number;
+        profile: string;
+        received_at: number;
+      }[]
+    ).map((r) => ({
+      stationId: r.station_id,
+      evseId: r.evse_id,
+      purpose: r.purpose,
+      profileId: r.profile_id,
+      profile: r.profile,
+      receivedAt: r.received_at,
+    }));
+  }
+}
+
+function fencedWrite(
+  db: Db,
+  table: 'zone_records' | 'budget_record',
+  column: 'records' | 'record',
+  expectedVersion: number,
+  value: string,
+  now: number,
+): number {
+  const result = db
+    .prepare(
+      `UPDATE ${table} SET ${column} = ?, version = version + 1, updated_at = ? WHERE id = 1 AND version = ?`,
+    )
+    .run(value, now, expectedVersion);
+  if (result.changes === 0) {
+    const { version } = db.prepare(`SELECT version FROM ${table} WHERE id = 1`).get() as {
+      version: number;
+    };
+    throw new StaleWriterError(table, expectedVersion, version);
+  }
+  return expectedVersion + 1;
+}

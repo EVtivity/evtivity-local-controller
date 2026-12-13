@@ -31,12 +31,17 @@
     ]
   },
   "dependencies": {
+    "@evtivity/load-rules": "file:vendor/evtivity-load-rules-0.1.54-beta.1.tgz",
+    "@evtivity/ocpp-protocol": "file:vendor/evtivity-ocpp-protocol-0.1.54-beta.1.tgz",
+    "better-sqlite3-multiple-ciphers": "13.2.0",
     "pino": "10.4.0",
+    "ws": "8.23.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@types/node": "26.6.12",
+    "@types/ws": "8.18.2",
     "@typescript/native": "npm:typescript@7.0.2",
     "eslint": "10.17.0",
     "eslint-config-prettier": "10.2.0",

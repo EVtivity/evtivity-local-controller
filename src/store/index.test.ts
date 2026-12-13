@@ -1,36 +1,76 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { describe, expect, it } from 'vitest';
-import { NotImplementedError } from '../lib/not-implemented.js';
-import { MODULE, TASK, createStore } from './index.js';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  StaleWriterError,
+  StoreKeyError,
+  StoreLockedError,
+  openStore,
+  type Store,
+} from './index.js';
 
-describe('store stub', () => {
-  it('names plan task 2.1', () => {
-    expect(MODULE).toBe('store');
-    expect(TASK).toBe('2.1');
+let dir: string;
+let path: string;
+let key: Buffer;
+const stores: Store[] = [];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'lc-store-worker-'));
+  path = join(dir, 'lc.db');
+  key = randomBytes(32);
+});
+
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+async function open(k: Uint8Array = key): Promise<Store> {
+  const store = await openStore({ path, key: k, fullWindowMs: 5, normalWindowMs: 5 });
+  stores.push(store);
+  return store;
+}
+
+describe('the store in its worker thread', () => {
+  it('opens, migrates and reports both synchronous settings', async () => {
+    const store = await open();
+    expect(await store.schemaVersion()).toBe(1);
+    expect(await store.synchronousSettings()).toEqual({ full: 2, normal: 1 });
   });
 
-  it('fails loud on every operation until task 2.1', async () => {
-    const stub = createStore({ path: ':memory:' });
-    const calls: [string, () => unknown][] = [
-      ['open', () => stub.open()],
-      ['close', () => stub.close()],
-      ['schemaVersion', () => stub.schemaVersion()],
-    ];
-    expect(Object.keys(stub).sort()).toEqual(calls.map(([operation]) => operation).sort());
-    for (const [operation, call] of calls) {
-      const outcome = Promise.resolve().then(call);
-      await expect(outcome).rejects.toBeInstanceOf(NotImplementedError);
-      await expect(outcome).rejects.toMatchObject({ module: MODULE, task: TASK });
-      await expect(outcome).rejects.toThrow(`${MODULE}.${operation} is not implemented yet`);
-    }
+  it('answers a write after its group commit and the value reads back', async () => {
+    const store = await open();
+    expect(await store.enqueue('CS01', 'TransactionEvent', '{"a":1}')).toBe(1);
+    expect(await store.queueDepth()).toBe(1);
   });
 
-  it('rejects instead of throwing synchronously for async operations', () => {
-    const stub = createStore({ path: ':memory:' });
-    const result = stub.open();
-    expect(result).toBeInstanceOf(Promise);
-    return expect(result).rejects.toBeInstanceOf(NotImplementedError);
+  it('carries typed errors across the thread boundary', async () => {
+    const store = await open();
+    await store.writeZoneRecords(0, '[]');
+    await expect(store.writeZoneRecords(0, '[]')).rejects.toBeInstanceOf(StaleWriterError);
+  });
+
+  it('a second store on the same file is refused (10.3)', async () => {
+    await open();
+    await expect(openStore({ path, key })).rejects.toBeInstanceOf(StoreLockedError);
+  });
+
+  it('a wrong key fails to open', async () => {
+    const store = await open();
+    await store.close();
+    stores.length = 0;
+    await expect(openStore({ path, key: randomBytes(32) })).rejects.toBeInstanceOf(StoreKeyError);
+  });
+
+  it('rejects calls after close', async () => {
+    const store = await open();
+    await store.close();
+    stores.length = 0;
+    await expect(store.queueDepth()).rejects.toThrow(/stopped/);
   });
 });

@@ -30,13 +30,13 @@ Keep output small: `NO_COLOR=1 FORCE_COLOR=0`, `--silent=passed-only` for Vitest
 - Every `.ts` and `.js` file starts with the BSL 1.1 header (`eslint --fix` adds it):
   `// Copyright (c) 2026 EVtivity. All rights reserved.` and `// SPDX-License-Identifier: BUSL-1.1`.
 - Prettier: single quotes, trailing commas, 100 columns, 2 spaces.
-- Shared code comes from the CSMS as `@evtivity/ocpp-protocol` and `@evtivity/load-rules` on GitHub Packages (`.npmrc`, `NODE_AUTH_TOKEN`), pinned to exact versions, moved in their own commit with their tests. Never copy CSMS code into this repository.
+- Shared code comes from the CSMS as `@evtivity/ocpp-protocol` and `@evtivity/load-rules` on GitHub Packages (`.npmrc`, `NODE_AUTH_TOKEN`), pinned to exact versions, moved in their own commit with their tests. Never copy CSMS code into this repository. Until their first publish they install from the packed tarballs in `vendor/` (`file:` entries, docs/decisions.md LCD-01); switch to the published versions in one commit.
 
 ## Layout
 
 - `src/main.ts`: bootstrap file, startup line, wiring.
 - `src/<module>/`: one folder per module of plan 7.3 (`station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`), plus `ocpp16/` (7.8) and `lib/` (clock, `lc-` ids, logger, bootstrap). Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError` naming its plan task.
-- `test/`: integration, load and property tests, fixtures, the requirement list check (`requirements.ts`).
+- `test/`: integration, load and property tests, fixtures, the requirement list check (`requirements.ts`). `test/guards/`: the one-copy guard of the load rules (I2) and the state model guard (10.2).
 - `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host updater service, F2).
 - `scripts/`: `release.sh` and `release-version.sh` (refuse to run until a release is planned), `generate-changelog.sh`, `check-node-image.sh`, `check-commit-msg.sh`, `smoke.sh`, with their tests.
 - `docs/operators/`: what ships with the source for operators.
@@ -55,4 +55,4 @@ The LC controls charging power, station access and transaction data: almost ever
 
 ## Decisions
 
-Decide engineering choices by the plan's recommendations (sections 17 and 18) and record each choice in the plan or the commit body. Ask the owner only for real owner decisions, and list them in your report instead of asking yourself.
+Decide engineering choices by the plan's recommendations (sections 17 and 18) and record each choice in `docs/decisions.md` (this repository never changes the CSMS repos). Ask the owner only for real owner decisions, and list them in your report instead of asking yourself.

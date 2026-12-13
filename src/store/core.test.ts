@@ -1,0 +1,352 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Database from 'better-sqlite3-multiple-ciphers';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ManualScheduler } from '../lib/scheduler.js';
+import { StoreCore, migrate } from './core.js';
+import {
+  StaleWriterError,
+  StoreError,
+  StoreKeyError,
+  StoreLockedError,
+  StoreSchemaError,
+} from './errors.js';
+import { MIGRATIONS, SCHEMA_VERSION } from './schema.js';
+
+let dir: string;
+let path: string;
+let key: Buffer;
+let scheduler: ManualScheduler;
+const open: StoreCore[] = [];
+
+function openCore(overrides: { key?: Uint8Array } = {}): StoreCore {
+  const core = StoreCore.open({ path, key: overrides.key ?? key, scheduler });
+  open.push(core);
+  return core;
+}
+
+/** Lets settled promise callbacks run. */
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'lc-store-'));
+  path = join(dir, 'lc.db');
+  key = randomBytes(32);
+  scheduler = new ManualScheduler(1_000_000);
+});
+
+afterEach(() => {
+  for (const core of open.splice(0)) core.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('store schema and migrations', () => {
+  it('migrates an empty file to the current schema with every table of Task 2.1', () => {
+    const core = openCore();
+    expect(core.schemaVersion()).toBe(SCHEMA_VERSION);
+    core.close();
+    const raw = new Database(path);
+    raw.pragma(`cipher='sqlcipher'`);
+    raw.pragma('legacy=4');
+    raw.pragma(`key="x'${key.toString('hex')}'"`);
+    const tables = (
+      raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+    ).map((r) => r.name);
+    raw.close();
+    for (const table of [
+      'config',
+      'zone_records',
+      'budget_record',
+      'credentials',
+      'offline_queue',
+      'latest_status',
+      'auth_cache',
+      'local_list',
+      'connections',
+    ]) {
+      expect(tables).toContain(table);
+    }
+  });
+
+  it('a rerun of every migration statement is safe (idempotent DDL)', () => {
+    const db = new Database(':memory:');
+    expect(migrate(db)).toBe(SCHEMA_VERSION);
+    for (const migration of MIGRATIONS) for (const s of migration.statements) db.exec(s);
+    db.pragma('user_version = 0');
+    expect(migrate(db)).toBe(SCHEMA_VERSION);
+    expect((db.prepare('SELECT count(*) AS n FROM zone_records').get() as { n: number }).n).toBe(1);
+    db.close();
+  });
+
+  it('reopening a migrated store keeps its data and version', async () => {
+    const core = openCore();
+    const done = core.setConfig({ a: '1' });
+    core.flush();
+    await done;
+    core.close();
+    const again = openCore();
+    expect(again.schemaVersion()).toBe(SCHEMA_VERSION);
+    expect(again.getConfig('a')).toBe('1');
+  });
+
+  it('refuses a store whose schema is newer than this version', () => {
+    const db = new Database(':memory:');
+    db.pragma(`user_version = ${String(SCHEMA_VERSION + 1)}`);
+    expect(() => migrate(db)).toThrow(StoreSchemaError);
+    db.close();
+  });
+
+  it('refuses an in-memory store (the store must survive a restart)', () => {
+    expect(() => StoreCore.open({ path: ':memory:', key })).toThrow(StoreError);
+  });
+});
+
+describe('connections and durability settings (plan 7.9)', () => {
+  it('each connection reports its own synchronous value, both in WAL mode', () => {
+    const core = openCore();
+    expect(core.synchronousSettings()).toEqual({ full: 2, normal: 1 });
+    expect(core.journalModes()).toEqual({ full: 'wal', normal: 'wal' });
+  });
+});
+
+describe('encryption at rest (D9)', () => {
+  it('the file on disk carries no plaintext SQLite header or value', async () => {
+    const core = openCore();
+    const done = core.setConfig({ marker: 'plaintext-marker-6e1f' });
+    core.flush();
+    await done;
+    core.close();
+    const bytes = Buffer.concat(
+      ['', '-wal'].map((suffix) => {
+        try {
+          return readFileSync(`${path}${suffix}`);
+        } catch {
+          return Buffer.alloc(0);
+        }
+      }),
+    );
+    expect(bytes.subarray(0, 16).toString('latin1')).not.toBe('SQLite format 3\u0000');
+    expect(bytes.includes('plaintext-marker-6e1f')).toBe(false);
+  });
+
+  it('another key does not open the file', () => {
+    openCore().close();
+    open.length = 0;
+    expect(() => openCore({ key: randomBytes(32) })).toThrow(StoreKeyError);
+  });
+
+  it('refuses a key of the wrong length', () => {
+    expect(() => openCore({ key: randomBytes(16) })).toThrow(/32 bytes/);
+  });
+});
+
+describe('two processes on one store (10.3)', () => {
+  it('a second open of the same store is refused while the first holds it', () => {
+    openCore();
+    expect(() => StoreCore.open({ path, key, scheduler })).toThrow(StoreLockedError);
+  });
+
+  it('the lock goes with the holder', () => {
+    openCore().close();
+    open.length = 0;
+    expect(() => openCore()).not.toThrow();
+  });
+});
+
+describe('the record fence (10.2)', () => {
+  it('advances the version on each accepted write', async () => {
+    const core = openCore();
+    const first = core.writeZoneRecords(0, '[1]');
+    core.flush();
+    expect(await first).toBe(1);
+    const second = core.writeZoneRecords(1, '[2]');
+    core.flush();
+    expect(await second).toBe(2);
+    expect(core.readZoneRecords()).toMatchObject({ version: 2, value: '[2]' });
+  });
+
+  it('refuses a stale writer and keeps the newer records', async () => {
+    const core = openCore();
+    const a = core.writeZoneRecords(0, '["a"]');
+    const b = core.writeZoneRecords(0, '["b"]');
+    core.flush();
+    expect(await a).toBe(1);
+    await expect(b).rejects.toBeInstanceOf(StaleWriterError);
+    expect(core.readZoneRecords()).toMatchObject({ version: 1, value: '["a"]' });
+  });
+
+  it('fences the budget record the same way', async () => {
+    const core = openCore();
+    expect(core.readBudgetRecord()).toMatchObject({ version: 0, value: null });
+    const a = core.writeBudgetRecord(0, '{"kw":50}');
+    const b = core.writeBudgetRecord(0, '{"kw":80}');
+    core.flush();
+    await a;
+    await expect(b).rejects.toThrow(
+      /stale writer refused on budget_record: expected version 0, stored 1/,
+    );
+    expect(core.readBudgetRecord().value).toBe('{"kw":50}');
+  });
+});
+
+describe('group commit on the FULL connection (plan 7.9)', () => {
+  it('answers its waiters only after the commit, within the 50 ms window', async () => {
+    const core = openCore();
+    let answered = false;
+    const write = core.enqueue('CS01', 'TransactionEvent', '{}').then((seq) => {
+      answered = true;
+      return seq;
+    });
+    scheduler.advance(49);
+    await settle();
+    expect(answered).toBe(false);
+    expect(core.pendingWrites().full).toBe(1);
+    // Not visible to a reader before the commit.
+    expect(core.queueDepth()).toBe(0);
+    scheduler.advance(1);
+    await settle();
+    expect(answered).toBe(true);
+    expect(await write).toBe(1);
+    expect(core.queueDepth()).toBe(1);
+  });
+
+  it('commits a batch in one transaction and keeps per-station order', async () => {
+    const core = openCore();
+    const seqs = Promise.all([
+      core.enqueue('CS01', 'TransactionEvent', '{"seqNo":0}'),
+      core.enqueue('CS02', 'TransactionEvent', '{"seqNo":0}'),
+      core.enqueue('CS01', 'TransactionEvent', '{"seqNo":1}'),
+    ]);
+    scheduler.advance(50);
+    expect(await seqs).toEqual([1, 1, 2]);
+    expect(core.peekQueue('CS01', 10).map((m) => m.payload)).toEqual([
+      '{"seqNo":0}',
+      '{"seqNo":1}',
+    ]);
+  });
+
+  it('batches NORMAL writes once per second', async () => {
+    const core = openCore();
+    const write = core.putStatus({ stationId: 'CS01', evseId: 1, connectorId: 1, payload: '{}' });
+    scheduler.advance(999);
+    await settle();
+    expect(core.listStatus('CS01')).toEqual([]);
+    scheduler.advance(1);
+    await write;
+    expect(core.listStatus('CS01')).toHaveLength(1);
+  });
+});
+
+describe('store tables', () => {
+  async function commit<T>(core: StoreCore, write: Promise<T>): Promise<T> {
+    core.flush();
+    return write;
+  }
+
+  it('credentials: put, replace, expire by acceptance time, delete', async () => {
+    const core = openCore();
+    await commit(
+      core,
+      core.putCredential({ stationId: 'CS01', hash: 'h1', attemptId: 'a1', acceptedAt: 10 }),
+    );
+    await commit(
+      core,
+      core.putCredential({ stationId: 'CS02', hash: 'h2', attemptId: 'a2', acceptedAt: 50 }),
+    );
+    await commit(
+      core,
+      core.putCredential({ stationId: 'CS01', hash: 'h3', attemptId: 'a3', acceptedAt: 20 }),
+    );
+    expect(core.getCredential('CS01')).toEqual({
+      stationId: 'CS01',
+      hash: 'h3',
+      attemptId: 'a3',
+      acceptedAt: 20,
+    });
+    expect(await commit(core, core.deleteCredentialsAcceptedBefore(30))).toEqual(['CS01']);
+    expect(core.getCredential('CS01')).toBeNull();
+    expect(await commit(core, core.deleteCredential('CS02'))).toBe(true);
+    expect(await commit(core, core.deleteCredential('CS02'))).toBe(false);
+  });
+
+  it('offline queue: attempts and delete', async () => {
+    const core = openCore();
+    await commit(core, core.enqueue('CS01', 'NotifyEvent', '{}'));
+    await commit(core, core.markAttempt('CS01', 1, 5000));
+    expect(core.peekQueue('CS01', 1)[0]).toMatchObject({ attempts: 1, nextAttemptAt: 5000 });
+    expect(await commit(core, core.deleteQueued('CS01', 1))).toBe(true);
+    expect(core.queueDepth()).toBe(0);
+  });
+
+  it('readings and allocation log: overwrite per EVSE, prune in batches', async () => {
+    const core = openCore();
+    await commit(core, core.putReading({ stationId: 'CS01', evseId: 1, payload: '{"w":1}' }));
+    await commit(core, core.putReading({ stationId: 'CS01', evseId: 1, payload: '{"w":2}' }));
+    expect(core.listReadings()).toHaveLength(1);
+    expect(core.listReadings()[0]?.payload).toBe('{"w":2}');
+    for (let i = 0; i < 5; i++) await commit(core, core.appendAllocationLog('{}'));
+    scheduler.advance(10_000);
+    await commit(core, core.appendAllocationLog('{}'));
+    expect(await commit(core, core.pruneAllocationLog(scheduler.now() - 1, 3))).toBe(3);
+    expect(await commit(core, core.pruneAllocationLog(scheduler.now() - 1, 3))).toBe(2);
+    expect(core.allocationLogSize()).toBe(1);
+  });
+
+  it('auth cache, local list with its version, connection states, intercepted profiles', async () => {
+    const core = openCore();
+    await commit(
+      core,
+      core.putAuthCache({
+        idToken: 'ISO14443:AA',
+        idTokenInfo: '{"status":"Accepted"}',
+        expiresAt: 99,
+      }),
+    );
+    expect(core.getAuthCache('ISO14443:AA')).toMatchObject({ expiresAt: 99 });
+    await commit(core, core.clearAuthCache());
+    expect(core.getAuthCache('ISO14443:AA')).toBeNull();
+
+    await commit(
+      core,
+      core.writeLocalList('Full', 3, [
+        { idToken: 'A', idTokenInfo: '{}' },
+        { idToken: 'B', idTokenInfo: '{}' },
+      ]),
+    );
+    await commit(
+      core,
+      core.writeLocalList('Differential', 4, [{ idToken: 'A', idTokenInfo: null }]),
+    );
+    expect(core.getLocalListEntry('A')).toBeNull();
+    expect(core.getLocalListEntry('B')).toBe('{}');
+    expect(core.getConfig('LocalAuthListCtrlr.Version')).toBe('4');
+
+    await commit(core, core.setConnectionState('CS01', 'bridged'));
+    expect(core.connectionStates()).toEqual({ CS01: 'bridged' });
+
+    await commit(
+      core,
+      core.putInterceptedProfile({
+        stationId: 'CS01',
+        evseId: 1,
+        purpose: 'TxProfile',
+        profileId: 7,
+        profile: '{}',
+      }),
+    );
+    expect(core.listInterceptedProfiles('CS01')).toHaveLength(1);
+    expect(core.getAllConfig()).toMatchObject({ 'LocalAuthListCtrlr.Version': '4' });
+  });
+
+  it('refuses an unknown connection state at the schema', async () => {
+    const core = openCore();
+    const write = core.setConnectionState('CS01', 'open' as never);
+    core.flush();
+    await expect(write).rejects.toThrow(/CHECK constraint/);
+  });
+});
