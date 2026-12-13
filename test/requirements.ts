@@ -7,9 +7,22 @@ import { join } from 'node:path';
 /**
  * Local Controller requirements of the whitepaper (LC.0xx, LC01, LC02, LC03) that must each
  * have a named test (plan section 13). Each task adds the ids it implements here in the same
- * change; the list is empty until the first implementation task (2.1).
+ * change.
  */
-export const REQUIRED_IDS: readonly string[] = [];
+export const REQUIRED_IDS: readonly string[] = [
+  // Task 2.2: device model and own boot flow.
+  'LC.011',
+  'LC.012',
+  'LC.014',
+  'LC.015',
+  'LC.016',
+  'LC01.FR.010',
+  'LC02.FR.010',
+  'LC02.FR.020',
+  'LC02.FR.100',
+  'LC02.FR.110',
+  'LC03.FR.030',
+];
 
 /** A test name that starts with a requirement id, such as `LC.121 answers {} and queues`. */
 const TEST_TITLE =
