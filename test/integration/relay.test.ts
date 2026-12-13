@@ -327,6 +327,37 @@ describe('the bridge between real connections (LC.040, LC02)', () => {
   });
 });
 
+describe('profile 2 credentials cache through real connections (LC.051, LC.052)', () => {
+  it('LC.052 caches a salted hash of the password the CSMS accepted', async () => {
+    await start();
+    expect((await station('CS01')).ok).toBe(true);
+    const row = await waitForValue(
+      () => lc?.controller.store.getCredential('CS01') ?? Promise.resolve(null),
+      'the cached credentials',
+    );
+    expect(row.hash.startsWith('$argon2id$')).toBe(true);
+    expect(row.hash).not.toContain(PASSWORD);
+  });
+
+  it('LC.051 refuses the station and drops its cached credentials when the CSMS refuses them', async () => {
+    await start();
+    expect((await station('CS01')).ok).toBe(true);
+    await waitForValue(
+      () => lc?.controller.store.getCredential('CS01') ?? Promise.resolve(null),
+      'the cached credentials',
+    );
+    expect(await station('CS01', { password: 'changed-at-the-csms' })).toMatchObject({
+      ok: false,
+      status: 401,
+    });
+    const gone = await waitForValue(
+      async () => ((await lc?.controller.store.getCredential('CS01')) === null ? true : null),
+      'the credentials to go',
+    );
+    expect(gone).toBe(true);
+  });
+});
+
 describe('LC.015 through the real connections', () => {
   it('LC.015 a Rejected own boot closes the member connections and refuses new ones until a boot that is not Rejected', async () => {
     await start();

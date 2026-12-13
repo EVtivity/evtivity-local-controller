@@ -61,7 +61,7 @@ describe('member admission (LC.050, LC.051, LC.060)', () => {
     });
   });
 
-  it('refuses the station with 401 when the CSMS refuses its credentials, and records the states', async () => {
+  it('LC.051 refuses the station (401) when the CSMS refuses its credentials, and records the states', async () => {
     const { members, written } = setup({ ok: false, reason: 'unauthorized', status: 401 });
     expect(await members.admit(request)).toMatchObject({ accept: false, status: 401 });
     expect(written).toEqual([

@@ -1,24 +1,21 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { maskStationCredentials } from '@evtivity/ocpp-protocol/secret-config';
 import { pino, type DestinationStream, type Logger } from 'pino';
 
 export type { Logger };
 
 /**
- * Paths whose values are replaced before a log line is written. A stopgap until the shared
- * `maskStationCredentials` rule of `@evtivity/ocpp-protocol` is published (plan 7.7, 11):
- * the LC then masks credentials with the CSMS rule and this list goes away.
+ * HTTP authorization headers, which the shared masking rule does not cover, plus passphrase
+ * fields. Everything else is masked by the CSMS's `maskStationCredentials` rule (plan 7.7, 11):
+ * credential names at any depth, configuration key and value pairs, URL passwords.
  */
 export const REDACTED_PATHS = [
-  'password',
-  'passphrase',
   'authorization',
-  'basicAuthPassword',
-  '*.password',
-  '*.passphrase',
+  'passphrase',
   '*.authorization',
-  '*.basicAuthPassword',
+  '*.passphrase',
   'headers.authorization',
   'req.headers.authorization',
 ];
@@ -30,6 +27,14 @@ export function createLogger(
     name: 'evtivity-local-controller',
     level: options.level ?? process.env['LOG_LEVEL'] ?? 'info',
     redact: { paths: REDACTED_PATHS, censor: '[redacted]' },
+    formatters: {
+      // Errors go to pino's error serializer whole; LC errors carry no credential (bootstrap).
+      log: (object: Record<string, unknown>) => {
+        const { err, ...rest } = object;
+        const masked = maskStationCredentials(rest);
+        return err === undefined ? masked : { ...masked, err };
+      },
+    },
   };
   return options.destination === undefined ? pino(config) : pino(config, options.destination);
 }

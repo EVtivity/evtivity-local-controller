@@ -22,6 +22,24 @@ export const REQUIRED_IDS: readonly string[] = [
   'LC02.FR.100',
   'LC02.FR.110',
   'LC03.FR.030',
+  // Task 2.3: station server and CSMS link.
+  'LC.020',
+  'LC.022',
+  'LC.050',
+  'LC.060',
+  // Task 2.4: bridge.
+  'LC.030',
+  'LC.040',
+  'LC01.FR.030',
+  'LC02.FR.030',
+  'LC03.FR.010',
+  'LC03.FR.020',
+  // Task 2.5: profile 2 and the credentials cache.
+  'LC.051',
+  'LC.052',
+  'LC.053',
+  'LC.054',
+  'LC.055',
 ];
 
 /** A test name that starts with a requirement id, such as `LC.121 answers {} and queues`. */

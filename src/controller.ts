@@ -10,6 +10,7 @@ import {
   parseMemberList,
   type SessionFactory,
 } from './bridge/index.js';
+import { CredentialsCache } from './credentials-cache/index.js';
 import { OwnConnection, type CsmsAuth } from './csms-link/index.js';
 import { DeviceModel } from './device-model/index.js';
 import type { Bootstrap } from './lib/bootstrap.js';
@@ -88,7 +89,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     { queueDepth: () => queueDepth },
     store,
   );
+  let stopped = false;
   const refreshDepth = (): void => {
+    if (stopped) return;
     store.queueDepth().then(
       (n) => {
         queueDepth = n;
@@ -102,6 +105,20 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const clock = new CsmsClock(scheduler);
   const memberList = new MemberList(deviceModel);
   const states = new ConnectionStates(store, logger);
+  const credentials = new CredentialsCache({
+    store,
+    clock: scheduler,
+    lifetimeS: () => deviceModel.integer('LocalController', 'CredentialsCacheLifeTime'),
+    logger,
+  });
+  const purgeCredentials = (): void => {
+    if (stopped) return;
+    credentials.purgeExpired().catch((err: unknown) => {
+      logger.error({ err }, 'credentials purge failed');
+    });
+    scheduler.after(60_000, purgeCredentials);
+  };
+  scheduler.after(60_000, purgeCredentials);
   const members = new MemberConnections({
     csmsBaseUrl: bootstrap.csmsUrl,
     csmsCa: keys.csmsCa,
@@ -110,6 +127,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     states,
     handshakeTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
     pingIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'WebSocketPingInterval'),
+    credentials,
     createSession:
       o.createSession ??
       ((pair) =>
@@ -219,6 +237,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     own,
     bootFlow,
     async stop() {
+      stopped = true;
       bootFlow.stop();
       own.disconnect('stopping');
       members.closeAll('local controller stopping');

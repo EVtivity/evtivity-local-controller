@@ -44,4 +44,20 @@ describe('createLogger', () => {
     expect(text).not.toContain('Basic abc');
     expect(text).toContain('[redacted]');
   });
+
+  it('masks with the shared CSMS rule at any depth, in URLs and in configuration pairs', () => {
+    const { lines, stream } = capture();
+    createLogger({ destination: stream }).info(
+      {
+        a: { b: { c: { password: 'deep-secret' } } },
+        url: 'wss://CS01:url-secret@csms.test/ocpp',
+        setting: { key: 'AuthorizationKey', value: 'config-secret' },
+      },
+      'masked',
+    );
+    const text = lines.join('');
+    for (const secret of ['deep-secret', 'url-secret', 'config-secret']) {
+      expect(text).not.toContain(secret);
+    }
+  });
 });

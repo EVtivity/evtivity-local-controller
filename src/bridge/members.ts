@@ -35,6 +35,15 @@ export interface MemberConnectionsOptions {
   createSession: SessionFactory;
   /** Opens the CSMS socket; injected so tests can count and steer attempts. */
   connect?: typeof connectCsms;
+  /** The credentials cache of profile 2 members (Task 2.5). */
+  credentials?: CredentialsCacheHooks;
+}
+
+/** What member admission tells the credentials cache (LC.051, LC.052, LC.055). */
+export interface CredentialsCacheHooks {
+  newAttempt(): number;
+  accepted(stationId: string, password: string, attempt: number): Promise<boolean>;
+  rejected(stationId: string, attempt: number): Promise<void>;
 }
 
 interface Live {
@@ -107,6 +116,8 @@ export class MemberConnections implements MemberLinkGate {
     const auth = this.#authFor(request);
     if (auth === null) return { accept: false, status: 401, reason: 'no credentials to relay' };
     this.#o.states.move(stationId, 'pending_csms');
+    const basic = request.credentials.basic;
+    const attempt = basic === undefined ? undefined : this.#o.credentials?.newAttempt();
     const connect = this.#o.connect ?? connectCsms;
     const result: CsmsConnectResult = await connect({
       baseUrl: this.#o.csmsBaseUrl,
@@ -118,6 +129,12 @@ export class MemberConnections implements MemberLinkGate {
     });
     if (!result.ok) {
       this.#o.states.move(stationId, 'closed');
+      if (result.reason === 'unauthorized' && attempt !== undefined) {
+        // LC.051: refused credentials leave the cache too, and stay out (P5).
+        this.#o.credentials?.rejected(stationId, attempt).catch((err: unknown) => {
+          this.#o.logger.error({ err, stationId }, 'cached credentials not removed');
+        });
+      }
       this.#o.logger.info(
         { stationId, reason: result.reason },
         'CSMS did not open the member connection',
@@ -136,6 +153,12 @@ export class MemberConnections implements MemberLinkGate {
       return { accept: false, status: 503, reason: 'CSMS unreachable' };
     }
     const csms = result.socket;
+    if (basic !== undefined && attempt !== undefined) {
+      // LC.052, LC.055: only what this station presented and the CSMS accepted is cached.
+      this.#o.credentials?.accepted(stationId, basic.password, attempt).catch((err: unknown) => {
+        this.#o.logger.error({ err, stationId }, 'station credentials not cached');
+      });
+    }
     const early: Buffer[] = [];
     const buffer = (data: Buffer): void => {
       early.push(data);
