@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Image smoke test (plan 19.4). Starts the image read-only as the non-root user with the
-# fixture bootstrap file and checks it logs its startup line on the expected Node version.
-# It first runs the native module check of plan 7.10 (encrypted SQLite, argon2id).
-# Plan task 2.8 adds the CSMS stub and one relayed BootNotification.
+# fixture bootstrap file: the native module check of plan 7.10 (encrypted SQLite, argon2id),
+# the non-root user, then test/smoke/image-smoke.ts (needs Node 26 and npm ci on the host).
 #
 # Usage: scripts/smoke.sh <image> [platform]
 set -euo pipefail
@@ -24,14 +23,6 @@ if [ "$user" != node ]; then
   echo "FAIL image runs as $user, expected node"
   exit 1
 fi
-out=$(docker run "${args[@]}" "$image")
-if ! printf '%s' "$out" | grep -q '"msg":"local controller starting"'; then
-  echo "FAIL no startup line"
-  printf '%s\n' "$out" | tail -5
-  exit 1
-fi
-if ! printf '%s' "$out" | grep -q '"node":"v26\.'; then
-  echo "FAIL the image does not run Node 26"
-  exit 1
-fi
-echo "PASS ${platform:-native} image starts read-only as node on Node 26"
+# Boot against a CSMS stub with one station, relay, health and a clean stop (test/smoke).
+cd "$root"
+node --import tsx test/smoke/image-smoke.ts "$image" "$platform"

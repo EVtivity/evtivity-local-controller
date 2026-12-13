@@ -71,6 +71,7 @@ async function startProcess(): Promise<number> {
       keyFile: pki.encryptedKeyFile(pki.lcServerKey, PASSPHRASE, 'srv'),
     },
     storeFile: join(dir, 'lc.db'),
+    healthPort: await freePort(),
     keys: {
       provider: 'file',
       passphraseFile: join(dir, 'passphrase'),

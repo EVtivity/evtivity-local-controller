@@ -11,10 +11,11 @@ import {
   type SessionFactory,
 } from './bridge/index.js';
 import { CredentialsCache } from './credentials-cache/index.js';
-import { OwnConnection, type CsmsAuth } from './csms-link/index.js';
+import { CLOSE_GRACE_MS, OwnConnection, type CsmsAuth } from './csms-link/index.js';
 import { DeviceModel } from './device-model/index.js';
 import type { Bootstrap } from './lib/bootstrap.js';
 import { CsmsClock } from './lib/csms-clock.js';
+import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
 import { systemScheduler, type Scheduler } from './lib/scheduler.js';
 import { OwnBootFlow, createOwnHandlers } from './own-handlers/index.js';
@@ -47,6 +48,7 @@ export interface ControllerOptions {
 
 export interface Controller {
   stationPort: number;
+  healthPort: number;
   store: Store;
   deviceModel: DeviceModel;
   members: MemberConnections;
@@ -226,11 +228,17 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     logger,
   });
   const stationPort = await stationServer.start();
+  let stationListening = true;
+  const health = await startHealthServer(bootstrap.healthPort, () => ({
+    ownBoot: bootFlow.state(),
+    stationServer: stationListening,
+  }));
   own.connect();
   logger.info({ stationPort, members: memberList.list().length }, 'local controller running');
 
   return {
     stationPort,
+    healthPort: health.port,
     store,
     deviceModel,
     members,
@@ -242,7 +250,11 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       bootFlow.stop();
       own.disconnect('stopping');
       members.closeAll('local controller stopping');
+      // Pairs end before the store closes, so their last states are written (CLOSE_GRACE_MS).
+      await members.drained(CLOSE_GRACE_MS + 500);
+      stationListening = false;
       await stationServer.stop();
+      await health.stop();
       await store.close();
     },
   };

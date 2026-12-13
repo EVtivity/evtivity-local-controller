@@ -17,7 +17,7 @@ import type { Logger } from '../lib/logger.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { HandlerResult, OwnLink } from '../own-handlers/index.js';
 import { connectCsms, type CsmsAuth } from './connect.js';
-import { keepalive } from './keepalive.js';
+import { closeSocket, keepalive } from './keepalive.js';
 
 /** Reconnect backoff of the own connection: doubling from 2 s to 5 min, with jitter (plan 10.3). */
 export const BACKOFF_MIN_MS = 2_000;
@@ -89,7 +89,7 @@ export class OwnConnection implements OwnLink {
     this.#generation++;
     this.#retry?.cancel();
     this.#retry = undefined;
-    this.#socket?.close(1000, reason.slice(0, 120));
+    if (this.#socket !== undefined) closeSocket(this.#socket, this.#o.scheduler, 1000, reason);
   }
 
   call(action: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {

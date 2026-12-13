@@ -47,6 +47,7 @@ function bootstrap(
     stationListen: { host: '127.0.0.1', port: 8443, path: '/ocpp' },
     stationTls: { certificateFile: pki.files.lcServerCert, keyFile: serverKey },
     storeFile: join(dir, 'lc.db'),
+    healthPort: 8081,
     keys: {
       provider: 'file',
       passphraseFile: passphraseFile ?? join(dir, 'passphrase'),

@@ -3,7 +3,7 @@
 
 import type { WebSocket } from 'ws';
 import { connectCsms, type CsmsAuth, type CsmsConnectResult } from '../csms-link/connect.js';
-import { keepalive } from '../csms-link/keepalive.js';
+import { closeSocket, keepalive } from '../csms-link/keepalive.js';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler } from '../lib/scheduler.js';
 import type { MemberLinkGate } from '../own-handlers/index.js';
@@ -78,20 +78,36 @@ export class MemberConnections implements MemberLinkGate {
 
   closeAll(reason: string): void {
     for (const live of [...this.#live.values()]) {
-      live.pair?.csms.close(1000, reason.slice(0, 120));
+      if (live.pair !== undefined) closeSocket(live.pair.csms, this.#o.scheduler, 1000, reason);
     }
   }
 
   /** Closes both sockets of one member (it left the member list). */
   disconnect(stationId: string, reason: string): void {
     const live = this.#live.get(stationId);
-    live?.pair?.station.close(1000, reason.slice(0, 120));
-    live?.pair?.csms.close(1000, reason.slice(0, 120));
+    if (live?.pair === undefined) return;
+    closeSocket(live.pair.station, this.#o.scheduler, 1000, reason);
+    closeSocket(live.pair.csms, this.#o.scheduler, 1000, reason);
   }
 
   /** The bridge of a connected member, for the LC's own calls to it (LC.040). */
   session(stationId: string): BridgeSession | undefined {
     return this.#live.get(stationId)?.session;
+  }
+
+  /** Resolves once no member pair is live, or after `timeoutMs` (shutdown). */
+  drained(timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      const started = this.#o.scheduler.now();
+      const check = (): void => {
+        if (this.#live.size === 0 || this.#o.scheduler.now() - started >= timeoutMs) {
+          resolve();
+          return;
+        }
+        this.#o.scheduler.after(20, check);
+      };
+      check();
+    });
   }
 
   connected(): string[] {
@@ -109,8 +125,10 @@ export class MemberConnections implements MemberLinkGate {
     const existing = this.#live.get(stationId);
     if (existing !== undefined) {
       // A station that connects again replaces its old pair (it rebooted or lost the socket).
-      existing.pair?.station.close(1000, 'replaced by a new connection');
-      existing.pair?.csms.close(1000, 'replaced by a new connection');
+      if (existing.pair !== undefined) {
+        closeSocket(existing.pair.station, this.#o.scheduler, 1000, 'replaced by a new connection');
+        closeSocket(existing.pair.csms, this.#o.scheduler, 1000, 'replaced by a new connection');
+      }
       existing.stop();
       this.#live.delete(stationId);
       if (this.#o.states.get(stationId) !== 'closed') this.#o.states.move(stationId, 'closed');
@@ -176,14 +194,14 @@ export class MemberConnections implements MemberLinkGate {
       accept: true,
       protocol: result.protocol,
       onAbandon: () => {
-        csms.close(1000, 'station left');
+        closeSocket(csms, this.#o.scheduler, 1000, 'station left');
         this.#o.states.move(stationId, 'closed');
       },
       onOpen: (station) => {
         csms.off('message', buffer);
         csms.off('close', onEarlyClose);
         if (csmsClosedEarly) {
-          station.close(CSMS_GONE_CLOSE, 'CSMS connection closed');
+          closeSocket(station, this.#o.scheduler, CSMS_GONE_CLOSE, 'CSMS connection closed');
           this.#o.states.move(stationId, 'closed');
           return;
         }
@@ -239,12 +257,12 @@ export class MemberConnections implements MemberLinkGate {
     };
     // LC.022: the station gone closes its CSMS socket.
     station.once('close', () => {
-      csms.close(1000, 'station connection closed');
+      closeSocket(csms, this.#o.scheduler, 1000, 'station connection closed');
       end();
     });
     // Online only (Phase 2): the CSMS socket gone closes the station, which reconnects ([P4] 6.3).
     csms.once('close', () => {
-      station.close(CSMS_GONE_CLOSE, 'CSMS connection closed');
+      closeSocket(station, this.#o.scheduler, CSMS_GONE_CLOSE, 'CSMS connection closed');
       end();
     });
   }

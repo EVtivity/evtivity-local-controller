@@ -54,6 +54,7 @@ describe('loadBootstrap', () => {
       keyFile: '/keys/lc-server.p8',
     });
     expect(bootstrap.storeFile).toBe('/data/lc.db');
+    expect(bootstrap.healthPort).toBe(8081);
   });
 
   it('refuses a station-facing URL that is not wss:// (D8)', async () => {

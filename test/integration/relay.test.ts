@@ -6,6 +6,7 @@
 // the member list DataTransfer and LC.015.
 
 import { rmSync } from 'node:fs';
+import { StoreCore } from '../../src/store/index.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CsmsStub, acceptingCsms, waitFor, waitForValue } from '../../src/testing/csms-stub.js';
 import { startTestController, type TestController } from '../../src/testing/controller.js';
@@ -355,6 +356,40 @@ describe('profile 2 credentials cache through real connections (LC.051, LC.052)'
       'the credentials to go',
     );
     expect(gone).toBe(true);
+  });
+});
+
+describe('the health endpoint of a running controller (Task 2.8)', () => {
+  it('reports healthy once the own boot is accepted, on loopback only', async () => {
+    await start();
+    const url = `http://127.0.0.1:${String(lc?.controller.healthPort)}/healthz`;
+    await waitForValue(
+      async () => ((await fetch(url)).status === 200 ? true : null),
+      'a healthy LC',
+    );
+    expect(await (await fetch(url)).json()).toEqual({
+      healthy: true,
+      ownBoot: 'accepted',
+      stationServer: true,
+    });
+  });
+});
+
+describe('a clean stop (Task 2.8)', () => {
+  it('ends the member pairs before the store closes, so their last state is stored', async () => {
+    const current = await start();
+    const cs = await station('CS01');
+    expect(cs.ok).toBe(true);
+    await stub.waitForConnection('CS01');
+    await current.stopKeepingStore();
+    lc = undefined;
+    const core = StoreCore.open({ path: current.storeFile, key: current.storeKey });
+    try {
+      expect(core.connectionStates()).toEqual({ CS01: 'closed' });
+    } finally {
+      core.close();
+      rmSync(current.dir, { recursive: true, force: true });
+    }
   });
 });
 

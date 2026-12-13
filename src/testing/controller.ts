@@ -13,6 +13,10 @@ import type { TestPki } from './pki.js';
 import { freePort } from './station.js';
 
 export interface TestController {
+  storeKey: Buffer;
+  storeFile: string;
+  /** Stops the controller and keeps its store file for a later look. */
+  stopKeepingStore(): Promise<void>;
   controller: Controller;
   dir: string;
   stops: string[];
@@ -47,6 +51,7 @@ export async function startTestController(o: {
     stationListen: { host: '127.0.0.1', port, path: '/ocpp' },
     stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
     storeFile: join(dir, 'lc.db'),
+    healthPort: 0,
     keys: {
       provider: 'file',
       passphraseFile: join(dir, 'passphrase'),
@@ -54,11 +59,12 @@ export async function startTestController(o: {
     },
   };
   const stops: string[] = [];
+  const storeKey = randomBytes(32);
   const { logger, lines } = memoryLogger();
   const controller = await startController({
     bootstrap,
     keys: {
-      storeKey: randomBytes(32),
+      storeKey,
       csmsCa: o.pki.caCert,
       stationTls: { cert: o.pki.lcServerCert, key: o.pki.lcServerKey, clientCa: o.pki.caCert },
       lcClient: { cert: o.pki.lcClientCert, key: o.pki.lcClientKey },
@@ -75,6 +81,11 @@ export async function startTestController(o: {
     dir,
     stops,
     logLines: lines,
+    storeKey,
+    storeFile: join(dir, 'lc.db'),
+    async stopKeepingStore() {
+      await controller.stop();
+    },
     async stop() {
       await controller.stop();
       rmSync(dir, { recursive: true, force: true });

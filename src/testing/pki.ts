@@ -120,7 +120,8 @@ export function createTestPki(lcIdentity = 'LC01'): TestPki {
   ca(dir, 'ca', 'Test CSMS Root CA');
   ca(dir, 'rogue', 'Rogue CA');
   const localSans = ['DNS:localhost', 'IP:127.0.0.1'];
-  issue(dir, 'csms', 'localhost', 'ca', localSans, true);
+  // host.docker.internal: the image smoke test reaches the stub on the host from a container.
+  issue(dir, 'csms', 'localhost', 'ca', [...localSans, 'DNS:host.docker.internal'], true);
   issue(dir, 'lcserver', 'lc01.site.test', 'ca', ['DNS:lc01.site.test', ...localSans], true);
   issue(dir, 'lcclient', lcIdentity, 'ca', [], false);
   const read = (file: string): string => readFileSync(join(dir, file), 'utf8');

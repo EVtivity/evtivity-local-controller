@@ -191,4 +191,26 @@ describe('the own BootNotification flow (plan 7.5, 12)', () => {
     await settle();
     expect(link.calls.map((c) => c.payload['reason'])).toEqual(['PowerUp', 'Triggered']);
   });
+
+  it('never rejects when the store fails to keep the accepted interval (the LC is stopping)', async () => {
+    const failing = new MemoryConfigStore();
+    failing.setConfig = () => Promise.reject(new Error('the store worker stopped'));
+    const failingModel = await DeviceModel.load(CONTEXT, { queueDepth: () => 0 }, failing);
+    const failingFlow = new OwnBootFlow({
+      link,
+      gate,
+      scheduler,
+      clock,
+      deviceModel: failingModel,
+      chargingStation: { model: 'm', vendorName: 'v', firmwareVersion: 'f' },
+      logger: memoryLogger().logger,
+    });
+    link.flow = failingFlow;
+    link.script('BootNotification', boot('Accepted', 120), boot('Accepted', 120));
+    link.connect();
+    await settle();
+    await expect(failingFlow.boot()).resolves.toBeUndefined();
+    expect(failingFlow.state()).toBe('accepted');
+    expect(link.actions()).toEqual(['BootNotification', 'BootNotification']);
+  });
 });

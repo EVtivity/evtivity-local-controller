@@ -80,6 +80,8 @@ export const bootstrapSchema = z.strictObject({
   /** The SQLite store on the persistent volume. */
   storeFile: z.string().min(1).default('/data/lc.db'),
   keys: keyStore,
+  /** Port of the loopback-only health endpoint (`GET /healthz`, plan Task 2.8). */
+  healthPort: z.int().min(1).max(65535).default(8081),
 });
 
 export type Bootstrap = z.infer<typeof bootstrapSchema>;

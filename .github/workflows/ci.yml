@@ -119,6 +119,12 @@ jobs:
           tags: evtivity-local-controller:ci
           secrets: |
             node_auth_token=${{ secrets.GITHUB_TOKEN }}
+      # The smoke driver (test/smoke) runs on the runner's Node 26 against the built image.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund --loglevel=error
       - run: bash scripts/smoke.sh evtivity-local-controller:ci ${{ matrix.platform }}
 
   audit:

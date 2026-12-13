@@ -164,9 +164,14 @@ export class OwnBootFlow {
     }
     this.#state = 'accepted';
     if (intervalS > 0) {
-      await this.#o.deviceModel.setOwn([
-        { component: 'OCPPCommCtrlr', variable: 'HeartbeatInterval', value: String(intervalS) },
-      ]);
+      try {
+        await this.#o.deviceModel.setOwn([
+          { component: 'OCPPCommCtrlr', variable: 'HeartbeatInterval', value: String(intervalS) },
+        ]);
+      } catch (err) {
+        // The interval stays as stored; the store failure itself stops the LC (P9).
+        this.#o.logger.error({ err }, 'heartbeat interval not stored');
+      }
     }
     this.#scheduleHeartbeat();
   }

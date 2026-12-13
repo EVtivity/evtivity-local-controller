@@ -5,7 +5,6 @@ coverage
 .github
 .husky
 docs
-test
 scripts
 *.md
 !package.json

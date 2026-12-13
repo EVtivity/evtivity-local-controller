@@ -36,3 +36,27 @@ export function keepalive(socket: WebSocket, scheduler: Scheduler, intervalMs: n
   socket.once('close', stop);
   return stop;
 }
+
+/** How long a closing websocket may wait for the peer's close frame before it is cut. */
+export const CLOSE_GRACE_MS = 2_000;
+
+/**
+ * Closes a websocket with a close frame and cuts it when the peer has not answered within the
+ * grace period, so a shutdown or a pair teardown never waits on a silent peer (ws would wait 30 s).
+ */
+export function closeSocket(
+  socket: WebSocket,
+  scheduler: Scheduler,
+  code: number,
+  reason: string,
+  graceMs = CLOSE_GRACE_MS,
+): void {
+  if (socket.readyState === socket.CLOSED) return;
+  const timer = scheduler.after(graceMs, () => {
+    socket.terminate();
+  });
+  socket.once('close', () => {
+    timer.cancel();
+  });
+  socket.close(code, reason.slice(0, 120));
+}

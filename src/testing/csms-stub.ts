@@ -150,9 +150,9 @@ export class CsmsStub {
     });
   }
 
-  async start(port = 0): Promise<number> {
+  async start(port = 0, host = '127.0.0.1'): Promise<number> {
     await new Promise<void>((resolve) =>
-      this.#server.listen(port, '127.0.0.1', () => {
+      this.#server.listen(port, host, () => {
         resolve();
       }),
     );
