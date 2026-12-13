@@ -6,7 +6,7 @@ import {
   ConnectionStates,
   MemberConnections,
   MemberList,
-  createPipeSession,
+  createBridgeSession,
   parseMemberList,
   type SessionFactory,
 } from './bridge/index.js';
@@ -110,7 +110,16 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     states,
     handshakeTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
     pingIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'WebSocketPingInterval'),
-    createSession: o.createSession ?? createPipeSession,
+    createSession:
+      o.createSession ??
+      ((pair) =>
+        createBridgeSession(pair, {
+          functions: () => deviceModel.functions(),
+          store,
+          scheduler,
+          logger,
+          messageTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
+        })),
   });
 
   const ownAuth: CsmsAuth =

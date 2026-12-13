@@ -60,6 +60,21 @@ function waitFor(check: () => boolean, what: string, timeoutMs = 5000): Promise<
 
 export { waitFor };
 
+/** Polls an async read until it returns something other than null (a condition wait). */
+export async function waitForValue<T>(
+  read: () => Promise<T | null>,
+  what: string,
+  timeoutMs = 5000,
+): Promise<T> {
+  const started = Date.now();
+  for (;;) {
+    const value = await read();
+    if (value !== null) return value;
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 /** A TLS websocket CSMS for tests: records every connection and frame, answers by a rule. */
 export class CsmsStub {
   readonly connections: StubConnection[] = [];

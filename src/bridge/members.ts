@@ -9,6 +9,7 @@ import type { Scheduler } from '../lib/scheduler.js';
 import type { MemberLinkGate } from '../own-handlers/index.js';
 import type { AdmitDecision, AdmitRequest } from '../station-server/index.js';
 import type { ConnectionStates } from './connection-state.js';
+import type { BridgeSession } from './session.js';
 
 /** A bridged pair: the station's socket and its CSMS socket under the station's identity. */
 export interface MemberPair {
@@ -20,8 +21,8 @@ export interface MemberPair {
   early: Buffer[];
 }
 
-/** Starts the relay of one pair (the bridge, Task 2.4); returns a stop function. */
-export type SessionFactory = (pair: MemberPair) => { stop(): void };
+/** Starts the bridge of one pair (Task 2.4). */
+export type SessionFactory = (pair: MemberPair) => BridgeSession;
 
 export interface MemberConnectionsOptions {
   csmsBaseUrl: string;
@@ -38,6 +39,7 @@ export interface MemberConnectionsOptions {
 
 interface Live {
   pair: MemberPair | undefined;
+  session: BridgeSession | undefined;
   stop: () => void;
 }
 
@@ -74,6 +76,11 @@ export class MemberConnections implements MemberLinkGate {
     const live = this.#live.get(stationId);
     live?.pair?.station.close(1000, reason.slice(0, 120));
     live?.pair?.csms.close(1000, reason.slice(0, 120));
+  }
+
+  /** The bridge of a connected member, for the LC's own calls to it (LC.040). */
+  session(stationId: string): BridgeSession | undefined {
+    return this.#live.get(stationId)?.session;
   }
 
   connected(): string[] {
@@ -175,6 +182,7 @@ export class MemberConnections implements MemberLinkGate {
     const session = this.#o.createSession(pair);
     const live: Live = {
       pair,
+      session,
       stop: () => {
         session.stop();
         for (const stop of stopPing) stop();

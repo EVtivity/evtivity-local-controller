@@ -7,7 +7,7 @@
 
 import { rmSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { CsmsStub, acceptingCsms, waitFor } from '../../src/testing/csms-stub.js';
+import { CsmsStub, acceptingCsms, waitFor, waitForValue } from '../../src/testing/csms-stub.js';
 import { startTestController, type TestController } from '../../src/testing/controller.js';
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
 import { connectStation } from '../../src/testing/station.js';
@@ -252,6 +252,78 @@ describe('the member list DataTransfer on the own connection (F15, LCD-12)', () 
     expect(own.frames.find((f) => f.includes('"ml-2"'))).toContain('"Rejected"');
     expect(own.frames.find((f) => f.includes('"ml-3"'))).toContain('"UnknownVendorId"');
     expect(lc?.controller.memberList.list()).toEqual(['CS01']);
+  });
+});
+
+describe('the bridge between real connections (LC.040, LC02)', () => {
+  it('LC.040 keeps the reply to an LC call to a member away from the CSMS', async () => {
+    await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const conn = await stub.waitForConnection('CS01');
+    const own = await stub.waitForConnection('LC01');
+    own.socket.send(
+      JSON.stringify([
+        2,
+        'sv-1',
+        'SetVariables',
+        {
+          setVariableData: [
+            {
+              component: { name: 'LocalController' },
+              variable: { name: 'Functions' },
+              attributeValue: 'AuthorizationCache',
+            },
+          ],
+        },
+      ]),
+    );
+    await waitFor(() => own.frames.some((f) => f.includes('"sv-1"')), 'the SetVariables reply');
+    const reply = lc?.controller.members
+      .session('CS01')
+      ?.callStation('TriggerMessage', { requestedMessage: 'StatusNotification' });
+    await waitFor(() => cs.frames.length === 1, 'the LC call at the station');
+    const call = JSON.parse(cs.frames[0] ?? '') as [number, string];
+    expect(call[1].startsWith('lc-')).toBe(true);
+    cs.socket.send(JSON.stringify([3, call[1], { status: 'Accepted' }]));
+    expect(await reply).toEqual({ status: 'Accepted' });
+    cs.socket.send('[2,"s-9","Heartbeat",{}]');
+    await waitFor(() => conn.frames.length === 1, 'the next station frame');
+    expect(conn.frames).toEqual(['[2,"s-9","Heartbeat",{}]']);
+  });
+
+  it('LC02.FR.030 fills the shared authorization cache from the CSMS replies it relays', async () => {
+    await start();
+    const own = await stub.waitForConnection('LC01');
+    own.socket.send(
+      JSON.stringify([
+        2,
+        'sv-2',
+        'SetVariables',
+        {
+          setVariableData: [
+            {
+              component: { name: 'LocalController' },
+              variable: { name: 'Functions' },
+              attributeValue: 'AuthorizationCache',
+            },
+          ],
+        },
+      ]),
+    );
+    await waitFor(() => own.frames.some((f) => f.includes('"sv-2"')), 'the SetVariables reply');
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const conn = await stub.waitForConnection('CS01');
+    cs.socket.send('[2,"a-1","Authorize",{"idToken":{"idToken":"04A1","type":"ISO14443"}}]');
+    await waitFor(() => conn.frames.length === 1, 'the relayed Authorize');
+    conn.socket.send('[3,"a-1",{"idTokenInfo":{"status":"Accepted"}}]');
+    await waitFor(() => cs.frames.length === 1, 'the relayed reply');
+    const cached = await waitForValue(
+      () => lc?.controller.store.getAuthCache('ISO14443:04A1') ?? Promise.resolve(null),
+      'the cache entry',
+    );
+    expect(cached).toMatchObject({ idTokenInfo: '{"status":"Accepted"}' });
   });
 });
 

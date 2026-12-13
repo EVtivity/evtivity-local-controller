@@ -37,7 +37,10 @@ function setup(result: CsmsConnectResult) {
     states,
     handshakeTimeoutS: () => 30,
     pingIntervalS: () => 0,
-    createSession: () => ({ stop: () => undefined }),
+    createSession: () => ({
+      stop: () => undefined,
+      callStation: () => Promise.reject(new Error('none')),
+    }),
     connect: (options) => {
       attempts.push(options);
       return Promise.resolve(result);
