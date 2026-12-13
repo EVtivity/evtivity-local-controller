@@ -4,5 +4,10 @@
   "csmsRootCaFile": "csms-root-ca.pem",
   "security": { "profile": 2, "password": "fixture-commissioning-password" },
   "stationListen": { "host": "0.0.0.0", "port": 8443 },
-  "stationTls": { "certificateFile": "lc-server.crt", "keyFile": "lc-server.p8" }
+  "stationTls": { "certificateFile": "lc-server.crt", "keyFile": "lc-server.p8" },
+  "keys": {
+    "provider": "file",
+    "passphraseFile": "/run/secrets/lc_key_passphrase",
+    "storeKeyFile": "lc-store.p8"
+  }
 }

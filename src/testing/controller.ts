@@ -47,6 +47,11 @@ export async function startTestController(o: {
     stationListen: { host: '127.0.0.1', port, path: '/ocpp' },
     stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
     storeFile: join(dir, 'lc.db'),
+    keys: {
+      provider: 'file',
+      passphraseFile: join(dir, 'passphrase'),
+      storeKeyFile: join(dir, 'store.p8'),
+    },
   };
   const stops: string[] = [];
   const { logger, lines } = memoryLogger();

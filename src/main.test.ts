@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
+import { rmSync } from 'node:fs';
 import { createLogger } from './lib/logger.js';
+import { createTestPki } from './testing/pki.js';
 import { main, packageVersion, run } from './main.js';
 
 const fixture = join(import.meta.dirname, '../test/fixtures/bootstrap/valid-profile2.json');
@@ -97,8 +99,47 @@ describe('main', () => {
     }
   });
 
-  it('returns 0 after a clean start', async () => {
-    const { logger } = capturingLogger();
-    await expect(main({ LC_BOOTSTRAP_FILE: fixture }, logger)).resolves.toBe(0);
+  it('refuses to start when the key passphrase does not open the store key, and logs no secret', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lc-main-'));
+    try {
+      const pki = createTestPki();
+      const passphrase = 'right-passphrase-91c2';
+      await writeFile(join(dir, 'passphrase'), 'wrong-passphrase-33ab\n');
+      const bootstrap = {
+        identity: 'LC01',
+        csmsUrl: 'wss://csms.example.test/ocpp',
+        csmsRootCaFile: pki.files.caCert,
+        security: { profile: 2, password: 'commissioning-1' },
+        stationListen: { host: '127.0.0.1', port: 18443 },
+        stationTls: {
+          certificateFile: pki.files.lcServerCert,
+          keyFile: pki.encryptedKeyFile(pki.lcServerKey, passphrase, 'srv'),
+        },
+        storeFile: join(dir, 'lc.db'),
+        keys: {
+          provider: 'file',
+          passphraseFile: join(dir, 'passphrase'),
+          storeKeyFile: pki.encryptedKeyFile(pki.lcClientKey, passphrase, 'store'),
+        },
+      };
+      await writeFile(join(dir, 'bootstrap.json'), JSON.stringify(bootstrap));
+      const { lines, logger } = capturingLogger();
+      expect(
+        await main({ LC_BOOTSTRAP_FILE: join(dir, 'bootstrap.json') }, logger, () => undefined),
+      ).toBe(1);
+      const text = JSON.stringify(lines());
+      expect(text).toContain('does not open with the key passphrase');
+      for (const secret of [
+        'wrong-passphrase',
+        'right-passphrase',
+        'commissioning-1',
+        'PRIVATE KEY',
+      ]) {
+        expect(text).not.toContain(secret);
+      }
+      rmSync(pki.dir, { recursive: true, force: true });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

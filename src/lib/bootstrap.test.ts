@@ -14,6 +14,11 @@ const valid = {
   security: { profile: 2, password: 'commissioning-password' },
   stationListen: { host: '0.0.0.0', port: 8443 },
   stationTls: { certificateFile: 'lc-server.crt', keyFile: '/keys/lc-server.p8' },
+  keys: {
+    provider: 'file',
+    passphraseFile: '/run/secrets/lc_key_passphrase',
+    storeKeyFile: 'store.p8',
+  },
 };
 
 let dir: string;

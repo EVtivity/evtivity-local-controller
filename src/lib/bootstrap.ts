@@ -27,6 +27,26 @@ const securityProfile = z.discriminatedUnion('profile', [
 ]);
 
 /**
+ * The key store (D9, F1): encrypted PKCS#8 key files with their passphrase from a container
+ * runtime secret, or a PKCS#11 token (not in this build, docs/decisions.md LCD-21).
+ */
+const keyStore = z.discriminatedUnion('provider', [
+  z.strictObject({
+    provider: z.literal('file'),
+    /** The key passphrase, mounted as a runtime secret on tmpfs; never in the bootstrap file. */
+    passphraseFile: z.string().min(1),
+    /** An encrypted PKCS#8 private key the store key is derived from. */
+    storeKeyFile: z.string().min(1),
+  }),
+  z.strictObject({
+    provider: z.literal('pkcs11'),
+    module: z.string().min(1),
+    tokenLabel: z.string().min(1),
+    pinFile: z.string().min(1),
+  }),
+]);
+
+/**
  * The bootstrap file (plan 7.1, D8): everything the LC needs before its first CSMS
  * connection. Everything else arrives over OCPP. There is no `ws://` switch and no way to
  * start without the CSMS root CA.
@@ -59,6 +79,7 @@ export const bootstrapSchema = z.strictObject({
   }),
   /** The SQLite store on the persistent volume. */
   storeFile: z.string().min(1).default('/data/lc.db'),
+  keys: keyStore,
 });
 
 export type Bootstrap = z.infer<typeof bootstrapSchema>;
@@ -124,6 +145,14 @@ export async function loadBootstrap(path: string): Promise<Bootstrap> {
         : { clientCaFile: toAbsolute(parsed.data.stationTls.clientCaFile) }),
     },
     storeFile: toAbsolute(parsed.data.storeFile),
+    keys:
+      parsed.data.keys.provider === 'file'
+        ? {
+            provider: 'file',
+            passphraseFile: toAbsolute(parsed.data.keys.passphraseFile),
+            storeKeyFile: toAbsolute(parsed.data.keys.storeKeyFile),
+          }
+        : { ...parsed.data.keys, pinFile: toAbsolute(parsed.data.keys.pinFile) },
   };
   await requireNonEmptyFile(bootstrap.csmsRootCaFile, 'CSMS root CA');
   return bootstrap;

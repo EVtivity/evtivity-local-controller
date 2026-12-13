@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs';
 import { BOOTSTRAP_ENV, loadBootstrap, type Bootstrap } from './lib/bootstrap.js';
 import { createLogger, type Logger } from './lib/logger.js';
 import { satisfiesNodeRange } from './lib/node-version.js';
+import { loadKeys } from './lib/keys.js';
+import { startController, type Controller } from './controller.js';
 
 export interface RunOptions {
   bootstrapPath: string | undefined;
@@ -22,8 +24,7 @@ export function packageVersion(): string {
 }
 
 /**
- * Starts the LC: checks the Node version, loads the bootstrap file and logs the startup line.
- * The modules of plan 7.3 are stubs until their tasks land, so nothing is wired yet.
+ * Checks the Node version, loads the bootstrap file and logs the startup line (no secret).
  */
 export async function run(options: RunOptions): Promise<Bootstrap> {
   const nodeVersion = options.nodeVersion ?? process.version;
@@ -48,18 +49,60 @@ export async function run(options: RunOptions): Promise<Bootstrap> {
   return bootstrap;
 }
 
+/** Why the LC stopped, and the exit code that reports it to the container runtime. */
+export interface StopReason {
+  reason: string;
+  code: number;
+}
+
 /**
- * Process entry: runs the LC and logs a startup failure once. Resolves with the exit code.
- * Startup errors carry no file content (the bootstrap loader keeps secrets out of them).
+ * Process entry: starts the LC, then waits until it must stop (a CSMS Reset, a store failure, or
+ * SIGTERM/SIGINT from the container runtime), stops it and resolves with the exit code. A Reset
+ * exits 0 and the runtime's restart policy starts the LC again. Startup errors carry no file
+ * content and no key material (the bootstrap and key loaders keep secrets out of them).
  */
-export async function main(env: NodeJS.ProcessEnv, logger: Logger): Promise<number> {
+export async function main(
+  env: NodeJS.ProcessEnv,
+  logger: Logger,
+  onSignal: (stop: (reason: string) => void) => void = (stop) => {
+    process.once('SIGTERM', () => {
+      stop('SIGTERM');
+    });
+    process.once('SIGINT', () => {
+      stop('SIGINT');
+    });
+  },
+): Promise<number> {
+  let controller: Controller;
+  let resolveStop: (reason: StopReason) => void = () => undefined;
+  const stopped = new Promise<StopReason>((resolve) => {
+    resolveStop = resolve;
+  });
   try {
-    await run({ bootstrapPath: env[BOOTSTRAP_ENV], logger });
-    return 0;
+    const bootstrap = await run({ bootstrapPath: env[BOOTSTRAP_ENV], logger });
+    const keys = await loadKeys(bootstrap);
+    controller = await startController({
+      bootstrap,
+      keys,
+      version: packageVersion(),
+      logger,
+      onStop: (reason) => {
+        resolveStop({ reason, code: reason === 'store failed' ? 1 : 0 });
+      },
+    });
   } catch (err) {
     logger.fatal({ err }, 'local controller failed to start');
     return 1;
   }
+  onSignal((reason) => {
+    resolveStop({ reason, code: 0 });
+  });
+  const { reason, code } = await stopped;
+  logger.info({ reason }, 'local controller stopping');
+  await controller.stop().catch((err: unknown) => {
+    logger.error({ err }, 'local controller did not stop cleanly');
+  });
+  return code;
 }
 
 if (import.meta.main) {
