@@ -1,0 +1,78 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startController, type Controller, type ControllerOptions } from '../controller.js';
+import type { Bootstrap } from '../lib/bootstrap.js';
+import type { Scheduler } from '../lib/scheduler.js';
+import { memoryLogger } from './fakes.js';
+import type { TestPki } from './pki.js';
+import { freePort } from './station.js';
+
+export interface TestController {
+  controller: Controller;
+  dir: string;
+  stops: string[];
+  logLines: () => Record<string, unknown>[];
+  stop(): Promise<void>;
+}
+
+/** Starts a full controller in-process against a CSMS URL, with a temporary store. */
+export async function startTestController(o: {
+  pki: TestPki;
+  csmsUrl: string;
+  members?: string[];
+  profile?: 2 | 3;
+  password?: string;
+  scheduler?: Scheduler;
+  createSession?: ControllerOptions['createSession'];
+}): Promise<TestController> {
+  const dir = mkdtempSync(join(tmpdir(), 'lc-ctl-'));
+  const port = await freePort();
+  const bootstrap: Bootstrap = {
+    identity: 'LC01',
+    csmsUrl: o.csmsUrl,
+    csmsRootCaFile: o.pki.files.caCert,
+    security:
+      (o.profile ?? 2) === 2
+        ? { profile: 2, password: o.password ?? 'lc-commissioning-password' }
+        : {
+            profile: 3,
+            clientCertificateFile: o.pki.files.lcClientCert,
+            clientKeyFile: o.pki.files.lcClientKey,
+          },
+    stationListen: { host: '127.0.0.1', port, path: '/ocpp' },
+    stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
+    storeFile: join(dir, 'lc.db'),
+  };
+  const stops: string[] = [];
+  const { logger, lines } = memoryLogger();
+  const controller = await startController({
+    bootstrap,
+    keys: {
+      storeKey: randomBytes(32),
+      csmsCa: o.pki.caCert,
+      stationTls: { cert: o.pki.lcServerCert, key: o.pki.lcServerKey, clientCa: o.pki.caCert },
+      lcClient: { cert: o.pki.lcClientCert, key: o.pki.lcClientKey },
+    },
+    version: '0.0.0-test',
+    logger,
+    ...(o.scheduler === undefined ? {} : { scheduler: o.scheduler }),
+    ...(o.createSession === undefined ? {} : { createSession: o.createSession }),
+    onStop: (reason) => stops.push(reason),
+  });
+  if (o.members !== undefined) await controller.memberList.replace(o.members);
+  return {
+    controller,
+    dir,
+    stops,
+    logLines: lines,
+    async stop() {
+      await controller.stop();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}

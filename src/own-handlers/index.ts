@@ -4,6 +4,7 @@
 import {
   ActionRegistry,
   OcppErrorCode,
+  type DataTransferRequest,
   type GetBaseReportRequest,
   type GetVariablesRequest,
   type ResetRequest,
@@ -34,6 +35,11 @@ export interface OwnHandlersOptions {
   logger: Logger;
   /** Restarts the LC after a Reset reply went out (the container runtime starts it again). */
   onReset: (type: string) => void;
+  /** Answers a DataTransfer on the own connection (vendor `com.evtivity.lc`, plan 7.6). */
+  onDataTransfer: (request: DataTransferRequest) => Promise<{
+    status: 'Accepted' | 'Rejected' | 'UnknownMessageId' | 'UnknownVendorId';
+    data?: unknown;
+  }>;
 }
 
 /** CSMS calls handled on the LC's own connection in this build. */
@@ -43,6 +49,7 @@ export const HANDLED_ACTIONS = [
   'SetVariables',
   'Reset',
   'TriggerMessage',
+  'DataTransfer',
 ] as const;
 
 type Registry = Record<
@@ -105,6 +112,7 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
       });
       return Promise.resolve({ payload: { status: 'Accepted' } });
     },
+    DataTransfer: async (req: DataTransferRequest) => ({ payload: await o.onDataTransfer(req) }),
     TriggerMessage: (req: TriggerMessageRequest) => {
       if (req.evse !== undefined) return Promise.resolve({ payload: { status: 'Rejected' } });
       if (req.requestedMessage === 'BootNotification') {

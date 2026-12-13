@@ -13,6 +13,7 @@ const valid = {
   csmsRootCaFile: 'ca.pem',
   security: { profile: 2, password: 'commissioning-password' },
   stationListen: { host: '0.0.0.0', port: 8443 },
+  stationTls: { certificateFile: 'lc-server.crt', keyFile: '/keys/lc-server.p8' },
 };
 
 let dir: string;
@@ -38,6 +39,31 @@ describe('loadBootstrap', () => {
     expect(bootstrap.identity).toBe('LC01');
     expect(bootstrap.csmsRootCaFile).toBe(join(dir, 'ca.pem'));
     expect(bootstrap.security).toEqual({ profile: 2, password: 'commissioning-password' });
+  });
+
+  it('defaults the station path and the store file, and resolves the station TLS files', async () => {
+    const bootstrap = await loadBootstrap(await write(valid));
+    expect(bootstrap.stationListen).toEqual({ host: '0.0.0.0', port: 8443, path: '/ocpp' });
+    expect(bootstrap.stationTls).toEqual({
+      certificateFile: join(dir, 'lc-server.crt'),
+      keyFile: '/keys/lc-server.p8',
+    });
+    expect(bootstrap.storeFile).toBe('/data/lc.db');
+  });
+
+  it('refuses a station-facing URL that is not wss:// (D8)', async () => {
+    const path = await write({
+      ...valid,
+      stationListen: { host: '0.0.0.0', port: 8443, publicUrl: 'ws://lc01.site.test/ocpp' },
+    });
+    await expect(loadBootstrap(path)).rejects.toThrow(
+      /stationListen\.publicUrl: must use wss:\/\//,
+    );
+  });
+
+  it('refuses a bootstrap without the station-side TLS files', async () => {
+    const { stationTls: _omit, ...without } = valid;
+    await expect(loadBootstrap(await write(without))).rejects.toThrow(/stationTls/);
   });
 
   it('loads the committed fixture', async () => {

@@ -19,7 +19,8 @@
     "test": "vitest run",
     "test:scripts": "bash scripts/release-version.test.sh && bash scripts/release.test.sh && bash scripts/check-node-image.test.sh && bash scripts/check-commit-msg.test.sh && bash docker/updater/evtivity-lc-updater.test.sh",
     "check:node-image": "bash scripts/check-node-image.sh",
-    "prepare": "husky"
+    "prepare": "husky",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "lint-staged": {
     "*.{ts,js}": [

@@ -39,7 +39,26 @@ export const bootstrapSchema = z.strictObject({
   stationListen: z.strictObject({
     host: z.string().min(1),
     port: z.int().min(1).max(65535),
+    /** URL path stations connect under, without their identity. */
+    path: z
+      .string()
+      .regex(/^\/[A-Za-z0-9._~/-]*$/, 'must be a URL path')
+      .default('/ocpp'),
+    /** The station-facing URL (`OcppLcUrl` default, LC.019); default wss://<host>:<port><path>. */
+    publicUrl: wssUrl.optional(),
   }),
+  /**
+   * The station-side server certificate and key until the CSMS signs an LCCertificate (Phase 3,
+   * docs/decisions.md LCD-13), and the CA of station client certificates (profile 3, LC.081;
+   * default the CSMS root CA).
+   */
+  stationTls: z.strictObject({
+    certificateFile: z.string().min(1),
+    keyFile: z.string().min(1),
+    clientCaFile: z.string().min(1).optional(),
+  }),
+  /** The SQLite store on the persistent volume. */
+  storeFile: z.string().min(1).default('/data/lc.db'),
 });
 
 export type Bootstrap = z.infer<typeof bootstrapSchema>;
@@ -97,6 +116,14 @@ export async function loadBootstrap(path: string): Promise<Bootstrap> {
             clientKeyFile: toAbsolute(parsed.data.security.clientKeyFile),
           }
         : parsed.data.security,
+    stationTls: {
+      certificateFile: toAbsolute(parsed.data.stationTls.certificateFile),
+      keyFile: toAbsolute(parsed.data.stationTls.keyFile),
+      ...(parsed.data.stationTls.clientCaFile === undefined
+        ? {}
+        : { clientCaFile: toAbsolute(parsed.data.stationTls.clientCaFile) }),
+    },
+    storeFile: toAbsolute(parsed.data.storeFile),
   };
   await requireNonEmptyFile(bootstrap.csmsRootCaFile, 'CSMS root CA');
   return bootstrap;

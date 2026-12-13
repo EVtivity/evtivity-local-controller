@@ -1,33 +1,245 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { notImplementedAsync } from '../lib/not-implemented.js';
+import type { IncomingMessage } from 'node:http';
+import { createServer, type Server } from 'node:https';
+import type { AddressInfo, Socket } from 'node:net';
+import { TLSSocket } from 'node:tls';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { SUBPROTOCOLS, type OcppSubprotocol } from '../csms-link/connect.js';
+import type { Logger } from '../lib/logger.js';
 
-/**
- * Station side (plan 7.2, 7.3): a TLS websocket server presenting the LC server certificate
- * (`OcppLcTlsPort`, LC.019). It accepts only station ids on the member list (F15, 404
- * otherwise), extracts Basic credentials and checks profile 3 client certificates against
- * the CSMS root (LC.081). No plain port.
- */
+/** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
+export const STATION_ID = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
+
+/** What a station presented when it connected. The password stays in memory only (LC.053). */
+export interface StationCredentials {
+  /** Profile 2: the Basic header as sent, and its parts. */
+  basic?: { header: string; username: string; password: string };
+  /** Profile 3: a client certificate verified against the station CA (LC.081). */
+  certificate?: { commonName: string; fingerprint256: string };
+}
+
+export interface AdmitRequest {
+  stationId: string;
+  /** The subprotocols station and LC share, highest first (LC.020). */
+  protocols: OcppSubprotocol[];
+  credentials: StationCredentials;
+  remoteAddress: string;
+}
+
+export type AdmitDecision =
+  | {
+      accept: true;
+      protocol: OcppSubprotocol;
+      onOpen: (socket: WebSocket) => void;
+      /** The station left while the CSMS side was opening. */
+      onAbandon: () => void;
+    }
+  | { accept: false; status: 400 | 401 | 404 | 409 | 503; reason: string };
+
 export interface StationServerOptions {
   host: string;
   port: number;
+  /** URL path stations connect under, without the identity (`/ocpp`). */
+  path: string;
+  /** The LC station-side server certificate, its key (encrypted PKCS#8 with its passphrase, D9) and
+   * the CA that signs station certificates. */
+  tls: { cert: string; key: string; passphrase?: string; clientCa: string };
+  /** The member list of the zone configuration (F15). */
+  isMember: (stationId: string) => boolean;
+  /** Decides on one admitted upgrade: opens the CSMS side first (LC.050, LC.082). */
+  admit: (request: AdmitRequest) => Promise<AdmitDecision>;
+  logger: Logger;
 }
 
-export interface StationServer {
-  /** Starts listening; resolves once the TLS port accepts connections. */
-  start(): Promise<void>;
-  /** Closes every station socket and the listener. */
-  stop(): Promise<void>;
+const STATUS_TEXT: Record<number, string> = {
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  404: 'Not Found',
+  409: 'Conflict',
+  503: 'Service Unavailable',
+};
+
+function refuse(socket: Socket, status: number): void {
+  const extra = status === 401 ? 'WWW-Authenticate: Basic realm="OCPP"\r\n' : '';
+  socket.end(
+    `HTTP/1.1 ${String(status)} ${STATUS_TEXT[status] ?? 'Error'}\r\n${extra}Connection: close\r\nContent-Length: 0\r\n\r\n`,
+  );
 }
 
-export const MODULE = 'station-server';
-export const TASK = '2.3';
+/** The station id from `<path>/<id>`, or null when the URL has another shape. */
+export function stationIdFromUrl(url: string | undefined, path: string): string | null {
+  if (url === undefined) return null;
+  let pathname: string;
+  try {
+    pathname = new URL(url, 'https://lc.invalid').pathname;
+  } catch {
+    return null;
+  }
+  const base = path.replace(/\/+$/, '');
+  if (!pathname.startsWith(`${base}/`)) return null;
+  const rest = pathname.slice(base.length + 1);
+  if (rest === '' || rest.includes('/')) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
+  return STATION_ID.test(id) ? id : null;
+}
 
-/** Stub until plan task 2.3: every operation throws NotImplementedError. */
-export function createStationServer(_options: StationServerOptions): StationServer {
-  return {
-    start: notImplementedAsync(MODULE, TASK, 'start'),
-    stop: notImplementedAsync(MODULE, TASK, 'stop'),
-  };
+/** The subprotocols a station offers that the LC supports, highest first (LC.020). */
+export function sharedProtocols(header: string | undefined): OcppSubprotocol[] {
+  const offered = new Set((header ?? '').split(',').map((p) => p.trim()));
+  return SUBPROTOCOLS.filter((p) => offered.has(p));
+}
+
+/** Parses `Authorization: Basic`; null when absent or malformed. */
+export function parseBasic(
+  header: string | undefined,
+): NonNullable<StationCredentials['basic']> | null {
+  if (header === undefined) return null;
+  const match = /^Basic ([A-Za-z0-9+/=]+)$/.exec(header.trim());
+  if (match?.[1] === undefined) return null;
+  const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+  const colon = decoded.indexOf(':');
+  if (colon <= 0) return null;
+  return { header, username: decoded.slice(0, colon), password: decoded.slice(colon + 1) };
+}
+
+/**
+ * Station side (plan 7.2, 7.3): a TLS websocket server presenting the LC server certificate
+ * (`OcppLcTlsPort`, LC.019), compression offered ([P4] Table 2). It refuses an unknown path or
+ * identity and any station id not on the member list with 404 before anything else (F15, [P4]
+ * 3.3), requires Basic credentials whose user is the station id (profile 2) or a client
+ * certificate signed by the station CA whose common name is the station id (profile 3, LC.081),
+ * and leaves the decision to open the CSMS side to `admit`. No plain port (D8).
+ */
+export class StationServer {
+  readonly #o: StationServerOptions;
+  readonly #server: Server;
+  readonly #wss: WebSocketServer;
+  readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
+
+  constructor(options: StationServerOptions) {
+    this.#o = options;
+    this.#server = createServer({
+      cert: options.tls.cert,
+      key: options.tls.key,
+      ...(options.tls.passphrase === undefined ? {} : { passphrase: options.tls.passphrase }),
+      ca: options.tls.clientCa,
+      requestCert: true,
+      rejectUnauthorized: false,
+      minVersion: 'TLSv1.2',
+    });
+    this.#server.on('request', (_req, res) => {
+      res.writeHead(404).end();
+    });
+    this.#wss = new WebSocketServer({
+      noServer: true,
+      perMessageDeflate: true,
+      handleProtocols: (_protocols, req) => this.#chosen.get(req) ?? false,
+    });
+    this.#server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
+      void this.#onUpgrade(req, socket, head);
+    });
+  }
+
+  async start(): Promise<number> {
+    await new Promise<void>((resolve, reject) => {
+      this.#server.once('error', reject);
+      this.#server.listen(this.#o.port, this.#o.host, () => {
+        this.#server.off('error', reject);
+        resolve();
+      });
+    });
+    return (this.#server.address() as AddressInfo).port;
+  }
+
+  async stop(): Promise<void> {
+    for (const client of this.#wss.clients) client.terminate();
+    this.#wss.close();
+    await new Promise<void>((resolve) => {
+      this.#server.close(() => {
+        resolve();
+      });
+    });
+  }
+
+  async #onUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
+    const stationId = stationIdFromUrl(req.url, this.#o.path);
+    if (stationId === null || !this.#o.isMember(stationId)) {
+      this.#o.logger.info(
+        { url: req.url?.slice(0, 200) },
+        'station refused: unknown identity or not a member',
+      );
+      refuse(socket, 404);
+      return;
+    }
+    const protocols = sharedProtocols(req.headers['sec-websocket-protocol']);
+    if (protocols.length === 0) {
+      refuse(socket, 400);
+      return;
+    }
+    if (!(socket instanceof TLSSocket)) {
+      refuse(socket, 400);
+      return;
+    }
+    const credentials: StationCredentials = {};
+    const tls = socket;
+    const peer = tls.getPeerCertificate();
+    const presented = Object.keys(peer).length > 0;
+    if (presented) {
+      // A certificate that does not verify is refused, never ignored in favour of a password.
+      const commonName = typeof peer.subject.CN === 'string' ? peer.subject.CN : undefined;
+      if (!tls.authorized || commonName !== stationId) {
+        this.#o.logger.warn(
+          { stationId, error: String(tls.authorizationError) },
+          'station certificate refused',
+        );
+        refuse(socket, 401);
+        return;
+      }
+      credentials.certificate = { commonName, fingerprint256: peer.fingerprint256 };
+    }
+    const basic = parseBasic(req.headers.authorization);
+    if (basic !== null) {
+      if (basic.username !== stationId) {
+        refuse(socket, 401);
+        return;
+      }
+      credentials.basic = basic;
+    }
+    if (credentials.basic === undefined && credentials.certificate === undefined) {
+      refuse(socket, 401);
+      return;
+    }
+    let decision: AdmitDecision;
+    try {
+      decision = await this.#o.admit({
+        stationId,
+        protocols,
+        credentials,
+        remoteAddress: socket.remoteAddress ?? '',
+      });
+    } catch (err) {
+      this.#o.logger.error({ err, stationId }, 'station admission failed');
+      decision = { accept: false, status: 503, reason: 'admission failed' };
+    }
+    if (!decision.accept) {
+      refuse(socket, decision.status);
+      return;
+    }
+    if (socket.destroyed) {
+      decision.onAbandon();
+      return;
+    }
+    const { onOpen } = decision;
+    this.#chosen.set(req, decision.protocol);
+    this.#wss.handleUpgrade(req, socket, head, (ws) => {
+      onOpen(ws);
+    });
+  }
 }

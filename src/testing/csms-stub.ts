@@ -1,0 +1,189 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import type { IncomingMessage } from 'node:http';
+import { createServer, type Server } from 'node:https';
+import type { AddressInfo, Socket } from 'node:net';
+import { TLSSocket } from 'node:tls';
+import { WebSocketServer, type WebSocket } from 'ws';
+import type { TestPki } from './pki.js';
+
+/** One websocket the stub accepted. */
+export interface StubConnection {
+  identity: string;
+  path: string;
+  protocol: string;
+  authorization: string | undefined;
+  clientCertCn: string | undefined;
+  extensions: string;
+  socket: WebSocket;
+  /** Text frames received, as received. */
+  frames: string[];
+}
+
+export interface CsmsStubOptions {
+  pki: TestPki;
+  /** Subprotocols the stub speaks, highest first. */
+  protocols?: string[];
+  /** Decides on an upgrade; return an HTTP status to refuse it. */
+  authorize?: (
+    identity: string,
+    authorization: string | undefined,
+    certCn: string | undefined,
+  ) => number | null;
+  /** Answers a CALL on a connection; undefined leaves it unanswered. */
+  answer?: (
+    identity: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ) => Record<string, unknown> | undefined;
+  autoPong?: boolean;
+}
+
+function waitFor(check: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const poll = (): void => {
+      if (check()) {
+        resolve();
+        return;
+      }
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error(`timed out waiting for ${what}`));
+        return;
+      }
+      setTimeout(poll, 5);
+    };
+    poll();
+  });
+}
+
+export { waitFor };
+
+/** A TLS websocket CSMS for tests: records every connection and frame, answers by a rule. */
+export class CsmsStub {
+  readonly connections: StubConnection[] = [];
+  readonly refused: { identity: string; status: number }[] = [];
+  readonly #o: CsmsStubOptions;
+  readonly #server: Server;
+  readonly #wss: WebSocketServer;
+  port = 0;
+
+  constructor(options: CsmsStubOptions) {
+    this.#o = options;
+    const protocols = options.protocols ?? ['ocpp2.1', 'ocpp2.0.1', 'ocpp1.6'];
+    this.#server = createServer({
+      cert: options.pki.csmsCert,
+      key: options.pki.csmsKey,
+      ca: options.pki.caCert,
+      requestCert: true,
+      rejectUnauthorized: false,
+    });
+    this.#wss = new WebSocketServer({
+      noServer: true,
+      perMessageDeflate: true,
+      autoPong: options.autoPong ?? true,
+      handleProtocols: (offered) => protocols.find((p) => offered.has(p)) ?? false,
+    });
+    this.#server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
+      const path = new URL(req.url ?? '/', 'https://stub.invalid').pathname;
+      const identity = decodeURIComponent(path.split('/').at(-1) ?? '');
+      const peer = socket instanceof TLSSocket ? socket.getPeerCertificate() : undefined;
+      const certCn =
+        socket instanceof TLSSocket && socket.authorized && typeof peer?.subject.CN === 'string'
+          ? peer.subject.CN
+          : undefined;
+      const status = options.authorize?.(identity, req.headers.authorization, certCn) ?? null;
+      if (status !== null) {
+        this.refused.push({ identity, status });
+        socket.end(
+          `HTTP/1.1 ${String(status)} Refused\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+        );
+        return;
+      }
+      this.#wss.handleUpgrade(req, socket, head, (ws) => {
+        const conn: StubConnection = {
+          identity,
+          path,
+          protocol: ws.protocol,
+          authorization: req.headers.authorization,
+          clientCertCn: certCn,
+          extensions: ws.extensions,
+          socket: ws,
+          frames: [],
+        };
+        this.connections.push(conn);
+        ws.on('message', (data, isBinary) => {
+          if (isBinary) return;
+          const text = (data as Buffer).toString('utf8');
+          conn.frames.push(text);
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            return;
+          }
+          if (!Array.isArray(parsed) || parsed[0] !== 2) return;
+          const reply = this.#o.answer?.(
+            identity,
+            String(parsed[2]),
+            parsed[3] as Record<string, unknown>,
+          );
+          if (reply !== undefined) ws.send(JSON.stringify([3, parsed[1], reply]));
+        });
+      });
+    });
+  }
+
+  async start(port = 0): Promise<number> {
+    await new Promise<void>((resolve) =>
+      this.#server.listen(port, '127.0.0.1', () => {
+        resolve();
+      }),
+    );
+    this.port = (this.#server.address() as AddressInfo).port;
+    return this.port;
+  }
+
+  get url(): string {
+    return `wss://localhost:${String(this.port)}/ocpp`;
+  }
+
+  /** The newest open connection of an identity. */
+  connection(identity: string): StubConnection | undefined {
+    return this.connections
+      .filter((c) => c.identity === identity && c.socket.readyState === c.socket.OPEN)
+      .at(-1);
+  }
+
+  waitForConnection(identity: string): Promise<StubConnection> {
+    return waitFor(
+      () => this.connection(identity) !== undefined,
+      `a CSMS connection of ${identity}`,
+    ).then(() => this.connection(identity) as StubConnection);
+  }
+
+  async stop(): Promise<void> {
+    for (const client of this.#wss.clients) client.terminate();
+    this.#wss.close();
+    this.#server.closeAllConnections();
+    await new Promise<void>((resolve) =>
+      this.#server.close(() => {
+        resolve();
+      }),
+    );
+  }
+}
+
+/** Answers the LC's own BootNotification Accepted and its Heartbeats; nothing else. */
+export function acceptingCsms(lcIdentity: string) {
+  return (identity: string, action: string): Record<string, unknown> | undefined => {
+    if (identity !== lcIdentity) return undefined;
+    if (action === 'BootNotification') {
+      return { status: 'Accepted', interval: 300, currentTime: new Date().toISOString() };
+    }
+    if (action === 'Heartbeat') return { currentTime: new Date().toISOString() };
+    if (action === 'NotifyReport') return {};
+    return undefined;
+  };
+}

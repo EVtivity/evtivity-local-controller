@@ -3,5 +3,6 @@
   "csmsUrl": "wss://csms.example.test/ocpp",
   "csmsRootCaFile": "csms-root-ca.pem",
   "security": { "profile": 2, "password": "fixture-commissioning-password" },
-  "stationListen": { "host": "0.0.0.0", "port": 8443 }
+  "stationListen": { "host": "0.0.0.0", "port": 8443 },
+  "stationTls": { "certificateFile": "lc-server.crt", "keyFile": "lc-server.p8" }
 }

@@ -1,0 +1,220 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import type { DataTransferRequest } from '@evtivity/ocpp-protocol';
+import {
+  ConnectionStates,
+  MemberConnections,
+  MemberList,
+  createPipeSession,
+  parseMemberList,
+  type SessionFactory,
+} from './bridge/index.js';
+import { OwnConnection, type CsmsAuth } from './csms-link/index.js';
+import { DeviceModel } from './device-model/index.js';
+import type { Bootstrap } from './lib/bootstrap.js';
+import { CsmsClock } from './lib/csms-clock.js';
+import type { Logger } from './lib/logger.js';
+import { systemScheduler, type Scheduler } from './lib/scheduler.js';
+import { OwnBootFlow, createOwnHandlers } from './own-handlers/index.js';
+import { StationServer } from './station-server/index.js';
+import { openStore, type Store } from './store/index.js';
+
+/** Vendor id of the LC's DataTransfer messages on its own connection (plan 7.6, F7). */
+export const LC_VENDOR_ID = 'com.evtivity.lc';
+
+/** Key material the key store hands over (Task 2.7); keys stay encrypted PEM with a passphrase. */
+export interface ControllerKeys {
+  storeKey: Uint8Array;
+  csmsCa: string;
+  stationTls: { cert: string; key: string; passphrase?: string; clientCa: string };
+  /** The LC client certificate (profile 3 own connection and LC.082). */
+  lcClient?: { cert: string; key: string; passphrase?: string };
+}
+
+export interface ControllerOptions {
+  bootstrap: Bootstrap;
+  keys: ControllerKeys;
+  version: string;
+  logger: Logger;
+  scheduler?: Scheduler;
+  /** The relay of a member pair; the bridge of Task 2.4 by default. */
+  createSession?: SessionFactory;
+  /** Called when the LC must stop: a store failure, or a Reset from the CSMS. */
+  onStop: (reason: string) => void;
+}
+
+export interface Controller {
+  stationPort: number;
+  store: Store;
+  deviceModel: DeviceModel;
+  members: MemberConnections;
+  memberList: MemberList;
+  own: OwnConnection;
+  bootFlow: OwnBootFlow;
+  stop(): Promise<void>;
+}
+
+function defaultLcUrl(bootstrap: Bootstrap): string {
+  return (
+    bootstrap.stationListen.publicUrl ??
+    `wss://${bootstrap.stationListen.host}:${String(bootstrap.stationListen.port)}${bootstrap.stationListen.path}`
+  );
+}
+
+/** Wires the modules of plan 7.3 and starts the station side and the own connection. */
+export async function startController(o: ControllerOptions): Promise<Controller> {
+  const scheduler = o.scheduler ?? systemScheduler;
+  const { bootstrap, keys, logger } = o;
+  const store = await openStore({
+    path: bootstrap.storeFile,
+    key: keys.storeKey,
+    onFatal: (error) => {
+      logger.fatal({ err: error }, 'store failed');
+      o.onStop('store failed');
+    },
+  });
+  let queueDepth = await store.queueDepth();
+  const deviceModel = await DeviceModel.load(
+    {
+      identity: bootstrap.identity,
+      securityProfile: bootstrap.security.profile,
+      lcUrl: defaultLcUrl(bootstrap),
+      lcTlsPort: bootstrap.stationListen.port,
+      vendorName: 'EVtivity',
+      model: 'Local Controller',
+      firmwareVersion: o.version,
+    },
+    { queueDepth: () => queueDepth },
+    store,
+  );
+  const refreshDepth = (): void => {
+    store.queueDepth().then(
+      (n) => {
+        queueDepth = n;
+      },
+      () => undefined,
+    );
+    scheduler.after(10_000, refreshDepth);
+  };
+  scheduler.after(10_000, refreshDepth);
+
+  const clock = new CsmsClock(scheduler);
+  const memberList = new MemberList(deviceModel);
+  const states = new ConnectionStates(store, logger);
+  const members = new MemberConnections({
+    csmsBaseUrl: bootstrap.csmsUrl,
+    csmsCa: keys.csmsCa,
+    scheduler,
+    logger,
+    states,
+    handshakeTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
+    pingIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'WebSocketPingInterval'),
+    createSession: o.createSession ?? createPipeSession,
+  });
+
+  const ownAuth: CsmsAuth =
+    bootstrap.security.profile === 2
+      ? {
+          kind: 'basic',
+          header: `Basic ${Buffer.from(`${bootstrap.identity}:${bootstrap.security.password}`).toString('base64')}`,
+        }
+      : (() => {
+          if (keys.lcClient === undefined)
+            throw new Error('profile 3 needs the LC client certificate');
+          return { kind: 'certificate' as const, ...keys.lcClient };
+        })();
+
+  // The connection, the boot flow and the handlers refer to each other; these are set below.
+  const late: {
+    bootFlow?: OwnBootFlow;
+    handle?: ReturnType<typeof createOwnHandlers>['handle'];
+  } = {};
+  const own = new OwnConnection({
+    baseUrl: bootstrap.csmsUrl,
+    identity: bootstrap.identity,
+    ca: keys.csmsCa,
+    auth: ownAuth,
+    scheduler,
+    logger,
+    messageTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
+    pingIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'WebSocketPingInterval'),
+    onCall: (action, payload) =>
+      late.handle === undefined
+        ? Promise.resolve({ error: { code: 'InternalError', description: 'starting' } })
+        : late.handle(action, payload),
+    onConnected: () => late.bootFlow?.onConnected(),
+    onDisconnected: () => late.bootFlow?.onDisconnected(),
+  });
+  const bootFlow = new OwnBootFlow({
+    link: own,
+    gate: members,
+    scheduler,
+    clock,
+    deviceModel,
+    chargingStation: {
+      model: 'Local Controller',
+      vendorName: 'EVtivity',
+      firmwareVersion: o.version,
+    },
+    logger,
+  });
+  late.bootFlow = bootFlow;
+
+  const onDataTransfer = async (
+    req: DataTransferRequest,
+  ): Promise<{ status: 'Accepted' | 'Rejected' | 'UnknownMessageId' | 'UnknownVendorId' }> => {
+    if (req.vendorId !== LC_VENDOR_ID) return { status: 'UnknownVendorId' };
+    if (req.messageId !== 'MemberList') return { status: 'UnknownMessageId' };
+    const list = parseMemberList(req.data);
+    if (list === null) return { status: 'Rejected' };
+    const removed = await memberList.replace(list);
+    for (const id of removed) members.disconnect(id, 'removed from the member list');
+    logger.info({ members: list.length, removed: removed.length }, 'member list stored');
+    return { status: 'Accepted' };
+  };
+
+  const ownHandlers = createOwnHandlers({
+    deviceModel,
+    bootFlow,
+    link: own,
+    scheduler,
+    clock,
+    logger,
+    onReset: (type) => {
+      o.onStop(`reset ${type}`);
+    },
+    onDataTransfer,
+  });
+  late.handle = (action, payload) => ownHandlers.handle(action, payload);
+
+  const stationServer = new StationServer({
+    host: bootstrap.stationListen.host,
+    port: deviceModel.integer('LocalController', 'OcppLcTlsPort'),
+    path: bootstrap.stationListen.path,
+    tls: keys.stationTls,
+    isMember: (id) => memberList.has(id),
+    admit: (request) => members.admit(request),
+    logger,
+  });
+  const stationPort = await stationServer.start();
+  own.connect();
+  logger.info({ stationPort, members: memberList.list().length }, 'local controller running');
+
+  return {
+    stationPort,
+    store,
+    deviceModel,
+    members,
+    memberList,
+    own,
+    bootFlow,
+    async stop() {
+      bootFlow.stop();
+      own.disconnect('stopping');
+      members.closeAll('local controller stopping');
+      await stationServer.stop();
+      await store.close();
+    },
+  };
+}

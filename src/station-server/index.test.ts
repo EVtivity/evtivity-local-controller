@@ -1,35 +1,182 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { describe, expect, it } from 'vitest';
-import { NotImplementedError } from '../lib/not-implemented.js';
-import { MODULE, TASK, createStationServer } from './index.js';
+import { rmSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { memoryLogger } from '../testing/fakes.js';
+import { createTestPki, type TestPki } from '../testing/pki.js';
+import { connectStation, freePort } from '../testing/station.js';
+import {
+  StationServer,
+  parseBasic,
+  sharedProtocols,
+  stationIdFromUrl,
+  type AdmitRequest,
+} from './index.js';
 
-describe('station-server stub', () => {
-  it('names plan task 2.3', () => {
-    expect(MODULE).toBe('station-server');
-    expect(TASK).toBe('2.3');
-  });
-
-  it('fails loud on every operation until task 2.3', async () => {
-    const stub = createStationServer({ host: '127.0.0.1', port: 8443 });
-    const calls: [string, () => unknown][] = [
-      ['start', () => stub.start()],
-      ['stop', () => stub.stop()],
-    ];
-    expect(Object.keys(stub).sort()).toEqual(calls.map(([operation]) => operation).sort());
-    for (const [operation, call] of calls) {
-      const outcome = Promise.resolve().then(call);
-      await expect(outcome).rejects.toBeInstanceOf(NotImplementedError);
-      await expect(outcome).rejects.toMatchObject({ module: MODULE, task: TASK });
-      await expect(outcome).rejects.toThrow(`${MODULE}.${operation} is not implemented yet`);
+describe('station URL, subprotocol and credential parsing', () => {
+  it('takes the station id from <path>/<id> only', () => {
+    expect(stationIdFromUrl('/ocpp/CS01', '/ocpp')).toBe('CS01');
+    expect(stationIdFromUrl('/ocpp/CS%2A01', '/ocpp')).toBe('CS*01');
+    expect(stationIdFromUrl('/ocpp/CS01?x=1', '/ocpp')).toBe('CS01');
+    for (const bad of [
+      '/ocpp',
+      '/ocpp/',
+      '/ocpp/a/b',
+      '/other/CS01',
+      '/ocpp/CS%2001',
+      '/ocpp/%E0%A4%A',
+      `/ocpp/${'x'.repeat(129)}`,
+    ]) {
+      expect(stationIdFromUrl(bad, '/ocpp'), bad).toBeNull();
     }
+    expect(stationIdFromUrl(undefined, '/ocpp')).toBeNull();
   });
 
-  it('rejects instead of throwing synchronously for async operations', () => {
-    const stub = createStationServer({ host: '127.0.0.1', port: 8443 });
-    const result = stub.start();
-    expect(result).toBeInstanceOf(Promise);
-    return expect(result).rejects.toBeInstanceOf(NotImplementedError);
+  it('LC.020 keeps the offered versions the LC supports, highest first', () => {
+    expect(sharedProtocols('ocpp1.6, ocpp2.1,ocpp2.0.1')).toEqual([
+      'ocpp2.1',
+      'ocpp2.0.1',
+      'ocpp1.6',
+    ]);
+    expect(sharedProtocols('ocpp1.6')).toEqual(['ocpp1.6']);
+    expect(sharedProtocols('ocpp1.5, mqtt')).toEqual([]);
+    expect(sharedProtocols(undefined)).toEqual([]);
+  });
+
+  it('parses Basic credentials; the password may hold colons', () => {
+    const header = `Basic ${Buffer.from('CS01:pa:ss').toString('base64')}`;
+    expect(parseBasic(header)).toEqual({ header, username: 'CS01', password: 'pa:ss' });
+    expect(parseBasic('Bearer x')).toBeNull();
+    expect(parseBasic(`Basic ${Buffer.from('nouser').toString('base64')}`)).toBeNull();
+    expect(parseBasic(undefined)).toBeNull();
+  });
+});
+
+describe('the station TLS server', () => {
+  let pki: TestPki;
+  let server: StationServer | undefined;
+  let port: number;
+  const admitted: AdmitRequest[] = [];
+
+  beforeAll(() => {
+    pki = createTestPki();
+  });
+  afterAll(() => {
+    rmSync(pki.dir, { recursive: true, force: true });
+  });
+  afterEach(async () => {
+    await server?.stop();
+    server = undefined;
+    admitted.length = 0;
+  });
+
+  async function start(): Promise<void> {
+    port = await freePort();
+    server = new StationServer({
+      host: '127.0.0.1',
+      port,
+      path: '/ocpp',
+      tls: { cert: pki.lcServerCert, key: pki.lcServerKey, clientCa: pki.caCert },
+      isMember: (id) => id.startsWith('CS'),
+      admit: (request) => {
+        admitted.push(request);
+        return Promise.resolve({
+          accept: true,
+          protocol: request.protocols[0] ?? 'ocpp2.1',
+          onOpen: () => undefined,
+          onAbandon: () => undefined,
+        });
+      },
+      logger: memoryLogger().logger,
+    });
+    await server.start();
+  }
+
+  it('refuses a non-member (404) without asking for admission (F15)', async () => {
+    await start();
+    expect(await connectStation({ port, id: 'XX01', ca: pki.caCert, password: 'p' })).toMatchObject(
+      { ok: false, status: 404 },
+    );
+    expect(
+      await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'p', path: '/other' }),
+    ).toMatchObject({ ok: false, status: 404 });
+    expect(admitted).toEqual([]);
+  });
+
+  it('refuses a station with no credentials or a mismatched Basic user (401)', async () => {
+    await start();
+    expect(await connectStation({ port, id: 'CS01', ca: pki.caCert })).toMatchObject({
+      ok: false,
+      status: 401,
+    });
+    expect(
+      await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'p', username: 'CS02' }),
+    ).toMatchObject({ ok: false, status: 401 });
+    expect(admitted).toEqual([]);
+  });
+
+  it('passes Basic credentials and the shared versions to admission', async () => {
+    await start();
+    const result = await connectStation({
+      port,
+      id: 'CS01',
+      ca: pki.caCert,
+      password: 'secret',
+      protocols: ['ocpp1.6', 'ocpp2.0.1'],
+    });
+    expect(result.ok && result.protocol).toBe('ocpp2.0.1');
+    expect(admitted[0]).toMatchObject({
+      stationId: 'CS01',
+      protocols: ['ocpp2.0.1', 'ocpp1.6'],
+      credentials: { basic: { username: 'CS01', password: 'secret' } },
+    });
+    if (result.ok) result.socket.close();
+  });
+
+  it('LC.081 accepts a station certificate signed by the station CA whose common name is the station id', async () => {
+    await start();
+    const result = await connectStation({
+      port,
+      id: 'CS01',
+      ca: pki.caCert,
+      cert: pki.station('CS01'),
+    });
+    expect(result.ok).toBe(true);
+    expect(admitted[0]?.credentials.certificate?.commonName).toBe('CS01');
+    expect(admitted[0]?.credentials.basic).toBeUndefined();
+    if (result.ok) result.socket.close();
+  });
+
+  it('refuses a certificate from another CA or for another station, even with a password (401)', async () => {
+    await start();
+    expect(
+      await connectStation({
+        port,
+        id: 'CS01',
+        ca: pki.caCert,
+        cert: pki.rogueStation('CS01'),
+        password: 'p',
+      }),
+    ).toMatchObject({ ok: false, status: 401 });
+    expect(
+      await connectStation({ port, id: 'CS01', ca: pki.caCert, cert: pki.station('CS02') }),
+    ).toMatchObject({ ok: false, status: 401 });
+    expect(admitted).toEqual([]);
+  });
+
+  it('answers a plain HTTPS request with 404', async () => {
+    await start();
+    const { request } = await import('node:https');
+    const status = await new Promise<number | undefined>((resolve) => {
+      request(
+        { host: '127.0.0.1', port, path: '/', ca: pki.caCert, servername: 'localhost' },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      ).end();
+    });
+    expect(status).toBe(404);
   });
 });

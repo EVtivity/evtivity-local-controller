@@ -1,0 +1,276 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+// A whole controller in-process between a TLS CSMS stub and TLS test stations (plan 13):
+// replication on the same path, version choice, the member list, close propagation, compression,
+// the member list DataTransfer and LC.015.
+
+import { rmSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { CsmsStub, acceptingCsms, waitFor } from '../../src/testing/csms-stub.js';
+import { startTestController, type TestController } from '../../src/testing/controller.js';
+import { createTestPki, type TestPki } from '../../src/testing/pki.js';
+import { connectStation } from '../../src/testing/station.js';
+
+const PASSWORD = 'station-password-1';
+let pki: TestPki;
+let stub: CsmsStub;
+let lc: TestController | undefined;
+let bootStatus = 'Accepted';
+let csmsDown = false;
+
+beforeAll(async () => {
+  pki = createTestPki();
+  stub = new CsmsStub({
+    pki,
+    protocols: ['ocpp2.1', 'ocpp2.0.1', 'ocpp1.6'],
+    authorize: (identity, authorization) => {
+      if (csmsDown) return 503;
+      if (identity === 'LC01') return null;
+      const expected = `Basic ${Buffer.from(`${identity}:${PASSWORD}`).toString('base64')}`;
+      return authorization === expected ? null : 401;
+    },
+    answer: (identity, action, payload) => {
+      if (identity === 'LC01' && action === 'BootNotification') {
+        return { status: bootStatus, interval: 1, currentTime: new Date().toISOString() };
+      }
+      return (
+        acceptingCsms('LC01')(identity, action) ??
+        (action === 'Heartbeat'
+          ? { currentTime: '2026-12-12T00:00:00.000Z' }
+          : payload['echo'] === undefined
+            ? undefined
+            : { echoed: payload['echo'] })
+      );
+    },
+  });
+  await stub.start();
+});
+
+afterAll(async () => {
+  await stub.stop();
+  rmSync(pki.dir, { recursive: true, force: true });
+});
+
+afterEach(async () => {
+  await lc?.stop();
+  lc = undefined;
+  bootStatus = 'Accepted';
+  csmsDown = false;
+});
+
+async function start(members = ['CS01', 'CS02']): Promise<TestController> {
+  lc = await startTestController({ pki, csmsUrl: stub.url, members });
+  await stub.waitForConnection('LC01');
+  return lc;
+}
+
+const station = (
+  id: string,
+  extra: { protocols?: string[]; password?: string; username?: string } = {},
+) =>
+  connectStation({
+    port: lc?.controller.stationPort ?? 0,
+    id,
+    ca: pki.caCert,
+    password: extra.password ?? PASSWORD,
+    ...extra,
+  });
+
+describe('member connections through the LC (plan 7.2, 7.4)', () => {
+  it('replicates the station socket on the same path with its own credentials ([P4] 6.2, LC.050)', async () => {
+    await start();
+    const cs = await station('CS01');
+    expect(cs.ok).toBe(true);
+    const conn = await stub.waitForConnection('CS01');
+    expect(conn.path).toBe('/ocpp/CS01');
+    expect(conn.authorization).toBe(`Basic ${Buffer.from(`CS01:${PASSWORD}`).toString('base64')}`);
+    expect(lc?.controller.members.connected()).toEqual(['CS01']);
+  });
+
+  it('relays frames both ways byte for byte (LC.030, LC.040)', async () => {
+    await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const conn = await stub.waitForConnection('CS01');
+    const call = '[2, "m-1", "DataTransfer",  {"vendorId":"x","echo":"é"}]';
+    cs.socket.send(call);
+    await waitFor(() => conn.frames.length === 1, 'the relayed call');
+    expect(conn.frames[0]).toBe(call);
+    await waitFor(() => cs.frames.length === 1, 'the relayed reply');
+    expect(JSON.parse(cs.frames[0] ?? '')).toEqual([3, 'm-1', { echoed: 'é' }]);
+    conn.socket.send('[2,"csms-1","GetVariables",{"getVariableData":[]}]');
+    await waitFor(() => cs.frames.length === 2, 'the CSMS call');
+    expect(cs.frames[1]).toBe('[2,"csms-1","GetVariables",{"getVariableData":[]}]');
+  });
+
+  it('LC.020 uses the highest version station, LC and CSMS share', async () => {
+    await start();
+    const cs = await station('CS01', { protocols: ['ocpp1.6', 'ocpp2.0.1'] });
+    expect(cs.ok && cs.protocol).toBe('ocpp2.0.1');
+    expect((await stub.waitForConnection('CS01')).protocol).toBe('ocpp2.0.1');
+    const old = await station('CS02', { protocols: ['ocpp1.6'] });
+    expect(old.ok && old.protocol).toBe('ocpp1.6');
+    expect((await stub.waitForConnection('CS02')).protocol).toBe('ocpp1.6');
+  });
+
+  it('refuses a station with no version the LC supports (400)', async () => {
+    await start();
+    expect(await station('CS01', { protocols: ['ocpp1.5'] })).toMatchObject({
+      ok: false,
+      status: 400,
+    });
+  });
+
+  it('offers compression on both sides ([P4] Table 2)', async () => {
+    await start();
+    const cs = await station('CS01');
+    expect(cs.ok && cs.extensions).toContain('permessage-deflate');
+    expect((await stub.waitForConnection('CS01')).extensions).toContain('permessage-deflate');
+    expect((await stub.waitForConnection('LC01')).extensions).toContain('permessage-deflate');
+  });
+
+  it('refuses a station id that is not on the member list with 404 before the CSMS hears of it (F15)', async () => {
+    await start(['CS01']);
+    const before = stub.connections.length;
+    expect(await station('CS09')).toMatchObject({ ok: false, status: 404 });
+    expect(stub.connections.length).toBe(before);
+    expect(stub.refused.some((r) => r.identity === 'CS09')).toBe(false);
+  });
+
+  it('refuses every station while the member list is empty', async () => {
+    await start([]);
+    expect(await station('CS01')).toMatchObject({ ok: false, status: 404 });
+  });
+
+  it('refuses a station whose Basic user is not its id (401) and passes a CSMS refusal on (401)', async () => {
+    await start();
+    expect(await station('CS01', { username: 'CS02' })).toMatchObject({ ok: false, status: 401 });
+    expect(await station('CS01', { password: 'wrong' })).toMatchObject({ ok: false, status: 401 });
+    expect(stub.refused.at(-1)).toEqual({ identity: 'CS01', status: 401 });
+  });
+
+  it('LC.060 refuses a station while the CSMS cannot be reached (503) when no credentials are cached', async () => {
+    await start();
+    csmsDown = true;
+    expect(await station('CS01')).toMatchObject({ ok: false, status: 503 });
+  });
+
+  it('LC.022 closes the CSMS socket when the station connection is lost', async () => {
+    await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const conn = await stub.waitForConnection('CS01');
+    cs.socket.terminate();
+    await waitFor(() => conn.socket.readyState === conn.socket.CLOSED, 'the CSMS socket to close');
+    await waitFor(() => lc?.controller.members.connected().length === 0, 'the pair to end');
+  });
+
+  it('closes the station when its CSMS socket closes while online ([P4] 6.3)', async () => {
+    await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const conn = await stub.waitForConnection('CS01');
+    const closed = new Promise<number>((resolve) =>
+      cs.socket.once('close', (code) => {
+        resolve(code);
+      }),
+    );
+    conn.socket.close(1000, 'bye');
+    expect(await closed).toBe(1001);
+  });
+
+  it('a station that connects again replaces its old pair', async () => {
+    await start();
+    const first = await station('CS01');
+    if (!first.ok) throw new Error('station did not connect');
+    const firstConn = await stub.waitForConnection('CS01');
+    const second = await station('CS01');
+    expect(second.ok).toBe(true);
+    await waitFor(
+      () => firstConn.socket.readyState === firstConn.socket.CLOSED,
+      'the old CSMS socket to close',
+    );
+    expect(lc?.controller.members.connected()).toEqual(['CS01']);
+  });
+});
+
+describe('the member list DataTransfer on the own connection (F15, LCD-12)', () => {
+  it('stores the list, admits new members and disconnects removed ones', async () => {
+    await start(['CS01']);
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const own = await stub.waitForConnection('LC01');
+    const closed = new Promise<void>((resolve) =>
+      cs.socket.once('close', () => {
+        resolve();
+      }),
+    );
+    own.socket.send(
+      JSON.stringify([
+        2,
+        'ml-1',
+        'DataTransfer',
+        {
+          vendorId: 'com.evtivity.lc',
+          messageId: 'MemberList',
+          data: { schemaVersion: 1, members: ['CS02'] },
+        },
+      ]),
+    );
+    await waitFor(() => own.frames.some((f) => f.includes('"ml-1"')), 'the DataTransfer reply');
+    expect(JSON.parse(own.frames.find((f) => f.includes('"ml-1"')) ?? '')).toEqual([
+      3,
+      'ml-1',
+      { status: 'Accepted' },
+    ]);
+    await closed;
+    expect((await station('CS02')).ok).toBe(true);
+    expect(await station('CS01')).toMatchObject({ ok: false, status: 404 });
+    expect(await lc?.controller.store.getConfig('lc:memberList')).toBe('["CS02"]');
+  });
+
+  it('refuses a malformed list and keeps the old one', async () => {
+    await start(['CS01']);
+    const own = await stub.waitForConnection('LC01');
+    own.socket.send(
+      JSON.stringify([
+        2,
+        'ml-2',
+        'DataTransfer',
+        {
+          vendorId: 'com.evtivity.lc',
+          messageId: 'MemberList',
+          data: { schemaVersion: 1, members: ['CS 01'] },
+        },
+      ]),
+    );
+    own.socket.send(
+      JSON.stringify([2, 'ml-3', 'DataTransfer', { vendorId: 'other', messageId: 'MemberList' }]),
+    );
+    await waitFor(() => own.frames.some((f) => f.includes('"ml-3"')), 'the replies');
+    expect(own.frames.find((f) => f.includes('"ml-2"'))).toContain('"Rejected"');
+    expect(own.frames.find((f) => f.includes('"ml-3"'))).toContain('"UnknownVendorId"');
+    expect(lc?.controller.memberList.list()).toEqual(['CS01']);
+  });
+});
+
+describe('LC.015 through the real connections', () => {
+  it('LC.015 a Rejected own boot closes the member connections and refuses new ones until a boot that is not Rejected', async () => {
+    await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    await stub.waitForConnection('CS01');
+    const closed = new Promise<number>((resolve) =>
+      cs.socket.once('close', (code) => {
+        resolve(code);
+      }),
+    );
+    bootStatus = 'Rejected';
+    await lc?.controller.bootFlow.boot();
+    expect(lc?.controller.bootFlow.state()).toBe('rejected');
+    expect(await closed).toBe(1001);
+    expect(lc?.controller.own.isOpen()).toBe(false);
+    expect(await station('CS01')).toMatchObject({ ok: false, status: 503 });
+  });
+});

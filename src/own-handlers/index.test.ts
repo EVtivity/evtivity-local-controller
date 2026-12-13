@@ -54,6 +54,7 @@ beforeEach(async () => {
     clock,
     logger,
     onReset: (t) => resets.push(t),
+    onDataTransfer: () => Promise.resolve({ status: 'UnknownVendorId' }),
   });
 });
 

@@ -1,0 +1,118 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import type { IncomingMessage } from 'node:http';
+import { WebSocket } from 'ws';
+
+/** OCPP subprotocols, highest first (LC.020). */
+export const SUBPROTOCOLS = ['ocpp2.1', 'ocpp2.0.1', 'ocpp1.6'] as const;
+export type OcppSubprotocol = (typeof SUBPROTOCOLS)[number];
+
+export type CsmsAuth =
+  /** Profile 2: an `Authorization: Basic` header value, relayed byte for byte (LC.050). */
+  | { kind: 'basic'; header: string }
+  /** Profile 3: the LC's own client certificate (LC.082). */
+  | { kind: 'certificate'; cert: string; key: string; passphrase?: string };
+
+export interface CsmsConnectOptions {
+  /** The CSMS base URL from the bootstrap (`wss://` only). */
+  baseUrl: string;
+  /** The identity on the path: the station's for a member, the LC's for its own (LC [P4] 6.2). */
+  identity: string;
+  /** Subprotocols to offer, in preference order. */
+  protocols: readonly OcppSubprotocol[];
+  /** The CSMS root CA, the only trust anchor for the CSMS server certificate. */
+  ca: string;
+  auth: CsmsAuth;
+  handshakeTimeoutMs: number;
+}
+
+export type CsmsConnectResult =
+  | { ok: true; socket: WebSocket; protocol: OcppSubprotocol; compressed: boolean }
+  /** The CSMS refused the credentials (HTTP 401 or 403). */
+  | { ok: false; reason: 'unauthorized'; status: number }
+  /** The CSMS answered the upgrade with another status, or picked no common subprotocol. */
+  | { ok: false; reason: 'refused'; status?: number }
+  /** No answer: network, TLS or timeout. */
+  | { ok: false; reason: 'unreachable'; error: string };
+
+/** The URL of a connection: the base URL plus the identity as the last path segment ([P4] 6.2). */
+export function csmsUrlFor(baseUrl: string, identity: string): string {
+  const url = new URL(baseUrl);
+  if (url.protocol !== 'wss:') throw new Error('the CSMS URL must use wss:// (D8)');
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}/${encodeURIComponent(identity)}`;
+  return url.toString();
+}
+
+/**
+ * Opens one websocket to the CSMS over TLS with compression offered ([P4] Table 2) and resolves
+ * with the open socket or why it did not open. Never rejects.
+ */
+export function connectCsms(options: CsmsConnectOptions): Promise<CsmsConnectResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (result: CsmsConnectResult): void => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(
+        csmsUrlFor(options.baseUrl, options.identity),
+        [...options.protocols],
+        {
+          ca: options.ca,
+          perMessageDeflate: true,
+          handshakeTimeout: options.handshakeTimeoutMs,
+          minVersion: 'TLSv1.2',
+          ...(options.auth.kind === 'basic'
+            ? { headers: { Authorization: options.auth.header } }
+            : {
+                cert: options.auth.cert,
+                key: options.auth.key,
+                ...(options.auth.passphrase === undefined
+                  ? {}
+                  : { passphrase: options.auth.passphrase }),
+              }),
+        },
+      );
+    } catch (error) {
+      done({ ok: false, reason: 'unreachable', error: String(error) });
+      return;
+    }
+    socket.once('unexpected-response', (_req, res: IncomingMessage) => {
+      const status = res.statusCode ?? 0;
+      res.resume();
+      socket.terminate();
+      done(
+        status === 401 || status === 403
+          ? { ok: false, reason: 'unauthorized', status }
+          : { ok: false, reason: 'refused', status },
+      );
+    });
+    socket.once('error', (error) => {
+      // ws refuses an upgrade reply without one of the offered subprotocols.
+      const refused = /subprotocol/i.test(error.message);
+      done(
+        refused
+          ? { ok: false, reason: 'refused' }
+          : { ok: false, reason: 'unreachable', error: error.message },
+      );
+    });
+    socket.once('open', () => {
+      const protocol = socket.protocol as OcppSubprotocol;
+      if (!(options.protocols as readonly string[]).includes(protocol)) {
+        socket.close(1002, 'no common subprotocol');
+        done({ ok: false, reason: 'refused' });
+        return;
+      }
+      done({
+        ok: true,
+        socket,
+        protocol,
+        compressed: socket.extensions.includes('permessage-deflate'),
+      });
+    });
+  });
+}
