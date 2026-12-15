@@ -53,6 +53,7 @@ let sessions: { pair: MemberPair; lost: number; back: WebSocket[]; calls: string
 let accepted: string[];
 let rejected: string[];
 let states: ConnectionStates;
+let owed: () => Promise<boolean>;
 
 function members(limits: CutOffLimits = NO_LOCAL_LIMITS): MemberConnections {
   const logger = memoryLogger().logger;
@@ -78,7 +79,7 @@ function members(limits: CutOffLimits = NO_LOCAL_LIMITS): MemberConnections {
       },
     },
     offline: {
-      owed: () => Promise.resolve(false),
+      owed: () => owed(),
       checkCached: (id, password) =>
         Promise.resolve(
           cached.has(`${id}:${password}`)
@@ -150,6 +151,24 @@ beforeEach(() => {
   sessions = [];
   accepted = [];
   rejected = [];
+  owed = () => Promise.resolve(false);
+});
+
+describe('what is owed at an online admission (I6)', () => {
+  it('L15 drains when the owed read fails: an unknown queue counts as owed (fail closed)', async () => {
+    owed = () => Promise.reject(new Error('store read failed'));
+    const m = members();
+    results.push(socketResult().result);
+    open(await m.admit(basicRequest()));
+    expect(sessions[0]?.back).toHaveLength(1);
+  });
+
+  it('starts no drain when nothing is owed', async () => {
+    const m = members();
+    results.push(socketResult().result);
+    open(await m.admit(basicRequest()));
+    expect(sessions[0]?.back).toHaveLength(0);
+  });
 });
 
 describe('offline admission (LC.060 to LC.092)', () => {

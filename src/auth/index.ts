@@ -21,6 +21,12 @@ export interface AuthSettings {
   unknownAllowed(): boolean;
   /** `AuthCacheCtrlr.LifeTime` in seconds: the age limit of a cache entry without its own expiry. */
   cacheLifetimeS(): number;
+  /**
+   * The local clock the store writes a cache entry's `updatedAt` with (the system clock): the
+   * LifeTime age is measured on it, never on the CSMS-synced clock, so a clock offset or its
+   * reset after a restart cannot stretch an entry's life (L4).
+   */
+  localNow(): number;
 }
 
 /** An offline decision for one idToken. */
@@ -78,6 +84,8 @@ const STATUSES_16 = new Set(['Accepted', 'Blocked', 'Expired', 'Invalid', 'Concu
  *   after the CSMS last answered for it when the CSMS gave no expiry (never without a bound). An
  *   entry the CSMS limited to some EVSEs (`evseId`) is not used: its EVSE ids belong to the
  *   station that asked, and the cache is shared by every member (plan finding 11).
+ * - A list entry the CSMS limited to some EVSEs (`evseId`) counts only as a refusal; an Accepted
+ *   one is not used, for the same reason as a restricted cache entry (I3).
  * - Anything else is Unknown, refused unless unknown tokens are allowed.
  */
 export class LocalAuthorizer {
@@ -109,21 +117,28 @@ export class LocalAuthorizer {
           info['status'] === 'Accepted' && !Number.isNaN(expiry) && expiry <= nowMs
             ? 'Expired'
             : info['status'];
-        return {
-          status,
-          idTokenInfo: { ...info, status },
-          refused: status !== 'Accepted',
-          source: 'list',
-        };
+        const restricted = Array.isArray(info['evseId']) && info['evseId'].length > 0;
+        if (!(restricted && status === 'Accepted')) {
+          return {
+            status,
+            idTokenInfo: { ...info, status },
+            refused: status !== 'Accepted',
+            source: 'list',
+          };
+        }
       }
     }
     if (this.#settings.cacheActive()) {
       const row = await this.#store.getAuthCache(key);
       const info = row === null ? null : parseInfo(row.idTokenInfo);
       if (row !== null && info !== null && typeof info['status'] === 'string') {
-        const validUntil = row.expiresAt ?? row.updatedAt + this.#settings.cacheLifetimeS() * 1000;
+        // A CSMS expiry is CSMS time (nowMs); the LifeTime age is local time, as updatedAt (L4).
+        const valid =
+          row.expiresAt === null
+            ? this.#settings.localNow() - row.updatedAt < this.#settings.cacheLifetimeS() * 1000
+            : nowMs < row.expiresAt;
         const restricted = Array.isArray(info['evseId']) && info['evseId'].length > 0;
-        if (nowMs < validUntil && !restricted) {
+        if (valid && !restricted) {
           return {
             status: info['status'],
             idTokenInfo: info,

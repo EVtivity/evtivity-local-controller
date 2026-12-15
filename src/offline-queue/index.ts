@@ -12,6 +12,8 @@ export interface QueueStore {
   markAttempt(stationId: string, seq: number, nextAttemptAt: number): Promise<void>;
   holdQueued(stationId: string, seq: number): Promise<void>;
   heldSummary(): Promise<HeldSummary[]>;
+  queuedSummary(): Promise<{ stationId: string; count: number }[]>;
+  queuedCount(stationId: string): Promise<number>;
   releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]>;
   deleteQueued(stationId: string, seq: number): Promise<boolean>;
 }
@@ -58,6 +60,16 @@ export class OfflineQueue {
   /** The held messages per station, sorted by station id. */
   held(): Promise<HeldSummary[]> {
     return this.#store.heldSummary();
+  }
+
+  /** Members with undelivered TransactionEvents, held ones included, sorted by station id (L3). */
+  queued(): Promise<{ stationId: string; count: number }[]> {
+    return this.#store.queuedSummary();
+  }
+
+  /** The undelivered TransactionEvents of one station, held ones included (L3). */
+  queuedCount(stationId: string): Promise<number> {
+    return this.#store.queuedCount(stationId);
   }
 
   /** Releases the held messages of one station, or of all, for the next drain. */

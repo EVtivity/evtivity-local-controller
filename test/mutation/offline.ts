@@ -14,8 +14,8 @@ const MUTATIONS = [
   {
     name: 'M1 reply before commit',
     file: 'src/bridge/session.ts',
-    from: "          const refusal = await local(async () => {\n            await offline.queue.enqueue(stationId, 'TransactionEvent', raw);",
-    to: "          replyResult(id, {});\n          const refusal = await local(async () => {\n            await offline.queue.enqueue(stationId, 'TransactionEvent', raw);",
+    from: "          const checked = await local(async () => {\n            await offline.queue.enqueue(stationId, 'TransactionEvent', raw);",
+    to: "          replyResult(id, {});\n          const checked = await local(async () => {\n            await offline.queue.enqueue(stationId, 'TransactionEvent', raw);",
     tests: ['src/bridge/session-offline.test.ts'],
   },
   {
@@ -77,15 +77,15 @@ const MUTATIONS = [
   {
     name: 'M10 evse restriction',
     file: 'src/auth/index.ts',
-    from: 'if (nowMs < validUntil && !restricted)',
-    to: 'if (nowMs < validUntil)',
+    from: 'if (valid && !restricted)',
+    to: 'if (valid)',
     tests: ['src/auth'],
   },
   {
     name: 'M11 unbounded cache',
     file: 'src/auth/index.ts',
-    from: 'row.expiresAt ?? row.updatedAt + this.#settings.cacheLifetimeS() * 1000',
-    to: 'row.expiresAt ?? Infinity',
+    from: '? this.#settings.localNow() - row.updatedAt < this.#settings.cacheLifetimeS() * 1000',
+    to: '? true',
     tests: ['src/auth'],
   },
   {

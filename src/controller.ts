@@ -208,6 +208,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     cacheActive: () => deviceModel.hasFunction('AuthorizationCache'),
     unknownAllowed: () => deviceModel.value('AuthCtrlr', 'OfflineTxForUnknownIdEnabled') === 'true',
     cacheLifetimeS: () => deviceModel.integer('AuthCacheCtrlr', 'LifeTime'),
+    localNow: () => scheduler.now(),
   });
   const ownLinkUp = (): boolean => own.isOpen();
   // Local power sharing (plan Phase 5): the live member state and the zone cycle.
@@ -328,6 +329,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         },
         heldChanged: () => {
           heldMessages.report();
+        },
+        queueChanged: (stationId) => {
+          heldMessages.queueChanged(stationId);
         },
       },
       onBootRefused: dropCredentials,

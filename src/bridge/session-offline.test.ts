@@ -12,7 +12,12 @@ import { memoryLogger, settle } from '../testing/fakes.js';
 import { MemoryAuthStore, MemoryQueueStore, MemoryStatusStore } from '../testing/offline.js';
 import type { LcFunction } from '../device-model/index.js';
 import type { MemberPair } from './members.js';
-import { createBridgeSession, type BridgeSession, type OfflineServices } from './session.js';
+import {
+  createBridgeSession,
+  DRAIN_RETRY_MS,
+  type BridgeSession,
+  type OfflineServices,
+} from './session.js';
 
 class FakeSocket extends EventEmitter {
   readonly OPEN = 1;
@@ -55,7 +60,9 @@ let settings: {
 let securityEvents: string[];
 let securityInfo: string[];
 let heldChanges: number;
+let queueChanges: string[];
 let bootRefused: string[];
+let logger: ReturnType<typeof memoryLogger>;
 
 async function flush(rounds = 8): Promise<void> {
   for (let i = 0; i < rounds; i++) await settle();
@@ -70,6 +77,7 @@ function services(): OfflineServices {
       cacheActive: () => functions.includes('AuthorizationCache'),
       unknownAllowed: () => settings.unknownAllowed,
       cacheLifetimeS: () => 86_400,
+      localNow: () => scheduler.now(),
     }),
     clock: { now: () => scheduler.now(), iso: () => new Date(scheduler.now()).toISOString() },
     heartbeatIntervalS: () => 300,
@@ -84,6 +92,9 @@ function services(): OfflineServices {
     },
     heldChanged: () => {
       heldChanges++;
+    },
+    queueChanged: (id) => {
+      queueChanges.push(id);
     },
   };
 }
@@ -104,7 +115,7 @@ function session(
     functions: () => functions,
     store: { putAuthCache: () => Promise.resolve() },
     scheduler,
-    logger: memoryLogger().logger,
+    logger: logger.logger,
     messageTimeoutS: () => 30,
     offline: services(),
     onBootRefused: (id) => bootRefused.push(id),
@@ -137,7 +148,9 @@ beforeEach(() => {
   securityEvents = [];
   securityInfo = [];
   heldChanges = 0;
+  queueChanges = [];
   bootRefused = [];
+  logger = memoryLogger();
 });
 
 describe('offline answers (table 7.4, LC.120 to LC.130)', () => {
@@ -655,6 +668,101 @@ describe('drain after the CSMS returns (plan 12, LC.150 to LC.230)', () => {
     station.receive('[2,"h1","Heartbeat",{}]');
     await flush();
     expect(csms.frames().at(-1)).toEqual([2, 'h1', 'Heartbeat', {}]);
+  });
+});
+
+describe('review fixes of the offline answers and the drain', () => {
+  it('L1 leaves a TransactionEvent unanswered, still queued, when the refusal check fails', async () => {
+    session();
+    authStore.getAuthCache = () => Promise.reject(new Error('store read failed'));
+    authStore.cache.set('ISO14443:AA11', {
+      idTokenInfo: JSON.stringify({ status: 'Blocked' }),
+      expiresAt: NOW + 60_000,
+      updatedAt: NOW,
+    });
+    station.receive(`[2,"t1","TransactionEvent",${TX_STARTED}]`);
+    await flush();
+    expect(station.sent).toEqual([]);
+    expect(queueStore.rows).toHaveLength(1);
+  });
+
+  it('L2 leaves an offline Authorize unanswered when the store read fails, and the process keeps running', async () => {
+    session();
+    authStore.getLocalListEntry = () => Promise.reject(new Error('store read failed'));
+    station.receive('[2,"a1","Authorize",{"idToken":{"idToken":"AA11","type":"ISO14443"}}]');
+    await flush();
+    expect(station.sent).toEqual([]);
+    expect(logger.lines().some((l) => l['msg'] === 'station message not answered locally')).toBe(
+      true,
+    );
+  });
+
+  it('L3 reports a queue change when a TransactionEvent is queued and when it is delivered', async () => {
+    const s = session();
+    station.receive(`[2,"t1","TransactionEvent",${TX_STARTED}]`);
+    await flush();
+    expect(queueChanges).toEqual(['CS01']);
+    const drained = s.csmsBack(csms as unknown as WebSocket);
+    await flush();
+    answerCsms(ok);
+    expect(await drained).toBe('online');
+    expect(queueChanges).toEqual(['CS01', 'CS01']);
+  });
+
+  it('L5 starts a failed drain again after DRAIN_RETRY_MS while the pair drains', async () => {
+    const s = session();
+    station.receive(`[2,"t1","TransactionEvent",${TX_STARTED}]`);
+    await flush();
+    const peek = queueStore.peekQueue.bind(queueStore);
+    let fail = true;
+    queueStore.peekQueue = (id, limit) => {
+      if (fail) {
+        fail = false;
+        return Promise.reject(new Error('store read failed'));
+      }
+      return peek(id, limit);
+    };
+    expect(await s.csmsBack(csms as unknown as WebSocket)).toBe('lost');
+    expect(s.mode()).toBe('draining');
+    expect(csms.sent).toEqual([]);
+    scheduler.advance(DRAIN_RETRY_MS);
+    await flush();
+    expect(answerCsms(ok).map((f) => f[2])).toEqual(['TransactionEvent']);
+    await flush();
+    expect(s.mode()).toBe('online');
+    expect(queueStore.rows).toEqual([]);
+  });
+
+  it('M4 never goes online while a station TransactionEvent is still being stored after the last head()', async () => {
+    const s = session();
+    // The store commits the enqueue only when the test opens the gate; reads yield to the loop.
+    const enqueue = queueStore.enqueue.bind(queueStore);
+    let open: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    queueStore.enqueue = async (id, action, payload) => {
+      await gate;
+      return enqueue(id, action, payload);
+    };
+    const peek = queueStore.peekQueue.bind(queueStore);
+    queueStore.peekQueue = async (id, limit) => {
+      await settle();
+      return peek(id, limit);
+    };
+    const drained = s.csmsBack(csms as unknown as WebSocket);
+    // Draining: the station's event is answered locally and its write is still running.
+    station.receive(`[2,"t1","TransactionEvent",${TX_STARTED}]`);
+    await flush();
+    expect(s.mode()).toBe('draining');
+    open();
+    await flush();
+    // The event went through the drain before the pair went online: the order holds (I6).
+    const frames = answerCsms(ok);
+    expect(frames.map((f) => f[2])).toEqual(['TransactionEvent']);
+    expect(isLcMessageId(frames[0]?.[1] as string)).toBe(true);
+    expect(await drained).toBe('online');
+    expect(queueStore.rows).toEqual([]);
   });
 });
 

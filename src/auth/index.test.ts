@@ -18,6 +18,7 @@ function setup(overrides: Partial<Record<keyof AuthSettings, boolean | number>> 
     cacheActive: true,
     unknownAllowed: false,
     cacheLifetimeS: 3600,
+    localNow: NOW,
     ...overrides,
   };
   const auth = new LocalAuthorizer(store, {
@@ -25,6 +26,7 @@ function setup(overrides: Partial<Record<keyof AuthSettings, boolean | number>> 
     cacheActive: () => settings.cacheActive as boolean,
     unknownAllowed: () => settings.unknownAllowed as boolean,
     cacheLifetimeS: () => settings.cacheLifetimeS as number,
+    localNow: () => settings.localNow as number,
   });
   return { store, auth };
 }
@@ -93,6 +95,26 @@ describe('offline authorization (I7)', () => {
       updatedAt: NOW - 60_000,
     });
     expect(await authorize(auth)).toEqual({ idTokenInfo: { status: 'Unknown' } });
+  });
+
+  it('L4 measures the LifeTime age on the local clock the store wrote updatedAt with, not the CSMS clock', async () => {
+    // The local clock runs an hour ahead of the CSMS clock; the entry is 61 s old locally.
+    const local = NOW + 3_600_000;
+    const { store, auth } = setup({ listActive: false, cacheLifetimeS: 60, localNow: local });
+    store.cache.set(tokenKey(TOKEN), {
+      idTokenInfo: JSON.stringify({ status: 'Accepted' }),
+      expiresAt: null,
+      updatedAt: local - 61_000,
+    });
+    expect(await authorize(auth)).toEqual({ idTokenInfo: { status: 'Unknown' } });
+  });
+
+  it('I3 uses a list entry limited to some EVSEs only as a refusal, never as an acceptance', async () => {
+    const { store, auth } = setup({ cacheActive: false });
+    store.list.set(tokenKey(TOKEN), JSON.stringify({ status: 'Accepted', evseId: [1] }));
+    expect(await authorize(auth)).toEqual({ idTokenInfo: { status: 'Unknown' } });
+    store.list.set(tokenKey(TOKEN), JSON.stringify({ status: 'Blocked', evseId: [1] }));
+    expect(await authorize(auth)).toEqual({ idTokenInfo: { status: 'Blocked', evseId: [1] } });
   });
 
   it('never uses a cache entry the CSMS limited to some EVSEs (it belongs to one station)', async () => {

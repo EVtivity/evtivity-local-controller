@@ -27,6 +27,8 @@ export const STORE_METHODS = [
   'markAttempt',
   'holdQueued',
   'heldSummary',
+  'queuedSummary',
+  'queuedCount',
   'releaseHeld',
   'deleteQueued',
   'queueDepth',

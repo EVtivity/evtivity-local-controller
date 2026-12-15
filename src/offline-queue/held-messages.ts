@@ -10,7 +10,7 @@ export const HELD_MESSAGES_ID = 'HeldMessages';
 export const RETRY_HELD_MESSAGES_ID = 'RetryHeldMessages';
 
 export interface HeldMessagesOptions {
-  queue: Pick<OfflineQueue, 'held' | 'releaseHeld'>;
+  queue: Pick<OfflineQueue, 'held' | 'releaseHeld' | 'queued' | 'queuedCount'>;
   /** The LC's own connection. */
   link: {
     call(action: string, payload: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -48,7 +48,8 @@ export function parseRetryHeld(data: unknown): { stationId: string | null } | nu
 /**
  * The CSMS channel of held TransactionEvents (E13, docs/decisions.md LCD-49). The LC sends the
  * full snapshot (`HeldMessages`, sorted by station id, an empty list when nothing is held) when
- * the set changes and after every Accepted own boot. Fail-open: a send that fails is retried at
+ * the set changes and after every Accepted own boot. The snapshot also lists the members with
+ * undelivered TransactionEvents (`queued`, L3), sent again when a member enters or leaves it. Fail-open: a send that fails is retried at
  * the next change or boot. Sends run one at a time; a change during a send sends again after it,
  * so the CSMS always ends with the latest snapshot.
  */
@@ -57,6 +58,8 @@ export class HeldMessages {
   #sending = false;
   /** Bumped by every report; a send loops until no report came during it. */
   #reports = 0;
+  /** Members listed in the last `queued` list read (L3): a change of this set sends again. */
+  readonly #queued = new Set<string>();
 
   constructor(options: HeldMessagesOptions) {
     this.#o = options;
@@ -71,11 +74,32 @@ export class HeldMessages {
     void this.#send();
   }
 
+  /**
+   * A TransactionEvent of the station was queued or delivered (L3): the snapshot goes again when
+   * the station starts or stops having undelivered TransactionEvents, not for every row.
+   */
+  queueChanged(stationId: string): void {
+    void this.#o.queue.queuedCount(stationId).then(
+      (count) => {
+        if (count > 0 === this.#queued.has(stationId)) return;
+        if (count > 0) this.#queued.add(stationId);
+        else this.#queued.delete(stationId);
+        this.report();
+      },
+      (err: unknown) => {
+        this.#o.logger.warn({ err, stationId }, 'queued count not read; sent at the next change');
+      },
+    );
+  }
+
   async #send(): Promise<void> {
     try {
       for (;;) {
         const reports = this.#reports;
         const held = await this.#o.queue.held();
+        const queued = await this.#o.queue.queued();
+        this.#queued.clear();
+        for (const q of queued) this.#queued.add(q.stationId);
         await this.#o.link.call('DataTransfer', {
           vendorId: this.#o.vendorId,
           messageId: HELD_MESSAGES_ID,
@@ -86,6 +110,9 @@ export class HeldMessages {
               count: h.count,
               oldestAt: new Date(h.oldestAt).toISOString(),
             })),
+            // L3: members with undelivered TransactionEvents (held ones included), so the CSMS
+            // can warn before it removes a member whose records would be stranded.
+            queued: queued.map((q) => ({ stationId: q.stationId, count: q.count })),
           },
         });
         if (reports === this.#reports) break;

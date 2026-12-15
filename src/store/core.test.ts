@@ -398,6 +398,22 @@ describe('store tables', () => {
     expect(again.heldSummary()).toEqual([]);
   });
 
+  it('queue: the queued TransactionEvents per member, held rows included, NotifyEvents not (L3)', async () => {
+    const core = openCore();
+    await commit(core, core.enqueue('CS02', 'TransactionEvent', '{}'));
+    await commit(core, core.enqueue('CS02', 'TransactionEvent', '{}'));
+    await commit(core, core.enqueue('CS01', 'TransactionEvent', '{}'));
+    await commit(core, core.enqueue('CS03', 'NotifyEvent', '{}'));
+    await commit(core, core.holdQueued('CS01', 1));
+    expect(core.queuedSummary()).toEqual([
+      { stationId: 'CS01', count: 1 },
+      { stationId: 'CS02', count: 2 },
+    ]);
+    expect(core.queuedCount('CS02')).toBe(2);
+    expect(core.queuedCount('CS03')).toBe(0);
+    core.close();
+  });
+
   it('latest status: unsent rows and a delivery mark that never covers a newer status (LC.120)', async () => {
     const core = openCore();
     const row = {

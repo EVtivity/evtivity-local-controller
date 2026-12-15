@@ -67,6 +67,25 @@ export class MemoryQueueStore implements QueueStore {
     );
   }
 
+  queuedSummary(): Promise<{ stationId: string; count: number }[]> {
+    const counts = new Map<string, number>();
+    for (const r of this.rows) {
+      if (r.action === 'TransactionEvent')
+        counts.set(r.stationId, (counts.get(r.stationId) ?? 0) + 1);
+    }
+    return Promise.resolve(
+      [...counts.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(([stationId, count]) => ({ stationId, count })),
+    );
+  }
+
+  queuedCount(stationId: string): Promise<number> {
+    return Promise.resolve(
+      this.rows.filter((r) => r.stationId === stationId && r.action === 'TransactionEvent').length,
+    );
+  }
+
   releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]> {
     const counts = new Map<string, number>();
     for (const r of this.rows) {

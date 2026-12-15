@@ -72,6 +72,11 @@ describe('HeldMessages snapshot (LCD-49)', () => {
               { stationId: 'CS01', count: 1, oldestAt: '2026-12-15T10:00:01.000Z' },
               { stationId: 'CS02', count: 2, oldestAt: '2026-12-15T10:00:00.000Z' },
             ],
+            queued: [
+              { stationId: 'CS01', count: 1 },
+              { stationId: 'CS02', count: 2 },
+              { stationId: 'CS03', count: 1 },
+            ],
           },
         },
       },
@@ -81,7 +86,33 @@ describe('HeldMessages snapshot (LCD-49)', () => {
   it('sends an empty list after an Accepted boot, so the CSMS clears a stale list', async () => {
     held().report();
     await flush();
-    expect(calls[0]?.payload['data']).toEqual({ schemaVersion: 1, held: [] });
+    expect(calls[0]?.payload['data']).toEqual({ schemaVersion: 1, held: [], queued: [] });
+  });
+
+  it('L3 sends again when a member starts or stops having undelivered TransactionEvents, not per row', async () => {
+    const h = held();
+    h.report();
+    await flush();
+    calls = [];
+    const first = await store.enqueue('CS01', 'TransactionEvent', '{}');
+    h.queueChanged('CS01');
+    await flush();
+    expect(calls.map((c) => (c.payload['data'] as { queued: unknown }).queued)).toEqual([
+      [{ stationId: 'CS01', count: 1 }],
+    ]);
+    const second = await store.enqueue('CS01', 'TransactionEvent', '{}');
+    h.queueChanged('CS01');
+    await store.deleteQueued('CS01', first);
+    h.queueChanged('CS01');
+    await flush();
+    expect(calls).toHaveLength(1);
+    await store.deleteQueued('CS01', second);
+    h.queueChanged('CS01');
+    await flush();
+    expect(calls.map((c) => (c.payload['data'] as { queued: unknown }).queued)).toEqual([
+      [{ stationId: 'CS01', count: 1 }],
+      [],
+    ]);
   });
 
   it('waits for the Accepted own boot, and a failed send goes again at the next report', async () => {
@@ -136,6 +167,7 @@ describe('HeldMessages snapshot (LCD-49)', () => {
     expect(calls[1]?.payload['data']).toEqual({
       schemaVersion: 1,
       held: [{ stationId: 'CS01', count: 1, oldestAt: '2026-12-15T10:00:00.000Z' }],
+      queued: [{ stationId: 'CS01', count: 1 }],
     });
   });
 });
@@ -152,7 +184,14 @@ describe('RetryHeldMessages (LCD-49)', () => {
     expect(resumed).toEqual(['CS01', 'CS02']);
     expect(store.rows.every((r) => r.held === false && r.attempts === 0)).toBe(true);
     await flush();
-    expect(calls.at(-1)?.payload['data']).toEqual({ schemaVersion: 1, held: [] });
+    expect(calls.at(-1)?.payload['data']).toEqual({
+      schemaVersion: 1,
+      held: [],
+      queued: [
+        { stationId: 'CS01', count: 1 },
+        { stationId: 'CS02', count: 2 },
+      ],
+    });
   });
 
   it('limits the release to one member with stationId', async () => {
@@ -167,6 +206,10 @@ describe('RetryHeldMessages (LCD-49)', () => {
     expect(calls.at(-1)?.payload['data']).toEqual({
       schemaVersion: 1,
       held: [{ stationId: 'CS01', count: 1, oldestAt: '2026-12-15T10:00:00.000Z' }],
+      queued: [
+        { stationId: 'CS01', count: 1 },
+        { stationId: 'CS02', count: 1 },
+      ],
     });
   });
 

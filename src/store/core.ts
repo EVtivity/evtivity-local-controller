@@ -458,6 +458,30 @@ export class StoreCore {
   }
 
   /**
+   * Members with TransactionEvents stored and not yet delivered, held rows included, sorted by
+   * station id and capped at the member limit (the `queued` list of HeldMessages, L3).
+   */
+  queuedSummary(): { stationId: string; count: number }[] {
+    const rows = this.#full
+      .prepare(
+        "SELECT station_id, count(*) AS n FROM offline_queue WHERE action = 'TransactionEvent' GROUP BY station_id ORDER BY station_id LIMIT 200",
+      )
+      .all() as { station_id: string; n: number }[];
+    return rows.map((r) => ({ stationId: r.station_id, count: r.n }));
+  }
+
+  /** The undelivered TransactionEvents of one station, held rows included (L3). */
+  queuedCount(stationId: string): number {
+    return (
+      this.#full
+        .prepare(
+          "SELECT count(*) AS n FROM offline_queue WHERE station_id = ? AND action = 'TransactionEvent'",
+        )
+        .get(stationId) as { n: number }
+    ).n;
+  }
+
+  /**
    * RetryHeldMessages: clears the held mark and the attempts of the held rows (of one station,
    * or all), so the drain sends them again. Resolves with the released count per station.
    */

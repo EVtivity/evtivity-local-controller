@@ -70,6 +70,11 @@ export interface OfflineServices {
   securityEvent(type: string, techInfo: string): void;
   /** A queued TransactionEvent became held (E13, LCD-49): the HeldMessages snapshot changed. */
   heldChanged(): void;
+  /**
+   * A TransactionEvent of the station was queued or delivered: the HeldMessages snapshot lists
+   * the members with undelivered TransactionEvents (L3), so the CSMS sees them before a removal.
+   */
+  queueChanged?(stationId: string): void;
 }
 
 export interface BridgeDeps {
@@ -108,6 +113,9 @@ export type SessionMode = 'online' | 'offline' | 'draining';
 
 /** How a drain ended. */
 export type DrainResult = 'online' | 'lost';
+
+/** A drain that failed (a store error) starts again after this time, while the pair drains (L5). */
+export const DRAIN_RETRY_MS = 5_000;
 
 /** A running bridge of one pair. */
 export interface BridgeSession {
@@ -419,12 +427,25 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
           return;
         }
         try {
-          const refusal = await local(async () => {
+          const checked = await local(async () => {
             await offline.queue.enqueue(stationId, 'TransactionEvent', raw);
-            return offline.auth.transactionRefusal(payload, nowMs).catch(() => null);
+            return offline.auth.transactionRefusal(payload, nowMs).then(
+              (refusal) => ({ ok: true as const, refusal }),
+              (err: unknown) => ({ ok: false as const, err }),
+            );
           });
+          offline.queueChanged?.(stationId);
+          if (!checked.ok) {
+            // I7 fails closed (L1): a failed refusal check never answers a known-refused token as
+            // accepted. The event is queued; the station's resend is a duplicate the CSMS drops.
+            deps.logger.error(
+              { err: checked.err, stationId },
+              'refusal check failed; TransactionEvent queued, not answered',
+            );
+            return;
+          }
           // LC.121: answered only after the commit; a refused token gets its idTokenInfo (I7).
-          replyResult(id, refusal === null ? {} : { idTokenInfo: refusal });
+          replyResult(id, checked.refusal === null ? {} : { idTokenInfo: checked.refusal });
         } catch (err) {
           // Not stored, not answered: the station keeps it and retries (I6, P9).
           deps.logger.error({ err, stationId }, 'TransactionEvent not queued; not answered');
@@ -558,7 +579,10 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       if (local) {
         const rawPayload = rawCallPayload(text);
         if (rawPayload === null) return;
-        void handleLocal(id, action, payload, rawPayload);
+        // A store error leaves the station unanswered (LC.125), never the process (L2).
+        handleLocal(id, action, payload, rawPayload).catch((err: unknown) => {
+          deps.logger.error({ err, stationId, action }, 'station message not answered locally');
+        });
         return;
       }
       forwardCall(data, id, action, payload);
@@ -764,6 +788,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       if (!alive()) return 'lost'; // The link went: the message stays, no attempt counted.
       if (delivered) {
         await offline.queue.ack(stationId, head.seq);
+        if (head.action === 'TransactionEvent') offline.queueChanged?.(stationId);
         continue;
       }
       if (head.action !== 'TransactionEvent') {
@@ -801,6 +826,19 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     }
   };
 
+  /** Runs a drain; a store error retries it after DRAIN_RETRY_MS while the pair drains (L5). */
+  const startDrain = (gen: number): Promise<DrainResult> =>
+    drain(gen).catch((err: unknown) => {
+      deps.logger.error({ err, stationId }, 'drain failed; retried');
+      const again = (): boolean => !stopped && gen === generation && mode === 'draining';
+      if (again()) {
+        deps.scheduler.after(DRAIN_RETRY_MS, () => {
+          if (again()) void startDrain(gen);
+        });
+      }
+      return 'lost' as const;
+    });
+
   if (pair.csms !== undefined) {
     attach(pair.csms);
     for (const frame of pair.early.splice(0)) fromCsms(frame, false);
@@ -826,20 +864,14 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       released++; // A drain running now loops once more and finds the released rows.
       if (mode !== 'online' || csms === undefined || csms.readyState !== csms.OPEN) return;
       mode = 'draining';
-      void drain(generation).catch((err: unknown) => {
-        deps.logger.error({ err, stationId }, 'drain failed');
-      });
+      void startDrain(generation);
     },
     csmsBack(socket) {
       generation++;
       detach();
       attach(socket);
       mode = 'draining';
-      return drain(generation).catch((err: unknown) => {
-        // A store failure stops the LC (P9); the pair stays where it is meanwhile.
-        deps.logger.error({ err, stationId }, 'drain failed');
-        return 'lost' as const;
-      });
+      return startDrain(generation);
     },
     stop() {
       stopped = true;
