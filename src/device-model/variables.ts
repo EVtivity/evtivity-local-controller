@@ -34,9 +34,8 @@ export type LcFunction = (typeof LC_FUNCTIONS)[number];
 
 /**
  * The functions this build supports (the `valuesList` of `LocalController.Functions`).
- * `LocalLoadBalancing` joins with the zone cycle (plan Phase 5): enabling it earlier would make
- * the bridge intercept CSMS limits for members with nothing to enforce them (I1, I4), so until
- * then it is refused (docs/decisions.md LCD-08).
+ * `LocalLoadBalancing` joins with the zone cycle (plan Phase 5); until a build does power sharing,
+ * it is not offered and SetVariables refuses it (docs/decisions.md LCD-39).
  */
 export const SUPPORTED_FUNCTIONS: readonly LcFunction[] = [
   'AuthorizationCache',

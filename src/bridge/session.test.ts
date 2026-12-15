@@ -31,33 +31,7 @@ class FakeSocket extends EventEmitter {
 }
 
 class FakeStore implements BridgeStore {
-  profiles: {
-    stationId: string;
-    evseId: number;
-    purpose: string;
-    profileId: number;
-    profile: string;
-  }[] = [];
   auth: { idToken: string; idTokenInfo: string; expiresAt: number | null }[] = [];
-  fail = false;
-  release: (() => void) | undefined;
-  hold = false;
-  putInterceptedProfile(row: (typeof this.profiles)[number]): Promise<void> {
-    if (this.fail) return Promise.reject(new Error('disk full'));
-    const commit = (): void => {
-      this.profiles.push(row);
-    };
-    if (!this.hold) {
-      commit();
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      this.release = () => {
-        commit();
-        resolve();
-      };
-    });
-  }
   putAuthCache(row: (typeof this.auth)[number]): Promise<void> {
     this.auth.push(row);
     return Promise.resolve();
@@ -95,22 +69,31 @@ beforeEach(() => {
   scheduler = new ManualScheduler();
 });
 
-const txProfile = (purpose: string, stackLevel = 1) =>
-  JSON.stringify([
-    2,
-    'csms-7',
-    'SetChargingProfile',
-    {
-      evseId: 1,
-      chargingProfile: {
-        id: 42,
-        stackLevel,
-        chargingProfilePurpose: purpose,
-        chargingProfileKind: 'Absolute',
-        chargingSchedule: [],
-      },
-    },
-  ]);
+/**
+ * CSMS charging limit calls for a member, as received. Spacing, key order and escapes are odd on
+ * purpose: a relay that parsed and re-serialized a frame would change its bytes.
+ */
+const LIMIT_CALLS_21 = [
+  '[2,"c-1","SetChargingProfile",{"evseId":1,"chargingProfile":{"id":42,"stackLevel":1,"chargingProfilePurpose":"TxProfile","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+  '[2, "c-2", "SetChargingProfile", {"chargingProfile": {"chargingProfilePurpose": "TxDefaultProfile", "id": 43, "stackLevel": 0, "chargingProfileKind": "Absolute", "chargingSchedule": []}, "evseId": 0}]',
+  '[2,"c-3","SetChargingProfile",{"evseId":0,"chargingProfile":{"id":44,"stackLevel":9,"chargingProfilePurpose":"ChargingStationMaxProfile","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+  '[2,"c-4","SetChargingProfile",{"evseId":1,"chargingProfile":{"id":45,"stackLevel":1,"chargingProfilePurpose":"PriorityCharging","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+  '[2,"c-5","SetChargingProfile",{"evseId":0,"chargingProfile":{"id":46,"stackLevel":1,"chargingProfilePurpose":"LocalGeneration","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+  '[2,"c-6","SetChargingProfile",{"evseId":1}]',
+  '[2,"c-7","ClearChargingProfile",{"chargingProfileId":42}]',
+  '[2,"c-8","ClearChargingProfile",{"chargingProfileCriteria":{"chargingProfilePurpose":"ChargingStationMaxProfile","stackLevel":1}}]',
+  '[2,"c-9","RequestStartTransaction",{"idToken":{"idToken":"\\u0041A","type":"ISO14443"},"remoteStartId":7,"evseId":1,"chargingProfile":{"id":47,"stackLevel":0,"chargingProfilePurpose":"TxProfile","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+  '[2,"c-10","UsePriorityCharging",{"transactionId":"t-1","activate":true}]',
+  '[2,"c-11","RequestStopTransaction",{"transactionId":"t-1"}]',
+];
+
+const LIMIT_CALLS_16 = [
+  '[2,"c-1","SetChargingProfile",{"connectorId":1,"csChargingProfiles":{"chargingProfileId":9,"stackLevel":2,"chargingProfilePurpose":"TxProfile","chargingProfileKind":"Absolute","chargingSchedule":{}}}]',
+  '[2,"c-2","SetChargingProfile",{"connectorId":0,"csChargingProfiles":{"chargingProfileId":10,"stackLevel":2,"chargingProfilePurpose":"TxDefaultProfile","chargingProfileKind":"Absolute","chargingSchedule":{}}}]',
+  '[2,"c-3","SetChargingProfile",{"connectorId":0,"csChargingProfiles":{"chargingProfileId":11,"stackLevel":5,"chargingProfilePurpose":"ChargePointMaxProfile","chargingProfileKind":"Absolute","chargingSchedule":{}}}]',
+  '[2,"c-4","ClearChargingProfile",{"id":9}]',
+  '[2,"c-5","RemoteStartTransaction",{"idTag":"AA","connectorId":1,"chargingProfile":{"chargingProfileId":12,"stackLevel":0,"chargingProfilePurpose":"TxProfile","chargingProfileKind":"Absolute","chargingSchedule":{}}}]',
+];
 
 describe('relay (LC.030, LC.040)', () => {
   it('LC.030 forwards every station call to the CSMS and every CSMS call to the station, byte for byte', () => {
@@ -228,16 +211,15 @@ describe('Proxy (LC03)', () => {
     functions = ['Proxy'];
   });
 
-  it('LC03.FR.010 passes every CSMS message to the station unaltered, even a profile it would fold in', () => {
+  it('LC03.FR.010 passes every CSMS message to the station unaltered, charging limits included', () => {
     bridge();
     const frames = [
-      txProfile('TxProfile'),
+      ...LIMIT_CALLS_21,
       '[3,"s-1",{"idTokenInfo":{"status":"Accepted"}}]',
       'garbage',
     ];
     for (const f of frames) csms.receive(f);
     expect(station.sent).toEqual(frames);
-    expect(store.profiles).toEqual([]);
     expect(store.auth).toEqual([]);
   });
 
@@ -260,100 +242,47 @@ describe('Proxy (LC03)', () => {
   });
 });
 
-describe('CSMS limits for members (table 7.4, LC01.FR.030, I4)', () => {
-  beforeEach(() => {
-    functions = ['LocalLoadBalancing'];
-  });
+describe('CSMS charging limits for members pass through unchanged (LCD-39)', () => {
+  const functionSets: { active: LcFunction[] }[] = [
+    { active: [] },
+    { active: ['AuthorizationCache'] },
+    { active: ['AuthorizationCache', 'LocalAuthorizationList'] },
+    { active: ['LocalLoadBalancing', 'AuthorizationCache'] },
+  ];
 
-  it('LC01.FR.030 does not forward a CSMS TxProfile or TxDefaultProfile; it stores it, then answers Accepted', async () => {
+  it.each(functionSets)(
+    'relays 2.1 limit calls byte for byte with functions $active',
+    ({ active }) => {
+      functions = active;
+      bridge();
+      for (const f of LIMIT_CALLS_21) csms.receive(f);
+      expect(station.sent).toEqual(LIMIT_CALLS_21);
+      expect(csms.sent).toEqual([]);
+      expect(store.auth).toEqual([]);
+    },
+  );
+
+  it.each(functionSets)(
+    'relays 1.6 limit calls byte for byte with functions $active',
+    ({ active }) => {
+      functions = active;
+      bridge('ocpp1.6');
+      for (const f of LIMIT_CALLS_16) csms.receive(f);
+      expect(station.sent).toEqual(LIMIT_CALLS_16);
+      expect(csms.sent).toEqual([]);
+    },
+  );
+
+  it('relays the station replies to those calls back to the CSMS unchanged', () => {
     bridge();
-    store.hold = true;
-    csms.receive(txProfile('TxProfile'));
-    await settle();
-    expect(station.sent).toEqual([]);
-    expect(csms.sent).toEqual([]);
-    store.release?.();
-    await settle();
-    expect(csms.sent).toEqual(['[3,"csms-7",{"status":"Accepted"}]']);
-    expect(store.profiles[0]).toMatchObject({
-      stationId: 'CS01',
-      evseId: 1,
-      purpose: 'TxProfile',
-      profileId: 42,
-    });
-    store.hold = false;
-    csms.receive(txProfile('TxDefaultProfile'));
-    await settle();
-    expect(store.profiles.map((p) => p.purpose)).toEqual(['TxProfile', 'TxDefaultProfile']);
-    expect(station.sent).toEqual([]);
-  });
-
-  it('folds in a station limit at or above the LC stack level and forwards one below it', async () => {
-    bridge();
-    csms.receive(txProfile('ChargingStationMaxProfile', 1));
-    await settle();
-    expect(station.sent).toEqual([]);
-    csms.receive(txProfile('ChargingStationMaxProfile', 0));
-    expect(station.sent).toHaveLength(1);
-  });
-
-  it('folds in 1.6 TxProfile, TxDefaultProfile and ChargePointMaxProfile the same way', async () => {
-    bridge('ocpp1.6');
-    for (const purpose of ['TxProfile', 'TxDefaultProfile', 'ChargePointMaxProfile']) {
-      csms.receive(
-        JSON.stringify([
-          2,
-          `c-${purpose}`,
-          'SetChargingProfile',
-          {
-            connectorId: 1,
-            csChargingProfiles: {
-              chargingProfileId: 9,
-              stackLevel: 2,
-              chargingProfilePurpose: purpose,
-              chargingProfileKind: 'Absolute',
-              chargingSchedule: {},
-            },
-          },
-        ]),
-      );
-    }
-    await settle();
-    expect(station.sent).toEqual([]);
-    expect(store.profiles.map((p) => p.purpose)).toEqual([
-      'TxProfile',
-      'TxDefaultProfile',
-      'ChargePointMaxProfile',
-    ]);
-    expect(csms.sent.every((f) => f.includes('"Accepted"'))).toBe(true);
-  });
-
-  it('never answers Accepted for a profile it could not store', async () => {
-    bridge();
-    store.fail = true;
-    csms.receive(txProfile('TxProfile'));
-    await settle();
-    expect(csms.sent).toHaveLength(1);
-    expect((JSON.parse(csms.sent[0] ?? '') as unknown[]).slice(0, 3)).toEqual([
-      4,
-      'csms-7',
-      'InternalError',
-    ]);
-    expect(station.sent).toEqual([]);
-  });
-
-  it('forwards the same profiles while LocalLoadBalancing is off', () => {
-    functions = ['AuthorizationCache'];
-    bridge();
-    csms.receive(txProfile('TxProfile'));
-    expect(station.sent).toEqual([txProfile('TxProfile')]);
-  });
-
-  it('forwards other SetChargingProfile shapes and other actions', () => {
-    bridge();
-    csms.receive('[2,"c-1","SetChargingProfile",{"evseId":1}]');
-    csms.receive('[2,"c-2","ClearChargingProfile",{"chargingProfileId":42}]');
-    expect(station.sent).toHaveLength(2);
+    for (const f of LIMIT_CALLS_21) csms.receive(f);
+    const replies = [
+      '[3,"c-1",{"status":"Accepted"}]',
+      '[3, "c-4", {"status": "Rejected", "statusInfo": {"reasonCode": "UnknownEvse"}}]',
+      '[4,"c-10","NotImplemented","",{}]',
+    ];
+    for (const r of replies) station.receive(r);
+    expect(csms.sent).toEqual(replies);
   });
 });
 

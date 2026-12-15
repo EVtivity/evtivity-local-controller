@@ -30,7 +30,6 @@ export const REQUIRED_IDS: readonly string[] = [
   // Task 2.4: bridge.
   'LC.030',
   'LC.040',
-  'LC01.FR.030',
   'LC02.FR.030',
   'LC03.FR.010',
   'LC03.FR.020',

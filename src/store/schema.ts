@@ -7,9 +7,8 @@
  * rerun after a crash between the DDL and the version bump is safe.
  *
  * Schema v1 holds the nine tables of plan Task 2.1 plus three the plan describes elsewhere
- * (docs/decisions.md, LCD-04): `intercepted_profiles` (CSMS profiles for members that table 7.4
- * folds into the member caps, kept across a restart), `latest_reading` (one row per EVSE, 7.9)
- * and `allocation_log` (diagnostics, 7 days, 7.9).
+ * (docs/decisions.md, LCD-04): `intercepted_profiles` (dropped in v3, LCD-39), `latest_reading`
+ * (one row per EVSE, 7.9) and `allocation_log` (diagnostics, 7 days, 7.9).
  */
 export interface Migration {
   version: number;
@@ -123,6 +122,12 @@ export const MIGRATIONS: readonly Migration[] = [
       `DROP TABLE IF EXISTS credentials`,
       `ALTER TABLE credentials_v2 RENAME TO credentials`,
     ],
+  },
+  {
+    // v3 (LCD-39): the bridge relays CSMS charging limits unchanged, so the table of intercepted
+    // member profiles goes.
+    version: 3,
+    statements: [`DROP TABLE IF EXISTS intercepted_profiles`],
   },
 ];
 

@@ -99,7 +99,7 @@ describe('functions and the controller variables (LC01, LC02, LC03)', () => {
     expect(later.hasFunction('LocalLoadBalancing')).toBe(true);
   });
 
-  it('refuses LocalLoadBalancing until the zone cycle exists (docs/decisions.md LCD-08)', async () => {
+  it('refuses LocalLoadBalancing until the zone cycle exists (docs/decisions.md LCD-39)', async () => {
     const [result] = await set('LocalController', 'Functions', 'LocalLoadBalancing');
     expect(result?.attributeStatus).toBe('Rejected');
     expect(model.functions()).toEqual(['Proxy']);

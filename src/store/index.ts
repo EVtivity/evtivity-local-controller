@@ -22,7 +22,6 @@ export type {
   ConnectionStateName,
   CredentialRow,
   FencedText,
-  InterceptedProfileRow,
   QueuedMessage,
   ReadingRow,
   StatusRow,

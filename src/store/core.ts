@@ -79,15 +79,6 @@ export interface AuthCacheRow {
   updatedAt: number;
 }
 
-export interface InterceptedProfileRow {
-  stationId: string;
-  evseId: number;
-  purpose: string;
-  profileId: number;
-  profile: string;
-  receivedAt: number;
-}
-
 function isSqliteError(error: unknown, ...codes: string[]): boolean {
   return (
     error instanceof Error &&
@@ -168,8 +159,7 @@ export function migrate(db: Db): number {
 /**
  * The store's synchronous core, run inside the store worker thread (plan 7.9). Two connections
  * on one WAL file: FULL for what must survive a power loss once acknowledged (limit records,
- * budget, offline queue, credentials, configuration, connection states, auth data, intercepted
- * profiles), NORMAL for readings, status and the allocation log.
+ * budget, offline queue, credentials, configuration, connection states and auth data), NORMAL for readings, status and the allocation log.
  */
 export class StoreCore {
   readonly #lock: Db;
@@ -609,41 +599,6 @@ export class StoreCore {
       state: ConnectionStateName;
     }[];
     return Object.fromEntries(rows.map((r) => [r.station_id, r.state]));
-  }
-
-  // CSMS profiles for members, intercepted at the bridge (table 7.4, LC01.FR.030): FULL.
-
-  putInterceptedProfile(row: Omit<InterceptedProfileRow, 'receivedAt'>): Promise<void> {
-    const now = this.#now();
-    return this.#fullCommit.submit((db) => {
-      db.prepare(
-        'INSERT INTO intercepted_profiles (station_id, evse_id, purpose, profile_id, profile, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (station_id, evse_id, purpose, profile_id) DO UPDATE SET profile = excluded.profile, received_at = excluded.received_at',
-      ).run(row.stationId, row.evseId, row.purpose, row.profileId, row.profile, now);
-    });
-  }
-
-  listInterceptedProfiles(stationId: string): InterceptedProfileRow[] {
-    return (
-      this.#full
-        .prepare(
-          'SELECT station_id, evse_id, purpose, profile_id, profile, received_at FROM intercepted_profiles WHERE station_id = ? ORDER BY evse_id, purpose, profile_id',
-        )
-        .all(stationId) as {
-        station_id: string;
-        evse_id: number;
-        purpose: string;
-        profile_id: number;
-        profile: string;
-        received_at: number;
-      }[]
-    ).map((r) => ({
-      stationId: r.station_id,
-      evseId: r.evse_id,
-      purpose: r.purpose,
-      profileId: r.profile_id,
-      profile: r.profile,
-      receivedAt: r.received_at,
-    }));
   }
 }
 

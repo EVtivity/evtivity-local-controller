@@ -108,6 +108,28 @@ describe('member connections through the LC (plan 7.2, 7.4)', () => {
     expect(cs.frames[1]).toBe('[2,"csms-1","GetVariables",{"getVariableData":[]}]');
   });
 
+  it('relays CSMS charging limit calls to the member byte for byte and their replies back (LCD-39)', async () => {
+    await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const conn = await stub.waitForConnection('CS01');
+    const calls = [
+      '[2,"c-1","SetChargingProfile",{"evseId":1,"chargingProfile":{"id":42,"stackLevel":1,"chargingProfilePurpose":"TxProfile","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+      '[2, "c-2", "SetChargingProfile", {"chargingProfile": {"chargingProfilePurpose": "ChargingStationMaxProfile", "id": 43, "stackLevel": 9, "chargingProfileKind": "Absolute", "chargingSchedule": []}, "evseId": 0}]',
+      '[2,"c-3","SetChargingProfile",{"evseId":0,"chargingProfile":{"id":44,"stackLevel":1,"chargingProfilePurpose":"LocalGeneration","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+      '[2,"c-4","ClearChargingProfile",{"chargingProfileId":42}]',
+      '[2,"c-5","RequestStartTransaction",{"idToken":{"idToken":"\\u0041A","type":"ISO14443"},"remoteStartId":7,"chargingProfile":{"id":45,"stackLevel":0,"chargingProfilePurpose":"TxProfile","chargingProfileKind":"Absolute","chargingSchedule":[]}}]',
+      '[2,"c-6","UsePriorityCharging",{"transactionId":"t-1","activate":true}]',
+    ];
+    for (const call of calls) conn.socket.send(call);
+    await waitFor(() => cs.frames.length === calls.length, 'the relayed limit calls');
+    expect(cs.frames).toEqual(calls);
+    const replies = calls.map((_, i) => `[3,"c-${String(i + 1)}",{"status":"Accepted"}]`);
+    for (const reply of replies) cs.socket.send(reply);
+    await waitFor(() => conn.frames.length === replies.length, 'the relayed replies');
+    expect(conn.frames).toEqual(replies);
+  });
+
   it('LC.020 uses the highest version station, LC and CSMS share', async () => {
     await start();
     const cs = await station('CS01', { protocols: ['ocpp1.6', 'ocpp2.0.1'] });

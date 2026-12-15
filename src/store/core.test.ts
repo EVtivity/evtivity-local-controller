@@ -309,6 +309,24 @@ describe('store tables', () => {
     db.close();
   });
 
+  it('schema v3 drops the intercepted profiles table of v1 with its rows (LCD-39)', () => {
+    const db = new Database(':memory:');
+    for (const migration of MIGRATIONS.slice(0, 2)) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    db.pragma('user_version = 2');
+    db.prepare(
+      "INSERT INTO intercepted_profiles (station_id, evse_id, purpose, profile_id, profile, received_at) VALUES ('CS01', 1, 'TxProfile', 7, '{}', 5)",
+    ).run();
+    expect(migrate(db)).toBe(SCHEMA_VERSION);
+    const tables = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+    ).map((r) => r.name);
+    expect(tables).not.toContain('intercepted_profiles');
+    expect(tables).toContain('connections');
+    db.close();
+  });
+
   it('offline queue: attempts and delete', async () => {
     const core = openCore();
     await commit(core, core.enqueue('CS01', 'NotifyEvent', '{}'));
@@ -332,7 +350,7 @@ describe('store tables', () => {
     expect(core.allocationLogSize()).toBe(1);
   });
 
-  it('auth cache, local list with its version, connection states, intercepted profiles', async () => {
+  it('auth cache, local list with its version, connection states', async () => {
     const core = openCore();
     await commit(
       core,
@@ -364,17 +382,6 @@ describe('store tables', () => {
     await commit(core, core.setConnectionState('CS01', 'bridged'));
     expect(core.connectionStates()).toEqual({ CS01: 'bridged' });
 
-    await commit(
-      core,
-      core.putInterceptedProfile({
-        stationId: 'CS01',
-        evseId: 1,
-        purpose: 'TxProfile',
-        profileId: 7,
-        profile: '{}',
-      }),
-    );
-    expect(core.listInterceptedProfiles('CS01')).toHaveLength(1);
     expect(core.getAllConfig()).toMatchObject({ 'LocalAuthListCtrlr.Version': '4' });
   });
 

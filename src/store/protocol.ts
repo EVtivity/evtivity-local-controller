@@ -41,8 +41,6 @@ export const STORE_METHODS = [
   'getLocalListEntry',
   'setConnectionState',
   'connectionStates',
-  'putInterceptedProfile',
-  'listInterceptedProfiles',
 ] as const satisfies readonly (keyof StoreCore)[];
 
 export type StoreMethod = (typeof STORE_METHODS)[number];

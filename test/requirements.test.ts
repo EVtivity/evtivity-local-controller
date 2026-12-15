@@ -9,11 +9,11 @@ describe('requirement list check', () => {
   it('finds requirement ids at the start of test titles only', () => {
     const source = [
       "it('LC.121 answers {} and queues', () => {});",
-      'it("LC01.FR.030 intercepts a member TxProfile", () => {});',
+      'it("LC02.FR.030 fills the shared cache", () => {});',
       "it('relays LC.030 frames', () => {});",
       "describe('LC.040 replies', () => {});",
     ].join('\n');
-    expect(requirementIdsIn(source)).toEqual(['LC.121', 'LC01.FR.030']);
+    expect(requirementIdsIn(source)).toEqual(['LC.121', 'LC02.FR.030']);
   });
 
   it('every required requirement id has a named test', async () => {
