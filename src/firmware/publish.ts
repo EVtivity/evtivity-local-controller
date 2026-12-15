@@ -29,8 +29,21 @@ export const STORE_RESERVE_BYTES = 256 * 1024 * 1024;
 export const SPACE_CHECK_BYTES = 64 * 1024 * 1024;
 /** Member downloads of one file at once; more get 503 and retry (L8). */
 export const MAX_SERVING_PER_FILE = 32;
+/** Downloads of one file from one address at once (L8): one host cannot take every slot. */
+export const MAX_SERVING_PER_ADDRESS = 2;
 /** A member download socket idle this long is closed, so it cannot pin a file forever (L8). */
 export const SERVE_IDLE_MS = 60_000;
+/**
+ * The slowest read a member download may take (L8): a download ends at the file size over this
+ * rate plus SERVE_DEADLINE_MARGIN_MS, so a trickle reader cannot hold a slot past it.
+ */
+export const SERVE_FLOOR_BYTES_PER_S = 64 * 1024;
+export const SERVE_DEADLINE_MARGIN_MS = 60_000;
+
+/** The longest one download of `size` bytes may take (L8). */
+export function serveDeadlineMs(size: number): number {
+  return Math.ceil((size / SERVE_FLOOR_BYTES_PER_S) * 1000) + SERVE_DEADLINE_MARGIN_MS;
+}
 
 const RECORD_KEY = 'lc:firmwarePublications';
 const LAST_KEY = 'lc:publishStatusLast';
@@ -113,6 +126,8 @@ export class FirmwarePublisher {
   readonly #maxBytes: number;
   /** Member downloads in progress, per checksum (L04.FR.04). */
   readonly #serving = new Map<string, number>();
+  /** Member downloads in progress, per checksum and remote address (L8). */
+  readonly #servingByAddress = new Map<string, number>();
   readonly #downloads = new Map<string, AbortController>();
   /** Statuses not delivered while the own boot was not Accepted; sent at the next `flush`. */
   #unsent: Record<string, unknown>[] = [];
@@ -491,8 +506,12 @@ export class FirmwarePublisher {
       res.writeHead(p === undefined ? 404 : 405).end();
       return true;
     }
-    if ((this.#serving.get(checksum) ?? 0) >= (this.#o.maxServingPerFile ?? MAX_SERVING_PER_FILE)) {
-      // L8: a bounded number of member downloads per file; the member retries later.
+    const addressKey = `${checksum}|${req.socket.remoteAddress ?? ''}`;
+    if (
+      (this.#servingByAddress.get(addressKey) ?? 0) >= MAX_SERVING_PER_ADDRESS ||
+      (this.#serving.get(checksum) ?? 0) >= (this.#o.maxServingPerFile ?? MAX_SERVING_PER_FILE)
+    ) {
+      // L8: bounded downloads per file and address, and per file in all; the member retries.
       res.writeHead(503, { 'retry-after': '60' }).end();
       return true;
     }
@@ -502,15 +521,27 @@ export class FirmwarePublisher {
     });
     const file = this.#filePath(checksum);
     this.#serving.set(checksum, (this.#serving.get(checksum) ?? 0) + 1);
+    this.#servingByAddress.set(addressKey, (this.#servingByAddress.get(addressKey) ?? 0) + 1);
+    let deadline: { cancel(): void } | undefined;
     let released = false;
     const release = (): void => {
       if (released) return;
       released = true;
+      deadline?.cancel();
       this.#serving.set(checksum, (this.#serving.get(checksum) ?? 1) - 1);
+      const left = (this.#servingByAddress.get(addressKey) ?? 1) - 1;
+      if (left > 0) this.#servingByAddress.set(addressKey, left);
+      else this.#servingByAddress.delete(addressKey);
     };
     res.once('close', release);
     stat(file).then(
       (info) => {
+        if (released) return;
+        // L8: an absolute deadline sized to the file closes a trickle reader.
+        deadline = this.#o.scheduler.after(serveDeadlineMs(info.size), () => {
+          this.#o.logger.warn({ checksum }, 'firmware download past its deadline; closed');
+          res.destroy();
+        });
         res.writeHead(200, {
           'content-type': 'application/octet-stream',
           'content-length': String(info.size),

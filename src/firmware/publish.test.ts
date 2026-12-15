@@ -9,13 +9,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualScheduler } from '../lib/scheduler.js';
-import { waitFor } from '../testing/csms-stub.js';
+import { waitFor, waitForValue } from '../testing/csms-stub.js';
 import { memoryLogger, settle } from '../testing/fakes.js';
 import {
   FirmwarePublisher,
   MAX_PUBLISHED,
+  MAX_SERVING_PER_ADDRESS,
   MAX_SERVING_PER_FILE,
   STORE_RESERVE_BYTES,
+  serveDeadlineMs,
 } from './publish.js';
 
 const FILE = Buffer.from('station firmware image v2\n'.repeat(1000));
@@ -340,6 +342,52 @@ describe('review fixes of published firmware', () => {
     });
     hold.pause();
     expect((await download(port, `/firmware/${bigMd5}/x`)).status).toBe(503);
+    hold.destroy();
+  });
+});
+
+describe('L8 follow-up: per-address cap and a download deadline', () => {
+  const big = Buffer.alloc(16 * 1024 * 1024, 7);
+  const bigMd5 = createHash('md5').update(big).digest('hex');
+
+  async function held(port: number): Promise<import('node:http').IncomingMessage> {
+    const res = await new Promise<import('node:http').IncomingMessage>((resolve) => {
+      get({ host: '127.0.0.1', port, path: `/firmware/${bigMd5}/x`, agent: false }, resolve);
+    });
+    res.pause();
+    return res;
+  }
+
+  it(`refuses a ${String(MAX_SERVING_PER_ADDRESS + 1)}th download of one file from one address with 503, below the per-file cap`, async () => {
+    const p = create({ maxServingPerFile: 10 });
+    await p.start();
+    respond = () => new Response(big);
+    await p.onPublish(publishRequest({ checksum: bigMd5 }));
+    await runUntil('Published');
+    const port = await serveOn(p);
+    const holds = [];
+    for (let i = 0; i < MAX_SERVING_PER_ADDRESS; i++) holds.push(await held(port));
+    expect((await download(port, `/firmware/${bigMd5}/x`)).status).toBe(503);
+    for (const h of holds) h.destroy();
+  });
+
+  it('closes a download still open past its deadline (file size at the floor rate plus a margin)', async () => {
+    const p = create();
+    await p.start();
+    respond = () => new Response(big);
+    await p.onPublish(publishRequest({ checksum: bigMd5 }));
+    await runUntil('Published');
+    const port = await serveOn(p);
+    const hold = await held(port);
+    scheduler.advance(serveDeadlineMs(big.length) - 1);
+    await settle();
+    expect((await p.onUnpublish(bigMd5)).status).toBe('DownloadOngoing');
+    scheduler.advance(1);
+    // The slot is free again: unpublishing is no longer refused.
+    await waitForValue(
+      async () => ((await p.onUnpublish(bigMd5)).status === 'Unpublished' ? true : null),
+      'the slot freed',
+    );
     hold.destroy();
   });
 });
