@@ -4,7 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryLogger } from '../testing/fakes.js';
 import { createTestPki, type TestPki } from '../testing/pki.js';
 import {
@@ -179,6 +179,71 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
       }),
     ).toMatchObject({ status: 'Rejected', reason: 'DNS name mismatch' });
     expect(applied).toHaveLength(0);
+  });
+
+  it('a triggered request goes at once while a request is open, and its key replaces the open one (LCD-53)', async () => {
+    await manager.maybeRequest();
+    const firstKey = store.internal(LC_CERT_KEYS.pendingKey);
+    expect(await manager.maybeRequest()).toBe('waiting');
+    now += 1000;
+    expect(await manager.forceRequest()).toBe('requested');
+    expect(calls.map(([action]) => action)).toEqual(['SignCertificate', 'SignCertificate']);
+    expect(calls[1]?.[1]['customData']).toEqual(LC_CERTIFICATE_CUSTOM_DATA);
+    expect(store.internal(LC_CERT_KEYS.pendingKey)).not.toBe(firstKey);
+    expect(store.internal(LC_CERT_KEYS.pendingAt)).toBe(String(now));
+    // The certificate for the replaced request no longer installs; the new one does.
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: signCsr(calls[0]?.[1]['csr'] as string),
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toMatchObject({ status: 'Rejected', reason: 'key mismatch' });
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: signCsr(calls[1]?.[1]['csr'] as string),
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toEqual({ status: 'Accepted' });
+    // An installed, current certificate is replaced too.
+    expect(await manager.forceRequest()).toBe('requested');
+    expect(calls).toHaveLength(3);
+  });
+
+  it('a triggered request while one is being sent sends no second (LCD-53)', async () => {
+    let answer: (() => void) | undefined;
+    const slow = new LcCertificate({
+      store,
+      link: {
+        call: (action, payload) => {
+          calls.push([action, payload]);
+          return new Promise((resolve) => {
+            answer = () => {
+              resolve({ status: 'Accepted' });
+            };
+          });
+        },
+      },
+      identity: 'LC01',
+      lcUrl: () => lcUrl,
+      now: () => now,
+      logger: memoryLogger().logger,
+      apply: () => undefined,
+    });
+    const first = slow.forceRequest();
+    expect(await slow.forceRequest()).toBe('waiting');
+    await vi.waitFor(() => {
+      expect(answer).toBeDefined();
+    });
+    answer?.();
+    expect(await first).toBe('requested');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('a triggered request without a DNS name sends nothing', async () => {
+    lcUrl = 'wss://10.0.0.5:8443/ocpp';
+    expect(manager.canRequest()).toBe(false);
+    expect(await manager.forceRequest()).toBe('no-dns-name');
+    expect(calls).toHaveLength(0);
   });
 
   it('asks for nothing while OcppLcUrl names an IP address', async () => {

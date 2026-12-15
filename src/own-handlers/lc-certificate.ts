@@ -122,6 +122,26 @@ export class LcCertificate {
     if (current !== null && now < renewAt(current.notBefore, current.notAfter)) return 'not-needed';
     const pendingAt = Number(this.#o.store.internal(LC_CERT_KEYS.pendingAt) ?? '0');
     if (now - pendingAt < PENDING_RETRY_MS) return 'waiting';
+    return this.#request(now);
+  }
+
+  /** True when `OcppLcUrl` names a DNS name, so a certificate can be requested (LC.019). */
+  canRequest(): boolean {
+    return dnsNameOf(this.#o.lcUrl()) !== null;
+  }
+
+  /**
+   * The CSMS triggered the LCCertificate (TriggerMessage SignChargingStationCertificate with the
+   * LCCertificate customData, docs/decisions.md LCD-53): a new request at once, whatever the
+   * installed certificate and an open request say; its key replaces the open request's key.
+   * A request already being sent is not doubled ('waiting').
+   */
+  forceRequest(): Promise<'requested' | 'waiting' | 'no-dns-name'> {
+    if (this.#requesting) return Promise.resolve('waiting');
+    return this.#request(this.#o.now());
+  }
+
+  async #request(now: number): Promise<'requested' | 'no-dns-name'> {
     const dnsName = dnsNameOf(this.#o.lcUrl());
     if (dnsName === null) {
       this.#o.logger.error(

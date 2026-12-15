@@ -17,6 +17,7 @@ let flow: OwnBootFlow;
 let handlers: ReturnType<typeof createOwnHandlers>;
 let bootStatus: 'Pending' | 'Accepted';
 let list: { version: number; entries: Map<string, string>; cacheCleared: number };
+let certificate: { dnsName: boolean; forced: number };
 
 beforeEach(async () => {
   scheduler = new ManualScheduler(Date.parse('2026-12-12T10:00:00.000Z'));
@@ -24,6 +25,7 @@ beforeEach(async () => {
   resets = [];
   bootStatus = 'Pending';
   list = { version: 0, entries: new Map(), cacheCleared: 0 };
+  certificate = { dnsName: true, forced: 0 };
   const link: OwnLink = {
     call(action, payload) {
       calls.push({ action, payload });
@@ -58,6 +60,13 @@ beforeEach(async () => {
     onReset: (t) => resets.push(t),
     onDataTransfer: () => Promise.resolve({ status: 'UnknownVendorId' }),
     onCertificateSigned: () => Promise.resolve({ status: 'Rejected', reason: 'no open request' }),
+    lcCertificate: {
+      canRequest: () => certificate.dnsName,
+      forceRequest: () => {
+        certificate.forced++;
+        return Promise.resolve('requested');
+      },
+    },
     authData: {
       listVersion: () => Promise.resolve(list.version),
       writeList: (mode, version, entries) => {
@@ -232,5 +241,50 @@ describe('own connection handlers (plan 7.3)', () => {
     expect(
       await handlers.handle('TriggerMessage', { requestedMessage: 'Heartbeat', evse: { id: 1 } }),
     ).toEqual({ payload: { status: 'Rejected' } });
+  });
+
+  const lcCertificateTrigger = {
+    requestedMessage: 'SignChargingStationCertificate',
+    customData: {
+      vendorId: 'org.openchargealliance.othercertificate',
+      otherCertificateType: 'LCCertificate',
+    },
+  };
+
+  it('TriggerMessage of the LCCertificate answers Accepted and requests a new certificate after the reply (LCD-53)', async () => {
+    expect(await handlers.handle('TriggerMessage', lcCertificateTrigger)).toEqual({
+      payload: { status: 'Accepted' },
+    });
+    expect(certificate.forced).toBe(0);
+    scheduler.advance(0);
+    expect(certificate.forced).toBe(1);
+  });
+
+  it('TriggerMessage SignChargingStationCertificate is Rejected without the LCCertificate customData, for an EVSE, or without a DNS name (LCD-53)', async () => {
+    for (const request of [
+      { requestedMessage: 'SignChargingStationCertificate' },
+      {
+        requestedMessage: 'SignChargingStationCertificate',
+        customData: {
+          vendorId: 'org.openchargealliance.othercertificate',
+          otherCertificateType: 'V2GCertificate',
+        },
+      },
+      {
+        requestedMessage: 'SignChargingStationCertificate',
+        customData: { vendorId: 'com.example', otherCertificateType: 'LCCertificate' },
+      },
+      { ...lcCertificateTrigger, evse: { id: 1 } },
+    ]) {
+      expect(await handlers.handle('TriggerMessage', request)).toEqual({
+        payload: { status: 'Rejected' },
+      });
+    }
+    certificate.dnsName = false;
+    expect(await handlers.handle('TriggerMessage', lcCertificateTrigger)).toEqual({
+      payload: { status: 'Rejected' },
+    });
+    scheduler.advance(0);
+    expect(certificate.forced).toBe(0);
   });
 });

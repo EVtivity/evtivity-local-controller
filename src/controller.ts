@@ -411,6 +411,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     },
     onDataTransfer,
     onCertificateSigned: (req) => lcCertificate.onCertificateSigned(req),
+    lcCertificate,
     authData: {
       listVersion: async () => Number((await store.getConfig('LocalAuthListCtrlr.Version')) ?? '0'),
       writeList: (mode, version, entries) => store.writeLocalList(mode, version, entries),

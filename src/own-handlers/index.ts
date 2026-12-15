@@ -18,6 +18,7 @@ import type { Logger } from '../lib/logger.js';
 import type { Scheduler } from '../lib/scheduler.js';
 import type { DeviceModel } from '../device-model/index.js';
 import type { OwnBootFlow, OwnLink } from './boot.js';
+import { LC_CERTIFICATE_CUSTOM_DATA, type LcCertificate } from './lc-certificate.js';
 
 export * from './boot.js';
 export * from './lc-certificate.js';
@@ -50,6 +51,17 @@ export interface OwnHandlersOptions {
   ) => Promise<{ status: 'Accepted' | 'Rejected'; reason?: string }>;
   /** The LC's local authorization list and cache (LC02, plan 8.6). */
   authData: LocalAuthData;
+  /** The LCCertificate requests, for the CSMS's trigger (docs/decisions.md LCD-53). */
+  lcCertificate: Pick<LcCertificate, 'canRequest' | 'forceRequest'>;
+}
+
+/** True for the customData of a TriggerMessage that asks for the LCCertificate (LCD-53). */
+function isLcCertificateTrigger(customData: unknown): boolean {
+  const custom = customData as { vendorId?: unknown; otherCertificateType?: unknown } | undefined;
+  return (
+    custom?.vendorId === LC_CERTIFICATE_CUSTOM_DATA.vendorId &&
+    custom.otherCertificateType === LC_CERTIFICATE_CUSTOM_DATA.otherCertificateType
+  );
 }
 
 /** The stored local list and authorization cache, as the own handlers change them. */
@@ -207,6 +219,19 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
       }
       if (req.requestedMessage === 'Heartbeat') {
         o.scheduler.after(0, () => void o.bootFlow.heartbeat());
+        return Promise.resolve({ payload: { status: 'Accepted' } });
+      }
+      if (req.requestedMessage === 'SignChargingStationCertificate') {
+        // LCD-53: only the LCCertificate (the LC has no station certificate of its own), and
+        // only when OcppLcUrl names a DNS name, so an Accepted trigger is never one that fails.
+        if (!isLcCertificateTrigger(req.customData) || !o.lcCertificate.canRequest()) {
+          return Promise.resolve({ payload: { status: 'Rejected' } });
+        }
+        o.scheduler.after(0, () => {
+          o.lcCertificate.forceRequest().catch((err: unknown) => {
+            o.logger.warn({ err }, 'triggered LC certificate request failed');
+          });
+        });
         return Promise.resolve({ payload: { status: 'Accepted' } });
       }
       return Promise.resolve({ payload: { status: 'NotImplemented' } });
