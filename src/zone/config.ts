@@ -19,7 +19,7 @@ export const MAX_ZONE_DEPTH = 16;
 const kw = z.number().min(0).max(1_000_000);
 const evseKind = z.enum(['ac', 'dc']);
 const typedKind = z.enum(['ac', 'dc', 'mixed']).nullable().optional();
-const continuousLoad = z
+const continuousLoadSchema = z
   .object({ percent: z.number().min(0).max(100), source: z.enum(['set', 'country']) })
   .strict();
 
@@ -96,7 +96,7 @@ const station = z
             maxCurrentA: z.number().min(0).max(10_000).nullable(),
             phases: z.number().int().min(1).max(3).nullable(),
             maxPowerKw: kw.nullable(),
-            continuousLoad: continuousLoad.optional(),
+            continuousLoad: continuousLoadSchema.optional(),
           })
           .strict(),
       )
@@ -124,7 +124,7 @@ const node: z.ZodType<ConfigNode> = z.lazy(() =>
       id: z.string().min(1).max(128),
       name: z.string().max(255),
       maxContinuousKw: kw,
-      continuousLoad: continuousLoad.optional(),
+      continuousLoad: continuousLoadSchema.optional(),
       safetyMarginKw: kw,
       unmanagedLoadKw: kw,
       supplyLoadKw: kw,

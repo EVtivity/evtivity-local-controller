@@ -374,6 +374,13 @@ describe('firmware through a controller (plan 13, safety spec 10.7)', () => {
     expect(await csmsCall('Reset', { type: 'OnIdle' })).toEqual({ status: 'Scheduled' });
     expect(lc.stops).toEqual([]);
     send(cs01.socket, 'TransactionEvent', tx('Ended', 'tx-9'));
+    // L10: a connected member counts as idle only once its status says so.
+    send(cs01.socket, 'StatusNotification', {
+      timestamp: new Date().toISOString(),
+      connectorStatus: 'Available',
+      evseId: 1,
+      connectorId: 1,
+    });
     await waitFor(() => lc?.stops.includes('reset OnIdle') === true, 'the reset', 15_000);
     cs01.socket.close();
   });
