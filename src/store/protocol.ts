@@ -20,6 +20,7 @@ export const STORE_METHODS = [
   'getCredential',
   'putCredential',
   'deleteCredential',
+  'maxCredentialAttempt',
   'deleteCredentialsAcceptedBefore',
   'enqueue',
   'peekQueue',

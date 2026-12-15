@@ -142,6 +142,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     lifetimeS: () => deviceModel.integer('LocalController', 'CredentialsCacheLifeTime'),
     logger,
   });
+  await credentials.init();
   const purgeCredentials = (): void => {
     if (stopped) return;
     credentials.purgeExpired().catch((err: unknown) => {

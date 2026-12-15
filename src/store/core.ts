@@ -43,7 +43,7 @@ export interface FencedText {
 export interface CredentialRow {
   stationId: string;
   hash: string;
-  attemptId: string;
+  attemptId: number;
   acceptedAt: number;
 }
 
@@ -325,7 +325,7 @@ export class StoreCore {
         'SELECT station_id, hash, attempt_id, accepted_at FROM credentials WHERE station_id = ?',
       )
       .get(stationId) as
-      { station_id: string; hash: string; attempt_id: string; accepted_at: number } | undefined;
+      { station_id: string; hash: string; attempt_id: number; accepted_at: number } | undefined;
     return row === undefined
       ? null
       : {
@@ -336,18 +336,39 @@ export class StoreCore {
         };
   }
 
-  putCredential(row: CredentialRow): Promise<void> {
-    return this.#fullCommit.submit((db) => {
-      db.prepare(
-        'INSERT INTO credentials (station_id, hash, attempt_id, accepted_at) VALUES (?, ?, ?, ?) ON CONFLICT (station_id) DO UPDATE SET hash = excluded.hash, attempt_id = excluded.attempt_id, accepted_at = excluded.accepted_at',
-      ).run(row.stationId, row.hash, row.attemptId, row.acceptedAt);
-    });
+  /**
+   * Stores a credential unless the stored one comes from a newer attempt; true when written. The
+   * condition is in the statement, so two acceptances that finish out of order never let the
+   * older one win (L1).
+   */
+  putCredential(row: CredentialRow): Promise<boolean> {
+    return this.#fullCommit.submit(
+      (db) =>
+        db
+          .prepare(
+            'INSERT INTO credentials (station_id, hash, attempt_id, accepted_at) VALUES (?, ?, ?, ?) ON CONFLICT (station_id) DO UPDATE SET hash = excluded.hash, attempt_id = excluded.attempt_id, accepted_at = excluded.accepted_at WHERE excluded.attempt_id > credentials.attempt_id',
+          )
+          .run(row.stationId, row.hash, row.attemptId, row.acceptedAt).changes > 0,
+    );
   }
 
-  deleteCredential(stationId: string): Promise<boolean> {
-    return this.#fullCommit.submit(
-      (db) => db.prepare('DELETE FROM credentials WHERE station_id = ?').run(stationId).changes > 0,
+  /** Removes a station's credential; with `throughAttempt`, only one from that attempt or older. */
+  deleteCredential(stationId: string, throughAttempt?: number): Promise<boolean> {
+    return this.#fullCommit.submit((db) =>
+      throughAttempt === undefined
+        ? db.prepare('DELETE FROM credentials WHERE station_id = ?').run(stationId).changes > 0
+        : db
+            .prepare('DELETE FROM credentials WHERE station_id = ? AND attempt_id <= ?')
+            .run(stationId, throughAttempt).changes > 0,
     );
+  }
+
+  /** The highest stored attempt id, 0 when none: new attempt ids start above it (L1). */
+  maxCredentialAttempt(): number {
+    const row = this.#full
+      .prepare('SELECT COALESCE(MAX(attempt_id), 0) AS n FROM credentials')
+      .get() as { n: number };
+    return row.n;
   }
 
   /** Removes credentials last accepted before `cutoffMs` (LC.054); returns the station ids. */

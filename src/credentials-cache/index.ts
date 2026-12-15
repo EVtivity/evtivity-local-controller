@@ -66,15 +66,17 @@ export async function verifyPassword(password: string, phc: string): Promise<boo
 export interface CredentialStore {
   getCredential(
     stationId: string,
-  ): Promise<{ hash: string; attemptId: string; acceptedAt: number } | null>;
+  ): Promise<{ hash: string; attemptId: number; acceptedAt: number } | null>;
+  /** Writes unless the stored entry has a newer attempt id; true when written. */
   putCredential(row: {
     stationId: string;
     hash: string;
-    attemptId: string;
+    attemptId: number;
     acceptedAt: number;
-  }): Promise<void>;
-  deleteCredential(stationId: string): Promise<boolean>;
+  }): Promise<boolean>;
+  deleteCredential(stationId: string, throughAttempt?: number): Promise<boolean>;
   deleteCredentialsAcceptedBefore(cutoffMs: number): Promise<string[]>;
+  maxCredentialAttempt(): Promise<number>;
 }
 
 export interface CredentialsCacheOptions {
@@ -83,53 +85,75 @@ export interface CredentialsCacheOptions {
   /** `LocalController.CredentialsCacheLifeTime`, seconds, read at each use. */
   lifetimeS: () => number;
   logger: Logger;
+  /** The password hash; injected by tests to control when hashing ends. */
+  hash?: (password: string) => Promise<string>;
 }
 
 /**
  * The credentials cache (LC.052 to LC.055, [LC-WP] 3.3.1): salted argon2id hashes of the
  * passwords stations presented and the CSMS accepted, never a plaintext (LC.053, I8). Each
- * connection attempt has an id; a CSMS rejection removes the entry and no acceptance of an older
- * attempt adds it back (P5).
+ * connection attempt has an id from a counter that starts above every stored one (never the
+ * clock); a CSMS rejection removes the entry and no acceptance of an older attempt adds it back
+ * (P5). Out of order acceptances keep the newer one: the store writes only over an older attempt.
  */
 export class CredentialsCache {
   readonly #o: CredentialsCacheOptions;
-  #lastAttempt = 0;
+  #lastAttempt: number | undefined;
   readonly #rejectedThrough = new Map<string, number>();
 
   constructor(options: CredentialsCacheOptions) {
     this.#o = options;
   }
 
-  /** A new attempt id, increasing within and across restarts (clock based). */
+  /** Reads the highest stored attempt id; call once before the first `newAttempt`. */
+  async init(): Promise<void> {
+    this.#lastAttempt = await this.#o.store.maxCredentialAttempt();
+  }
+
+  /**
+   * A new attempt id: one above the last, starting above every stored id, so ids increase across
+   * restarts whatever the clock does (L1).
+   */
   newAttempt(): number {
-    this.#lastAttempt = Math.max(this.#lastAttempt + 1, this.#o.clock.now() * 1000);
+    if (this.#lastAttempt === undefined) throw new Error('CredentialsCache.init() not called');
+    this.#lastAttempt += 1;
     return this.#lastAttempt;
   }
 
   /** LC.052, LC.055: the CSMS accepted what the station presented in this attempt. */
   async accepted(stationId: string, password: string, attempt: number): Promise<boolean> {
-    if (attempt <= (this.#rejectedThrough.get(stationId) ?? 0)) return false;
-    const stored = await this.#o.store.getCredential(stationId);
-    if (stored !== null && Number(stored.attemptId) > attempt) return false;
-    const hash = await hashPassword(password);
-    // A rejection may have landed while the hash was computed.
-    if (attempt <= (this.#rejectedThrough.get(stationId) ?? 0)) return false;
-    await this.#o.store.putCredential({
+    if (this.#outdated(stationId, attempt, await this.#o.store.getCredential(stationId))) {
+      return false;
+    }
+    const hash = await (this.#o.hash ?? hashPassword)(password);
+    // A rejection or a newer acceptance may have landed while the hash was computed (L1).
+    if (this.#outdated(stationId, attempt, await this.#o.store.getCredential(stationId))) {
+      return false;
+    }
+    // The store writes only over an older attempt: the check that holds under any interleaving.
+    return this.#o.store.putCredential({
       stationId,
       hash,
-      attemptId: String(attempt),
+      attemptId: attempt,
       acceptedAt: this.#o.clock.now(),
     });
-    return true;
   }
 
-  /** The CSMS refused this attempt: the station's cached credentials go (LC.051, LC.094). */
+  #outdated(stationId: string, attempt: number, stored: { attemptId: number } | null): boolean {
+    if (attempt <= (this.#rejectedThrough.get(stationId) ?? 0)) return true;
+    return stored !== null && stored.attemptId >= attempt;
+  }
+
+  /**
+   * The CSMS refused this attempt: the station's cached credentials from this attempt or older go
+   * (LC.051, LC.094). An entry a newer attempt wrote stays.
+   */
   async rejected(stationId: string, attempt: number): Promise<void> {
     this.#rejectedThrough.set(
       stationId,
       Math.max(attempt, this.#rejectedThrough.get(stationId) ?? 0),
     );
-    await this.#o.store.deleteCredential(stationId);
+    await this.#o.store.deleteCredential(stationId, attempt);
   }
 
   /** True when the password matches a cached hash still inside its lifetime (LC.054). */

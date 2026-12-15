@@ -28,11 +28,14 @@ class CommittingStore implements CredentialStore {
     this.core.flush();
     return write;
   }
-  putCredential(row: { stationId: string; hash: string; attemptId: string; acceptedAt: number }) {
+  putCredential(row: { stationId: string; hash: string; attemptId: number; acceptedAt: number }) {
     return this.#commit(this.core.putCredential(row));
   }
-  deleteCredential(stationId: string) {
-    return this.#commit(this.core.deleteCredential(stationId));
+  deleteCredential(stationId: string, throughAttempt?: number) {
+    return this.#commit(this.core.deleteCredential(stationId, throughAttempt));
+  }
+  maxCredentialAttempt() {
+    return Promise.resolve(this.core.maxCredentialAttempt());
   }
   deleteCredentialsAcceptedBefore(cutoffMs: number) {
     return this.#commit(this.core.deleteCredentialsAcceptedBefore(cutoffMs));
@@ -47,7 +50,7 @@ let scheduler: ManualScheduler;
 let lifetimeS: number;
 let cache: CredentialsCache;
 
-beforeEach(() => {
+beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'lc-cred-'));
   key = randomBytes(32);
   scheduler = new ManualScheduler(Date.parse('2026-12-12T10:00:00.000Z'));
@@ -59,6 +62,7 @@ beforeEach(() => {
     lifetimeS: () => lifetimeS,
     logger: memoryLogger().logger,
   });
+  await cache.init();
 });
 
 afterEach(() => {
@@ -166,15 +170,121 @@ describe('the credentials cache (LC.052 to LC.055)', () => {
     expect(await cache.verify('CS01', 'password-b')).toBe(true);
   });
 
-  it('attempt ids increase across a restart (clock based)', () => {
+  it('keeps the newer of two acceptances that overlap, the newer one finishing first (L1)', async () => {
+    const releases: (() => void)[] = [];
+    const slow = new CredentialsCache({
+      store: new CommittingStore(core),
+      clock: scheduler,
+      lifetimeS: () => lifetimeS,
+      logger: memoryLogger().logger,
+      hash: (password) =>
+        new Promise((resolve) => {
+          releases.push(() => {
+            void hashPassword(password).then(resolve);
+          });
+        }),
+    });
+    await slow.init();
+    const older = slow.newAttempt();
+    const newer = slow.newAttempt();
+    const olderDone = slow.accepted('CS01', 'password-old', older);
+    const newerDone = slow.accepted('CS01', 'password-new', newer);
+    await settleUntil(() => releases.length === 2);
+    releases[1]?.();
+    expect(await newerDone).toBe(true);
+    releases[0]?.();
+    expect(await olderDone).toBe(false);
+    expect(await slow.verify('CS01', 'password-new')).toBe(true);
+    expect(await slow.verify('CS01', 'password-old')).toBe(false);
+  });
+
+  it('a rejection that lands while an acceptance is hashing keeps it out (checked after the hash, L1)', async () => {
+    const releases: (() => void)[] = [];
+    const slow = new CredentialsCache({
+      store: new CommittingStore(core),
+      clock: scheduler,
+      lifetimeS: () => lifetimeS,
+      logger: memoryLogger().logger,
+      hash: (password) =>
+        new Promise((resolve) => {
+          releases.push(() => {
+            void hashPassword(password).then(resolve);
+          });
+        }),
+    });
+    await slow.init();
+    const older = slow.newAttempt();
+    const newer = slow.newAttempt();
+    const pending = slow.accepted('CS01', PASSWORD, older);
+    await settleUntil(() => releases.length === 1);
+    await slow.rejected('CS01', newer);
+    releases[0]?.();
+    expect(await pending).toBe(false);
+    expect(core.getCredential('CS01')).toBeNull();
+  });
+
+  it('a late rejection of an older attempt leaves the entry a newer attempt wrote (L1)', async () => {
+    const older = cache.newAttempt();
+    const newer = cache.newAttempt();
+    expect(await cache.accepted('CS01', 'password-new', newer)).toBe(true);
+    await cache.rejected('CS01', older);
+    expect(await cache.verify('CS01', 'password-new')).toBe(true);
+  });
+
+  it('the store refuses an older attempt even when the cache checks pass (L1)', async () => {
+    const store = new CommittingStore(core);
+    const blind: CredentialStore = {
+      getCredential: () => Promise.resolve(null),
+      putCredential: (row) => store.putCredential(row),
+      deleteCredential: (id, through) => store.deleteCredential(id, through),
+      deleteCredentialsAcceptedBefore: (cutoff) => store.deleteCredentialsAcceptedBefore(cutoff),
+      maxCredentialAttempt: () => store.maxCredentialAttempt(),
+    };
+    const c = new CredentialsCache({
+      store: blind,
+      clock: scheduler,
+      lifetimeS: () => lifetimeS,
+      logger: memoryLogger().logger,
+    });
+    await c.init();
+    const older = c.newAttempt();
+    const newer = c.newAttempt();
+    expect(await c.accepted('CS01', 'password-new', newer)).toBe(true);
+    expect(await c.accepted('CS01', 'password-old', older)).toBe(false);
+    expect(core.getCredential('CS01')?.attemptId).toBe(newer);
+  });
+
+  it('attempt ids increase across a restart even when the clock moved back (L1)', async () => {
     const before = cache.newAttempt();
+    expect(await cache.accepted('CS01', 'password-old', before)).toBe(true);
+    const earlier = new ManualScheduler(Date.parse('2020-01-01T00:00:00.000Z'));
     const restarted = new CredentialsCache({
+      store: new CommittingStore(core),
+      clock: earlier,
+      lifetimeS: () => 10 ** 9,
+      logger: memoryLogger().logger,
+    });
+    await restarted.init();
+    const after = restarted.newAttempt();
+    expect(after).toBeGreaterThan(before);
+    // A rotated password is cached after the restart.
+    expect(await restarted.accepted('CS01', 'password-new', after)).toBe(true);
+    expect(await restarted.verify('CS01', 'password-new')).toBe(true);
+  });
+
+  it('refuses to hand out attempt ids before init', () => {
+    const fresh = new CredentialsCache({
       store: new CommittingStore(core),
       clock: scheduler,
       lifetimeS: () => 60,
       logger: memoryLogger().logger,
     });
-    scheduler.advance(1);
-    expect(restarted.newAttempt()).toBeGreaterThan(before);
+    expect(() => fresh.newAttempt()).toThrow(/init/);
   });
 });
+
+/** Waits on the event loop until `check` holds (no fixed sleep). */
+async function settleUntil(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 1000 && !check(); i++) await new Promise((r) => setImmediate(r));
+  if (!check()) throw new Error('condition never held');
+}

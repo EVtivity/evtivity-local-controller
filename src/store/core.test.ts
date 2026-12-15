@@ -250,28 +250,63 @@ describe('store tables', () => {
 
   it('credentials: put, replace, expire by acceptance time, delete', async () => {
     const core = openCore();
+    expect(core.maxCredentialAttempt()).toBe(0);
     await commit(
       core,
-      core.putCredential({ stationId: 'CS01', hash: 'h1', attemptId: 'a1', acceptedAt: 10 }),
+      core.putCredential({ stationId: 'CS01', hash: 'h1', attemptId: 1, acceptedAt: 10 }),
     );
     await commit(
       core,
-      core.putCredential({ stationId: 'CS02', hash: 'h2', attemptId: 'a2', acceptedAt: 50 }),
+      core.putCredential({ stationId: 'CS02', hash: 'h2', attemptId: 2, acceptedAt: 50 }),
     );
     await commit(
       core,
-      core.putCredential({ stationId: 'CS01', hash: 'h3', attemptId: 'a3', acceptedAt: 20 }),
+      core.putCredential({ stationId: 'CS01', hash: 'h3', attemptId: 3, acceptedAt: 20 }),
     );
     expect(core.getCredential('CS01')).toEqual({
       stationId: 'CS01',
       hash: 'h3',
-      attemptId: 'a3',
+      attemptId: 3,
       acceptedAt: 20,
     });
+    expect(core.maxCredentialAttempt()).toBe(3);
     expect(await commit(core, core.deleteCredentialsAcceptedBefore(30))).toEqual(['CS01']);
     expect(core.getCredential('CS01')).toBeNull();
     expect(await commit(core, core.deleteCredential('CS02'))).toBe(true);
     expect(await commit(core, core.deleteCredential('CS02'))).toBe(false);
+  });
+
+  it('credentials: an older attempt never overwrites a newer one, and a rejection removes only older or equal ones (L1)', async () => {
+    const core = openCore();
+    expect(
+      await commit(
+        core,
+        core.putCredential({ stationId: 'CS01', hash: 'new', attemptId: 10, acceptedAt: 1 }),
+      ),
+    ).toBe(true);
+    expect(
+      await commit(
+        core,
+        core.putCredential({ stationId: 'CS01', hash: 'old', attemptId: 9, acceptedAt: 2 }),
+      ),
+    ).toBe(false);
+    expect(core.getCredential('CS01')?.hash).toBe('new');
+    expect(await commit(core, core.deleteCredential('CS01', 9))).toBe(false);
+    expect(core.getCredential('CS01')?.hash).toBe('new');
+    expect(await commit(core, core.deleteCredential('CS01', 10))).toBe(true);
+  });
+
+  it('schema v2 turns stored attempt ids into integers (L1)', () => {
+    const db = new Database(':memory:');
+    for (const statement of MIGRATIONS[0]?.statements ?? []) db.exec(statement);
+    db.pragma('user_version = 1');
+    db.prepare(
+      "INSERT INTO credentials (station_id, hash, attempt_id, accepted_at) VALUES ('CS01', 'h', '1765533600000000', 5)",
+    ).run();
+    expect(migrate(db)).toBe(SCHEMA_VERSION);
+    const row = db.prepare('SELECT attempt_id FROM credentials').get() as { attempt_id: unknown };
+    expect(row.attempt_id).toBe(1765533600000000);
+    db.close();
   });
 
   it('offline queue: attempts and delete', async () => {

@@ -107,6 +107,23 @@ export const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX IF NOT EXISTS allocation_log_cycle_at ON allocation_log (cycle_at)`,
     ],
   },
+  {
+    // v2 (review L1): credential attempt ids become INTEGER, so the conditional write compares
+    // numbers. The table is rebuilt; every statement is safe to rerun.
+    version: 2,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS credentials_v2 (
+        station_id TEXT PRIMARY KEY,
+        hash TEXT NOT NULL,
+        attempt_id INTEGER NOT NULL,
+        accepted_at INTEGER NOT NULL
+      ) WITHOUT ROWID`,
+      `INSERT OR IGNORE INTO credentials_v2 (station_id, hash, attempt_id, accepted_at)
+        SELECT station_id, hash, CAST(attempt_id AS INTEGER), accepted_at FROM credentials`,
+      `DROP TABLE IF EXISTS credentials`,
+      `ALTER TABLE credentials_v2 RENAME TO credentials`,
+    ],
+  },
 ];
 
 /** The schema version the newest migration produces. */
