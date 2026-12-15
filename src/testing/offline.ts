@@ -3,12 +3,14 @@
 
 import type { AuthStore } from '../auth/index.js';
 import type { QueueStore } from '../offline-queue/index.js';
-import type { QueuedMessage, StatusRow } from '../store/core.js';
+import type { HeldSummary, QueuedMessage, StatusRow } from '../store/core.js';
 
-/** An in-memory offline queue store with the store's ordering and attempt counting. */
+/** An in-memory offline queue store with the store's ordering, attempt counting and held rows. */
 export class MemoryQueueStore implements QueueStore {
-  rows: QueuedMessage[] = [];
+  rows: (QueuedMessage & { held?: boolean })[] = [];
   failNext = false;
+  /** The enqueue time of new rows (ms). */
+  now = 0;
 
   enqueue(stationId: string, action: string, payload: string): Promise<number> {
     if (this.failNext) {
@@ -22,7 +24,7 @@ export class MemoryQueueStore implements QueueStore {
       seq,
       action,
       payload,
-      enqueuedAt: 0,
+      enqueuedAt: this.now,
       attempts: 0,
       nextAttemptAt: 0,
     });
@@ -32,10 +34,52 @@ export class MemoryQueueStore implements QueueStore {
   peekQueue(stationId: string, limit: number): Promise<QueuedMessage[]> {
     return Promise.resolve(
       this.rows
-        .filter((r) => r.stationId === stationId)
+        .filter((r) => r.stationId === stationId && r.held !== true)
         .sort((a, b) => a.seq - b.seq)
         .slice(0, limit)
-        .map((r) => ({ ...r })),
+        .map(({ held: _held, ...r }) => r),
+    );
+  }
+
+  holdQueued(stationId: string, seq: number): Promise<void> {
+    const row = this.rows.find((r) => r.stationId === stationId && r.seq === seq);
+    if (row !== undefined) {
+      row.attempts++;
+      row.held = true;
+    }
+    return Promise.resolve();
+  }
+
+  heldSummary(): Promise<HeldSummary[]> {
+    const byStation = new Map<string, HeldSummary>();
+    for (const r of this.rows) {
+      if (r.held !== true) continue;
+      const entry = byStation.get(r.stationId);
+      if (entry === undefined) {
+        byStation.set(r.stationId, { stationId: r.stationId, count: 1, oldestAt: r.enqueuedAt });
+      } else {
+        entry.count++;
+        entry.oldestAt = Math.min(entry.oldestAt, r.enqueuedAt);
+      }
+    }
+    return Promise.resolve(
+      [...byStation.values()].sort((a, b) => (a.stationId < b.stationId ? -1 : 1)),
+    );
+  }
+
+  releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]> {
+    const counts = new Map<string, number>();
+    for (const r of this.rows) {
+      if (r.held !== true || (stationId !== null && r.stationId !== stationId)) continue;
+      r.held = false;
+      r.attempts = 0;
+      r.nextAttemptAt = 0;
+      counts.set(r.stationId, (counts.get(r.stationId) ?? 0) + 1);
+    }
+    return Promise.resolve(
+      [...counts.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(([id, count]) => ({ stationId: id, count })),
     );
   }
 

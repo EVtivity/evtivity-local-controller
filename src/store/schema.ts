@@ -154,6 +154,31 @@ export const MIGRATIONS: readonly Migration[] = [
       `ALTER TABLE latest_status_v4 RENAME TO latest_status`,
     ],
   },
+  {
+    // v5 (E13, docs/decisions.md LCD-49): a TransactionEvent the CSMS refused MessageAttempts
+    // times is held, not discarded. A held row is skipped by the drain, never dropped, and kept
+    // until the CSMS asks for a retry (RetryHeldMessages).
+    version: 5,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS offline_queue_v5 (
+        station_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        enqueued_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0, 1)),
+        PRIMARY KEY (station_id, seq)
+      ) WITHOUT ROWID`,
+      `INSERT OR IGNORE INTO offline_queue_v5
+        (station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at, held)
+        SELECT station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at, 0
+        FROM offline_queue`,
+      `DROP TABLE IF EXISTS offline_queue`,
+      `ALTER TABLE offline_queue_v5 RENAME TO offline_queue`,
+    ],
+  },
 ];
 
 /** The schema version the newest migration produces. */

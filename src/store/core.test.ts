@@ -351,6 +351,53 @@ describe('store tables', () => {
     db.close();
   });
 
+  it('schema v5 keeps the queued rows with their attempts, none held (LCD-49)', () => {
+    const db = new Database(':memory:');
+    for (const migration of MIGRATIONS.slice(0, 4)) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    db.pragma('user_version = 4');
+    db.prepare(
+      "INSERT INTO offline_queue (station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at) VALUES ('CS01', 1, 'TransactionEvent', '{}', 5, 2, 9)",
+    ).run();
+    expect(migrate(db)).toBe(SCHEMA_VERSION);
+    expect(db.prepare('SELECT attempts, next_attempt_at, held FROM offline_queue').get()).toEqual({
+      attempts: 2,
+      next_attempt_at: 9,
+      held: 0,
+    });
+    db.close();
+  });
+
+  it('queue: a held row is skipped, summarized, kept across a restart and released (E13, LCD-49)', async () => {
+    const core = openCore();
+    await commit(core, core.enqueue('CS02', 'TransactionEvent', '{"seqNo":0}'));
+    scheduler.advance(1000);
+    await commit(core, core.enqueue('CS02', 'TransactionEvent', '{"seqNo":1}'));
+    await commit(core, core.enqueue('CS01', 'TransactionEvent', '{"seqNo":0}'));
+    await commit(core, core.markAttempt('CS02', 1, 5));
+    await commit(core, core.holdQueued('CS02', 1));
+    await commit(core, core.holdQueued('CS01', 1));
+    expect(core.peekQueue('CS02', 10).map((m) => m.seq)).toEqual([2]);
+    expect(core.peekQueue('CS01', 10)).toEqual([]);
+    core.close();
+    const again = openCore();
+    expect(again.heldSummary()).toEqual([
+      { stationId: 'CS01', count: 1, oldestAt: 1_001_000 },
+      { stationId: 'CS02', count: 1, oldestAt: 1_000_000 },
+    ]);
+    expect(await commit(again, again.releaseHeld('CS02'))).toEqual([
+      { stationId: 'CS02', count: 1 },
+    ]);
+    expect(again.peekQueue('CS02', 10)).toMatchObject([
+      { seq: 1, attempts: 0, nextAttemptAt: 0 },
+      { seq: 2 },
+    ]);
+    expect(again.heldSummary()).toEqual([{ stationId: 'CS01', count: 1, oldestAt: 1_001_000 }]);
+    expect(await commit(again, again.releaseHeld(null))).toEqual([{ stationId: 'CS01', count: 1 }]);
+    expect(again.heldSummary()).toEqual([]);
+  });
+
   it('latest status: unsent rows and a delivery mark that never covers a newer status (LC.120)', async () => {
     const core = openCore();
     const row = {

@@ -58,6 +58,7 @@ function setup(
       mode: () => 'online',
       csmsLost: () => undefined,
       csmsBack: () => Promise.resolve('online'),
+      resumeDrain: () => undefined,
     }),
     connect: (options) => {
       attempts.push(options);
@@ -279,6 +280,7 @@ describe('admission rechecked after the CSMS handshake (L4)', () => {
         mode: () => 'online',
         csmsLost: () => undefined,
         csmsBack: () => Promise.resolve('online'),
+        resumeDrain: () => undefined,
       }),
       connect: () =>
         new Promise((resolve) => {

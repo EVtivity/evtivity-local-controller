@@ -9,7 +9,7 @@ export const SECURITY_EVENTS_MAX = 100;
 
 /**
  * Security events of the LC on its own connection (plan 11: LC.140 drops, store failures, E13
- * discards). They usually happen while the CSMS is away, so each is held in memory and sent once
+ * holds). They usually happen while the CSMS is away, so each is held in memory and sent once
  * the own boot is Accepted again, oldest first; a send that fails keeps it for the next flush.
  */
 export class SecurityEvents {

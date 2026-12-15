@@ -20,7 +20,7 @@ import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
 import { systemScheduler, type Scheduler } from './lib/scheduler.js';
 import { CutOffProcedure, NO_LOCAL_LIMITS } from './ocpp16/index.js';
-import { OfflineQueue } from './offline-queue/index.js';
+import { HeldMessages, OfflineQueue, RETRY_HELD_MESSAGES_ID } from './offline-queue/index.js';
 import {
   LcCertificate,
   OwnBootFlow,
@@ -262,6 +262,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
             storeFull: () => storeFull,
             securityEvent: (type, techInfo) => {
               securityEvents.report(type, techInfo);
+              if (bootFlow.state() === 'accepted') void securityEvents.flush();
+            },
+            heldChanged: () => {
+              heldMessages.report();
             },
           },
           onBootRefused: dropCredentials,
@@ -359,15 +363,29 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     onAccepted: () => {
       reportPortFallback();
       void securityEvents.flush();
+      heldMessages.report();
       requestLcCertificate();
     },
   });
   late.bootFlow = bootFlow;
+  // Held TransactionEvents (E13, LCD-49): the snapshot to the CSMS and its retry request.
+  const heldMessages = new HeldMessages({
+    queue: offlineQueue,
+    link: own,
+    vendorId: LC_VENDOR_ID,
+    canSend: () => bootFlow.state() === 'accepted',
+    resumeDrain: (stationId) => members.session(stationId)?.resumeDrain(),
+    logger,
+  });
 
   const onDataTransfer = async (
     req: DataTransferRequest,
-  ): Promise<{ status: 'Accepted' | 'Rejected' | 'UnknownMessageId' | 'UnknownVendorId' }> => {
+  ): Promise<{
+    status: 'Accepted' | 'Rejected' | 'UnknownMessageId' | 'UnknownVendorId';
+    data?: unknown;
+  }> => {
     if (req.vendorId !== LC_VENDOR_ID) return { status: 'UnknownVendorId' };
+    if (req.messageId === RETRY_HELD_MESSAGES_ID) return heldMessages.retry(req.data);
     if (req.messageId !== 'MemberList') return { status: 'UnknownMessageId' };
     const list = parseMemberList(req.data);
     if (list === null) return { status: 'Rejected' };

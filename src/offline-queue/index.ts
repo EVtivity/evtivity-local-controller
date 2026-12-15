@@ -1,15 +1,18 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import type { QueuedMessage } from '../store/core.js';
+import type { HeldSummary, QueuedMessage } from '../store/core.js';
 
-export type { QueuedMessage } from '../store/core.js';
+export type { HeldSummary, QueuedMessage } from '../store/core.js';
 
 /** The store operations the offline queue uses (the FULL connection, plan 7.9). */
 export interface QueueStore {
   enqueue(stationId: string, action: string, payload: string): Promise<number>;
   peekQueue(stationId: string, limit: number): Promise<QueuedMessage[]>;
   markAttempt(stationId: string, seq: number, nextAttemptAt: number): Promise<void>;
+  holdQueued(stationId: string, seq: number): Promise<void>;
+  heldSummary(): Promise<HeldSummary[]>;
+  releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]>;
   deleteQueued(stationId: string, seq: number): Promise<boolean>;
 }
 
@@ -34,7 +37,7 @@ export class OfflineQueue {
     return this.#store.enqueue(stationId, action, payload);
   }
 
-  /** The oldest undelivered message of a station. */
+  /** The oldest undelivered message of a station; held messages are skipped (LCD-49). */
   async head(stationId: string): Promise<QueuedMessage | undefined> {
     return (await this.#store.peekQueue(stationId, 1))[0];
   }
@@ -44,7 +47,25 @@ export class OfflineQueue {
     return this.#store.markAttempt(stationId, seq, nextAttemptAt);
   }
 
-  /** Removes a message the CSMS answered, or one E13 or LC.230 says to drop. */
+  /**
+   * E13 (LCD-49): the CSMS refused the TransactionEvent MessageAttempts times. It is held: kept
+   * across restarts, never dropped, skipped by the drain until the CSMS asks for a retry.
+   */
+  hold(stationId: string, seq: number): Promise<void> {
+    return this.#store.holdQueued(stationId, seq);
+  }
+
+  /** The held messages per station, sorted by station id. */
+  held(): Promise<HeldSummary[]> {
+    return this.#store.heldSummary();
+  }
+
+  /** Releases the held messages of one station, or of all, for the next drain. */
+  releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]> {
+    return this.#store.releaseHeld(stationId);
+  }
+
+  /** Removes a message the CSMS answered, or one LC.230 says to drop. */
   async ack(stationId: string, seq: number): Promise<void> {
     await this.#store.deleteQueued(stationId, seq);
   }
@@ -69,5 +90,7 @@ export function droppableWhenFull(action: string, payload: Record<string, unknow
   const reason = payload['triggerReason'];
   return typeof reason === 'string' && !KEPT_TRIGGER_REASONS.includes(reason);
 }
+
+export * from './held-messages.js';
 
 export const MODULE = 'offline-queue';

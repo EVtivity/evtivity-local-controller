@@ -108,6 +108,7 @@ function members(limits: CutOffLimits = NO_LOCAL_LIMITS): MemberConnections {
           record.back.push(socket);
           return Promise.resolve('online');
         },
+        resumeDrain: () => undefined,
         stop: () => undefined,
       };
     },
@@ -257,6 +258,7 @@ function membersOptionsWithClient(): ConstructorParameters<typeof MemberConnecti
         mode: () => 'online',
         csmsLost: () => undefined,
         csmsBack: () => Promise.resolve('online'),
+        resumeDrain: () => undefined,
         stop: () => undefined,
       };
     },

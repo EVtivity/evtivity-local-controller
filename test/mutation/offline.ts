@@ -137,6 +137,20 @@ const MUTATIONS = [
     to: 'if (decision.accept) this.#trust',
     tests: ['src/station-server'],
   },
+  {
+    name: 'M17 E13 discard instead of hold',
+    file: 'src/bridge/session.ts',
+    from: '        await offline.queue.hold(stationId, head.seq);',
+    to: '        await offline.queue.ack(stationId, head.seq);',
+    tests: ['src/bridge/session-offline.test.ts'],
+  },
+  {
+    name: 'M18 held row not skipped',
+    file: 'src/store/core.ts',
+    from: 'WHERE station_id = ? AND held = 0 ORDER BY seq LIMIT ?',
+    to: 'WHERE station_id = ? ORDER BY seq LIMIT ?',
+    tests: ['src/store/core.test.ts'],
+  },
 ];
 
 const only = process.argv.slice(2);

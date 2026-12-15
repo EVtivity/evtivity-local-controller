@@ -57,6 +57,14 @@ export interface QueuedMessage {
   nextAttemptAt: number;
 }
 
+/** The held TransactionEvents of one station (E13, LCD-49): the HeldMessages snapshot row. */
+export interface HeldSummary {
+  stationId: string;
+  count: number;
+  /** When the oldest held row was first queued (ms). */
+  oldestAt: number;
+}
+
 export interface StatusRow {
   stationId: string;
   evseId: number;
@@ -396,10 +404,11 @@ export class StoreCore {
     });
   }
 
+  /** The oldest messages still to deliver; held rows (E13, LCD-49) are skipped. */
   peekQueue(stationId: string, limit: number): QueuedMessage[] {
     const rows = this.#full
       .prepare(
-        'SELECT station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at FROM offline_queue WHERE station_id = ? ORDER BY seq LIMIT ?',
+        'SELECT station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at FROM offline_queue WHERE station_id = ? AND held = 0 ORDER BY seq LIMIT ?',
       )
       .all(stationId, limit) as {
       station_id: string;
@@ -426,6 +435,45 @@ export class StoreCore {
       db.prepare(
         'UPDATE offline_queue SET attempts = attempts + 1, next_attempt_at = ? WHERE station_id = ? AND seq = ?',
       ).run(nextAttemptAt, stationId, seq);
+    });
+  }
+
+  /** E13 (LCD-49): the last attempt failed; the row stays, counted, and the drain skips it. */
+  holdQueued(stationId: string, seq: number): Promise<void> {
+    return this.#fullCommit.submit((db) => {
+      db.prepare(
+        'UPDATE offline_queue SET attempts = attempts + 1, held = 1 WHERE station_id = ? AND seq = ?',
+      ).run(stationId, seq);
+    });
+  }
+
+  /** The held rows per station, sorted by station id (the HeldMessages snapshot). */
+  heldSummary(): HeldSummary[] {
+    const rows = this.#full
+      .prepare(
+        'SELECT station_id, count(*) AS n, min(enqueued_at) AS oldest FROM offline_queue WHERE held = 1 GROUP BY station_id ORDER BY station_id',
+      )
+      .all() as { station_id: string; n: number; oldest: number }[];
+    return rows.map((r) => ({ stationId: r.station_id, count: r.n, oldestAt: r.oldest }));
+  }
+
+  /**
+   * RetryHeldMessages: clears the held mark and the attempts of the held rows (of one station,
+   * or all), so the drain sends them again. Resolves with the released count per station.
+   */
+  releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]> {
+    return this.#fullCommit.submit((db) => {
+      const filter = stationId === null ? '' : ' AND station_id = ?';
+      const args = stationId === null ? [] : [stationId];
+      const counts = db
+        .prepare(
+          `SELECT station_id, count(*) AS n FROM offline_queue WHERE held = 1${filter} GROUP BY station_id ORDER BY station_id`,
+        )
+        .all(...args) as { station_id: string; n: number }[];
+      db.prepare(
+        `UPDATE offline_queue SET held = 0, attempts = 0, next_attempt_at = 0 WHERE held = 1${filter}`,
+      ).run(...args);
+      return counts.map((r) => ({ stationId: r.station_id, count: r.n }));
     });
   }
 

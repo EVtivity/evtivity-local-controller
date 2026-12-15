@@ -53,6 +53,8 @@ let settings: {
   thresholdS: number;
 };
 let securityEvents: string[];
+let securityInfo: string[];
+let heldChanges: number;
 let bootRefused: string[];
 
 async function flush(rounds = 8): Promise<void> {
@@ -76,7 +78,13 @@ function services(): OfflineServices {
     messageAttempts: () => settings.attempts,
     messageAttemptIntervalS: () => settings.intervalS,
     storeFull: () => settings.storeFull,
-    securityEvent: (type) => securityEvents.push(type),
+    securityEvent: (type, techInfo) => {
+      securityEvents.push(type);
+      securityInfo.push(techInfo);
+    },
+    heldChanged: () => {
+      heldChanges++;
+    },
   };
 }
 
@@ -127,6 +135,8 @@ beforeEach(() => {
     thresholdS: 60,
   };
   securityEvents = [];
+  securityInfo = [];
+  heldChanges = 0;
   bootRefused = [];
 });
 
@@ -326,6 +336,14 @@ function answerCsms(reply: (frame: unknown[]) => string | null): unknown[][] {
 
 const ok = (frame: unknown[]): string => `[3,${JSON.stringify(frame[1])},{}]`;
 
+/** Marks a queued row held, as E13 leaves it (LCD-49). */
+function markHeld(index: number, attempts = 3): void {
+  const row = queueStore.rows[index];
+  if (row === undefined) throw new Error('no queued row');
+  row.held = true;
+  row.attempts = attempts;
+}
+
 describe('drain after the CSMS returns (plan 12, LC.150 to LC.230)', () => {
   it('LC.200 delivers the queue in seq order under lc- ids with each payload byte for byte, and LC.123 keeps the replies at the LC', async () => {
     const s = session();
@@ -386,7 +404,7 @@ describe('drain after the CSMS returns (plan 12, LC.150 to LC.230)', () => {
     expect(csms.frames().at(-1)).toEqual([2, 'm3', 'TransactionEvent', JSON.parse(TX_ENDED)]);
   });
 
-  it('LC.220 retries a refused TransactionEvent after MessageAttemptInterval times the failures and discards it after MessageAttempts (E13)', async () => {
+  it('LC.220 retries a refused TransactionEvent after MessageAttemptInterval times the failures and holds it after MessageAttempts (E13, LCD-49)', async () => {
     const s = session();
     station.receive(`[2,"m1","TransactionEvent",${TX_STARTED}]`);
     station.receive(`[2,"m2","TransactionEvent",${TX_UPDATED}]`);
@@ -411,14 +429,81 @@ describe('drain after the CSMS returns (plan 12, LC.150 to LC.230)', () => {
     });
     scheduler.advance(120_000);
     await flush();
-    // Third failure: E13.FR.04 discards it and the next message goes.
+    // Third failure: held, not discarded (LCD-49); the next message still goes.
     expect(answerCsms(refuse)).toHaveLength(1);
     await flush();
-    expect(securityEvents).toEqual(['TransactionEventDiscarded']);
+    expect(securityEvents).toEqual(['TransactionEventHeld']);
+    expect(securityInfo).toEqual(['CS01 seq 1: InternalError: busy']);
+    expect(heldChanges).toBe(1);
     const next = answerCsms(ok);
     expect(next.map((f) => (f[3] as { seqNo: number }).seqNo)).toEqual([1]);
     await flush();
     expect(await drained).toBe('online');
+    // The held event stays stored, counted, and is not sent again by itself.
+    expect(queueStore.rows).toEqual([
+      expect.objectContaining({ seq: 1, attempts: 3, held: true, payload: TX_STARTED }),
+    ]);
+    scheduler.advance(3_600_000);
+    await flush();
+    expect(csms.sent).toEqual([]);
+  });
+
+  it('LCD-49 skips a held event in the drain, so the later messages of the station go after a reconnect', async () => {
+    const s = session();
+    station.receive(`[2,"m1","TransactionEvent",${TX_STARTED}]`);
+    station.receive(`[2,"m2","TransactionEvent",${TX_UPDATED}]`);
+    station.receive(`[2,"m3","TransactionEvent",${TX_ENDED}]`);
+    await flush();
+    markHeld(0);
+    const drained = s.csmsBack(csms as unknown as WebSocket);
+    await flush();
+    const first = answerCsms(ok);
+    await flush();
+    const second = answerCsms(ok);
+    await flush();
+    expect([...first, ...second].map((f) => (f[3] as { seqNo: number }).seqNo)).toEqual([1, 2]);
+    expect(await drained).toBe('online');
+    expect(queueStore.rows.map((r) => r.seq)).toEqual([1]);
+    expect(securityEvents).toEqual([]);
+  });
+
+  it('LCD-49 never drops a held event while the store is full; LC.140 drops only new Updated events', async () => {
+    const s = session();
+    station.receive(`[2,"m1","TransactionEvent",${TX_UPDATED}]`);
+    await flush();
+    markHeld(0);
+    settings.storeFull = true;
+    s.csmsLost();
+    station.receive(
+      '[2,"u2","TransactionEvent",{"eventType":"Updated","timestamp":"2026-12-15T11:06:00Z","triggerReason":"MeterValuePeriodic","seqNo":3,"transactionInfo":{"transactionId":"T1"}}]',
+    );
+    await flush();
+    const drained = s.csmsBack(csms as unknown as WebSocket);
+    await flush();
+    expect(await drained).toBe('online');
+    expect(csms.sent).toEqual([]);
+    expect(queueStore.rows).toEqual([expect.objectContaining({ seq: 1, held: true })]);
+    expect(securityEvents).toEqual(['TransactionEventDropped']);
+  });
+
+  it('LCD-49 resumeDrain sends released events of an online pair, and is ignored while offline', async () => {
+    const s = session();
+    station.receive(`[2,"m1","TransactionEvent",${TX_STARTED}]`);
+    await flush();
+    markHeld(0);
+    s.resumeDrain(); // Offline: nothing to send on.
+    await flush();
+    expect(s.mode()).toBe('offline');
+    expect(await s.csmsBack(csms as unknown as WebSocket)).toBe('online');
+    expect(csms.sent).toEqual([]);
+    await queueStore.releaseHeld(null);
+    s.resumeDrain();
+    expect(s.mode()).toBe('draining');
+    await flush();
+    expect(answerCsms(ok).map((f) => (f[3] as { seqNo: number }).seqNo)).toEqual([0]);
+    await flush();
+    expect(s.mode()).toBe('online');
+    expect(queueStore.rows).toEqual([]);
   });
 
   it('LC.220 counts a message timeout as a failure while the CSMS socket stays open', async () => {

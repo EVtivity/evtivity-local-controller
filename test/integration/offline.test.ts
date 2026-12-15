@@ -20,6 +20,8 @@ let pki: TestPki;
 let stub: CsmsStub;
 let lc: TestController | undefined;
 let csmsDown = false;
+/** The CSMS leaves members' TransactionEvents unanswered (a refusal by timeout, E13). */
+let refuseTransactions = false;
 /** Stub connections before this index belong to earlier tests. */
 let firstConnection = 0;
 
@@ -36,7 +38,11 @@ beforeAll(async () => {
     answer: (identity, action) => {
       const own = acceptingCsms('LC01')(identity, action);
       if (own !== undefined) return own;
-      if (identity === 'LC01') return action === 'SecurityEventNotification' ? {} : undefined;
+      if (identity === 'LC01') {
+        if (action === 'DataTransfer') return { status: 'Accepted' };
+        return action === 'SecurityEventNotification' ? {} : undefined;
+      }
+      if (action === 'TransactionEvent' && refuseTransactions) return undefined;
       if (action === 'Authorize') return { idTokenInfo: { status: 'Accepted' } };
       if (action === 'BootNotification') {
         return { status: 'Accepted', interval: 300, currentTime: new Date().toISOString() };
@@ -57,6 +63,7 @@ afterEach(async () => {
   await lc?.stop();
   lc = undefined;
   csmsDown = false;
+  refuseTransactions = false;
 });
 
 async function start(reuse?: { dir: string; storeKey: Buffer }): Promise<TestController> {
@@ -239,6 +246,111 @@ describe('WAN cut with a 2.x member (plan 10.3 "CSMS link lost", I6, I7)', () =>
     await waitFor(() => deliveredTransactions('CS01').length === 2, 'the queue to drain', 20_000);
     expect(deliveredTransactions('CS01')).toEqual([TX[0], TX[1]]);
   }, 30_000);
+});
+
+/** The `data` of each HeldMessages DataTransfer the LC sent on its own connection. */
+function heldSnapshots(): unknown[] {
+  return stub.connections
+    .slice(firstConnection)
+    .filter((c) => c.identity === 'LC01')
+    .flatMap((c) => c.frames)
+    .map((f) => JSON.parse(f) as unknown[])
+    .filter((f) => f[0] === 2 && f[2] === 'DataTransfer')
+    .map((f) => f[3] as { messageId?: string; data?: unknown })
+    .filter((p) => p.messageId === 'HeldMessages')
+    .map((p) => p.data);
+}
+
+describe('E13 hold of a refused TransactionEvent (LCD-49)', () => {
+  it('holds the event, keeps it through a restart, reports it after each boot and sends it on RetryHeldMessages', async () => {
+    const first = await start();
+    await first.controller.deviceModel.set([
+      {
+        component: { name: 'OCPPCommCtrlr' },
+        variable: { name: 'MessageAttempts', instance: 'TransactionEvent' },
+        attributeValue: '1',
+      },
+      {
+        component: { name: 'OCPPCommCtrlr' },
+        variable: { name: 'MessageTimeout', instance: 'Default' },
+        attributeValue: '1',
+      },
+    ]);
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    await waitForValue(
+      () => first.controller.store.getCredential('CS01'),
+      'the cached credentials',
+    );
+    cutWan();
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'offline',
+      'the pair to answer locally',
+    );
+    expect(await call(cs.socket, cs.frames, `[2,"t0","TransactionEvent",${TX[0] ?? ''}]`)).toEqual([
+      3,
+      't0',
+      {},
+    ]);
+    refuseTransactions = true;
+    csmsDown = false;
+    // One unanswered delivery holds it (MessageAttempts 1); the snapshot names the member.
+    await waitFor(
+      () =>
+        heldSnapshots().some(
+          (d) => (d as { held: { stationId: string }[] }).held[0]?.stationId === 'CS01',
+        ),
+      'the HeldMessages snapshot',
+      15_000,
+    );
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'online',
+      'the drain to finish past the held event',
+    );
+    expect(await first.controller.store.queueDepth()).toBe(1);
+    cs.socket.terminate();
+    await first.stopKeepingStore();
+    lc = undefined;
+    firstConnection = stub.connections.length;
+    lc = await startTestController({
+      pki,
+      csmsUrl: stub.url,
+      members: ['CS01'],
+      reuse: { dir: first.dir, storeKey: first.storeKey },
+    });
+    // After the Accepted own boot the held event is reported again.
+    await waitFor(() => heldSnapshots().length > 0, 'the snapshot after the boot');
+    expect(heldSnapshots()[0]).toMatchObject({
+      schemaVersion: 1,
+      held: [{ stationId: 'CS01', count: 1 }],
+    });
+    const again = await station('CS01');
+    if (!again.ok) throw new Error('station did not reconnect');
+    await stub.waitForConnection('CS01');
+    expect(deliveredTransactions('CS01')).toEqual([]);
+    refuseTransactions = false;
+    const own = await stub.waitForConnection('LC01');
+    own.socket.send(
+      '[2,"r1","DataTransfer",{"vendorId":"com.evtivity.lc","messageId":"RetryHeldMessages","data":{"schemaVersion":1}}]',
+    );
+    await waitFor(() => own.frames.some((f) => f.startsWith('[3,"r1"')), 'the retry reply');
+    expect(JSON.parse(own.frames.find((f) => f.startsWith('[3,"r1"')) ?? '[]')).toEqual([
+      3,
+      'r1',
+      { status: 'Accepted', data: { released: 1 } },
+    ]);
+    await waitFor(() => deliveredTransactions('CS01').length === 1, 'the released event');
+    expect(deliveredTransactions('CS01')).toEqual([TX[0]]);
+    await waitFor(
+      () => JSON.stringify(heldSnapshots().at(-1)) === '{"schemaVersion":1,"held":[]}',
+      'the empty snapshot',
+    );
+    const controller = lc.controller;
+    await waitForValue(
+      async () => ((await controller.store.queueDepth()) === 0 ? true : null),
+      'the delivered event to leave the queue',
+    );
+  }, 40_000);
 });
 
 describe('WAN cut with a 1.6 member (plan 7.8)', () => {

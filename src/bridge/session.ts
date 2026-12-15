@@ -68,6 +68,8 @@ export interface OfflineServices {
   storeFull(): boolean;
   /** Reports a security event on the LC's own connection (plan 11). */
   securityEvent(type: string, techInfo: string): void;
+  /** A queued TransactionEvent became held (E13, LCD-49): the HeldMessages snapshot changed. */
+  heldChanged(): void;
 }
 
 export interface BridgeDeps {
@@ -107,6 +109,12 @@ export interface BridgeSession {
    * LC.230), then plain relay. Resolves when the drain ends.
    */
   csmsBack(socket: WebSocket): Promise<DrainResult>;
+  /**
+   * Held messages of the pair were released (RetryHeldMessages, LCD-49): a pair online with an
+   * open CSMS socket drains again; a draining pair picks them up in its loop; an offline pair
+   * sends them when its socket is back.
+   */
+  resumeDrain(): void;
   stop(): void;
 }
 
@@ -122,6 +130,11 @@ class CsmsGoneError extends Error {
     super('the CSMS socket of the pair closed');
     this.name = 'CsmsGoneError';
   }
+}
+
+/** The CSMS's answer to a refused delivery, for the security event (CALLERROR code or timeout). */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function asBuffer(data: RawData): Buffer {
@@ -284,6 +297,8 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
   let stopped = false;
   /** Local writes (queue and status) started and still running, for the drain's last check. */
   let localWrites = 0;
+  /** Bumped when held messages are released (LCD-49), for the drain's last check. */
+  let released = 0;
   let pendingLocal = 0;
   let sleeper: { timer: TimerHandle; wake: () => void } | undefined;
 
@@ -642,6 +657,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       offlineSince !== undefined && offlineForMs > offline.offlineThresholdS() * 1000;
     for (;;) {
       const mark = localWrites;
+      const releasedMark = released;
       const rows = await offline.statuses.listStatus(stationId, !everyStatus);
       everyStatus = false;
       for (const row of rows) {
@@ -665,7 +681,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       const head = await offline.queue.head(stationId);
       if (!alive()) return 'lost';
       if (head === undefined) {
-        if (pendingLocal === 0 && localWrites === mark) {
+        if (pendingLocal === 0 && localWrites === mark && released === releasedMark) {
           mode = 'online';
           offlineSince = undefined;
           return 'online';
@@ -677,9 +693,13 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
         await sleep(wait);
         if (!alive()) return 'lost';
       }
+      let failure: unknown;
       const delivered = await callCsmsRaw(head.action, head.payload).then(
         () => true,
-        () => false,
+        (err: unknown) => {
+          failure = err;
+          return false;
+        },
       );
       if (!alive()) return 'lost'; // The link went: the message stays, no attempt counted.
       if (delivered) {
@@ -695,16 +715,22 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
         await offline.queue.ack(stationId, head.seq);
         continue;
       }
-      // LC.220, E13: retried after MessageAttemptInterval times the failures so far, and
-      // discarded only after MessageAttempts failures (E13.FR.04).
+      // LC.220, E13: retried after MessageAttemptInterval times the failures so far. After
+      // MessageAttempts failures the event is held, not discarded (LCD-49, departs from
+      // E13.FR.04): kept, skipped so the station's later messages still go, reported, and sent
+      // again when the CSMS asks (RetryHeldMessages).
       const failures = head.attempts + 1;
       if (failures >= offline.messageAttempts()) {
         deps.logger.error(
-          { stationId, seq: head.seq },
-          'TransactionEvent refused by the CSMS; discarded (E13)',
+          { stationId, seq: head.seq, err: failure },
+          'TransactionEvent refused by the CSMS; held (E13, LCD-49)',
         );
-        offline.securityEvent('TransactionEventDiscarded', `${stationId} seq ${String(head.seq)}`);
-        await offline.queue.ack(stationId, head.seq);
+        await offline.queue.hold(stationId, head.seq);
+        offline.securityEvent(
+          'TransactionEventHeld',
+          `${stationId} seq ${String(head.seq)}: ${errorText(failure)}`,
+        );
+        offline.heldChanged();
         continue;
       }
       await offline.queue.markAttempt(
@@ -734,6 +760,15 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       if (offline === undefined) return;
       if (mode === 'online') offlineSince = offline.clock.now();
       mode = 'offline';
+    },
+    resumeDrain() {
+      if (offline === undefined || stopped) return;
+      released++; // A drain running now loops once more and finds the released rows.
+      if (mode !== 'online' || csms === undefined || csms.readyState !== csms.OPEN) return;
+      mode = 'draining';
+      void drain(generation).catch((err: unknown) => {
+        deps.logger.error({ err, stationId }, 'drain failed');
+      });
     },
     csmsBack(socket) {
       generation++;
