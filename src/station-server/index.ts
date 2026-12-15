@@ -7,7 +7,9 @@ import type { AddressInfo, Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { MAX_PAYLOAD_BYTES, SUBPROTOCOLS, type OcppSubprotocol } from '../csms-link/connect.js';
+import { systemClock, type Clock } from '../lib/clock.js';
 import type { Logger } from '../lib/logger.js';
+import { AddressLimiter, DEFAULT_ADDRESS_LIMITS, type AddressLimits } from './rate-limit.js';
 
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
 export const STATION_ID = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
@@ -51,6 +53,10 @@ export interface StationServerOptions {
   /** Decides on one admitted upgrade: opens the CSMS side first (LC.050, LC.082). */
   admit: (request: AdmitRequest) => Promise<AdmitDecision>;
   logger: Logger;
+  /** Per-source-address upgrade and failed-authentication limits (H2); defaults when unset. */
+  limits?: AddressLimits;
+  /** Clock of the limits; the system clock when unset. */
+  clock?: Clock;
 }
 
 const STATUS_TEXT: Record<number, string> = {
@@ -58,11 +64,17 @@ const STATUS_TEXT: Record<number, string> = {
   401: 'Unauthorized',
   404: 'Not Found',
   409: 'Conflict',
+  429: 'Too Many Requests',
   503: 'Service Unavailable',
 };
 
-function refuse(socket: Socket, status: number): void {
-  const extra = status === 401 ? 'WWW-Authenticate: Basic realm="OCPP"\r\n' : '';
+function refuse(socket: Socket, status: number, retryAfterS?: number): void {
+  const extra =
+    status === 401
+      ? 'WWW-Authenticate: Basic realm="OCPP"\r\n'
+      : retryAfterS === undefined
+        ? ''
+        : `Retry-After: ${String(retryAfterS)}\r\n`;
   socket.end(
     `HTTP/1.1 ${String(status)} ${STATUS_TEXT[status] ?? 'Error'}\r\n${extra}Connection: close\r\nContent-Length: 0\r\n\r\n`,
   );
@@ -115,16 +127,23 @@ export function parseBasic(
  * identity and any station id not on the member list with 404 before anything else (F15, [P4]
  * 3.3), requires Basic credentials whose user is the station id (profile 2) or a client
  * certificate signed by the station CA whose common name is the station id (profile 3, LC.081),
- * and leaves the decision to open the CSMS side to `admit`. No plain port (D8).
+ * and leaves the decision to open the CSMS side to `admit`. No plain port (D8). Each source
+ * address may start a bounded number of upgrades, and one that fails authentication too often is
+ * refused with 429 before anything else happens, the CSMS not contacted (H2, LCD-28).
  */
 export class StationServer {
   readonly #o: StationServerOptions;
   readonly #server: Server;
   readonly #wss: WebSocketServer;
   readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
+  readonly #limiter: AddressLimiter;
 
   constructor(options: StationServerOptions) {
     this.#o = options;
+    this.#limiter = new AddressLimiter(
+      options.clock ?? systemClock,
+      options.limits ?? DEFAULT_ADDRESS_LIMITS,
+    );
     this.#server = createServer({
       cert: options.tls.cert,
       key: options.tls.key,
@@ -177,6 +196,17 @@ export class StationServer {
       socket.destroy();
     };
     socket.on('error', onRawError);
+    const address = socket.remoteAddress ?? '';
+    const wait = this.#limiter.upgrade(address);
+    if (wait !== null) {
+      this.#o.logger.warn({ address }, 'station upgrade refused: address over its limit');
+      refuse(socket, 429, wait);
+      return;
+    }
+    const refuseAuth = (): void => {
+      this.#limiter.failed(address);
+      refuse(socket, 401);
+    };
     const stationId = stationIdFromUrl(req.url, this.#o.path);
     if (stationId === null || !this.#o.isMember(stationId)) {
       this.#o.logger.info(
@@ -207,7 +237,7 @@ export class StationServer {
           { stationId, error: String(tls.authorizationError) },
           'station certificate refused',
         );
-        refuse(socket, 401);
+        refuseAuth();
         return;
       }
       credentials.certificate = { commonName, fingerprint256: peer.fingerprint256 };
@@ -215,13 +245,13 @@ export class StationServer {
     const basic = parseBasic(req.headers.authorization);
     if (basic !== null) {
       if (basic.username !== stationId) {
-        refuse(socket, 401);
+        refuseAuth();
         return;
       }
       credentials.basic = basic;
     }
     if (credentials.basic === undefined && credentials.certificate === undefined) {
-      refuse(socket, 401);
+      refuseAuth();
       return;
     }
     let decision: AdmitDecision;
@@ -230,14 +260,15 @@ export class StationServer {
         stationId,
         protocols,
         credentials,
-        remoteAddress: socket.remoteAddress ?? '',
+        remoteAddress: address,
       });
     } catch (err) {
       this.#o.logger.error({ err, stationId }, 'station admission failed');
       decision = { accept: false, status: 503, reason: 'admission failed' };
     }
     if (!decision.accept) {
-      refuse(socket, decision.status);
+      if (decision.status === 401) refuseAuth();
+      else refuse(socket, decision.status);
       return;
     }
     if (socket.destroyed) {

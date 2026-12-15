@@ -386,6 +386,41 @@ describe('profile 2 credentials cache through real connections (LC.051, LC.052)'
   });
 });
 
+describe('per-source-address limits through a real controller (H2, LCD-28)', () => {
+  it('keeps the literal replace (LC.051, LC.094) but stops one address after 3 failures, before the CSMS hears it', async () => {
+    await start();
+    const real = await station('CS01');
+    if (!real.ok) throw new Error('station did not connect');
+    const realClosed = new Promise<number>((resolve) =>
+      real.socket.once('close', (code) => {
+        resolve(code);
+      }),
+    );
+    const refusedBefore = stub.refused.filter((r) => r.identity === 'CS01').length;
+    const cs02Before = stub.refused.filter((r) => r.identity === 'CS02').length;
+    for (let i = 0; i < 3; i++) {
+      expect(await station('CS01', { password: `guess-${String(i)}` })).toMatchObject({
+        ok: false,
+        status: 401,
+      });
+    }
+    // The OCA text replaces the live pair and removes the cached credentials (owner decision).
+    expect(await realClosed).toBe(1000);
+    expect(stub.refused.filter((r) => r.identity === 'CS01').length - refusedBefore).toBe(3);
+    // The fourth attempt from that address never reaches the CSMS's failure counter.
+    expect(await station('CS01', { password: 'guess-3' })).toMatchObject({
+      ok: false,
+      status: 429,
+    });
+    expect(await station('CS02', { password: 'guess-4' })).toMatchObject({
+      ok: false,
+      status: 429,
+    });
+    expect(stub.refused.filter((r) => r.identity === 'CS01').length - refusedBefore).toBe(3);
+    expect(stub.refused.filter((r) => r.identity === 'CS02').length).toBe(cs02Before);
+  });
+});
+
 describe('the health endpoint of a running controller (Task 2.8)', () => {
   it('reports healthy once the own boot is accepted, on loopback only', async () => {
     await start();

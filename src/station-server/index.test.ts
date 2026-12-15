@@ -3,6 +3,7 @@
 
 import { rmSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { ManualClock } from '../lib/clock.js';
 import { memoryLogger } from '../testing/fakes.js';
 import { createTestPki, type TestPki } from '../testing/pki.js';
 import { connectStation, freePort } from '../testing/station.js';
@@ -13,6 +14,7 @@ import {
   stationIdFromUrl,
   type AdmitRequest,
 } from './index.js';
+import { DEFAULT_ADDRESS_LIMITS, type AddressLimits } from './rate-limit.js';
 
 describe('station URL, subprotocol and credential parsing', () => {
   it('takes the station id from <path>/<id> only', () => {
@@ -71,7 +73,9 @@ describe('the station TLS server', () => {
     admitted.length = 0;
   });
 
-  async function start(): Promise<void> {
+  async function start(
+    o: { refuseWith?: 401 | 503; limits?: AddressLimits; clock?: ManualClock } = {},
+  ): Promise<void> {
     port = await freePort();
     server = new StationServer({
       host: '127.0.0.1',
@@ -81,6 +85,9 @@ describe('the station TLS server', () => {
       isMember: (id) => id.startsWith('CS'),
       admit: (request) => {
         admitted.push(request);
+        if (o.refuseWith !== undefined) {
+          return Promise.resolve({ accept: false, status: o.refuseWith, reason: 'test' });
+        }
         return Promise.resolve({
           accept: true,
           protocol: request.protocols[0] ?? 'ocpp2.1',
@@ -89,6 +96,8 @@ describe('the station TLS server', () => {
         });
       },
       logger: memoryLogger().logger,
+      ...(o.limits === undefined ? {} : { limits: o.limits }),
+      ...(o.clock === undefined ? {} : { clock: o.clock }),
     });
     await server.start();
   }
@@ -178,5 +187,64 @@ describe('the station TLS server', () => {
       ).end();
     });
     expect(status).toBe(404);
+  });
+
+  describe('per-source-address limits (H2, LCD-28)', () => {
+    const wrong = (id = 'CS01') => connectStation({ port, id, ca: pki.caCert, password: 'guess' });
+
+    it('locks an address out after 3 failed authentications; the next upgrade is 429 and never reaches admission', async () => {
+      const clock = new ManualClock(1_000_000);
+      await start({ refuseWith: 401, clock });
+      for (let i = 0; i < 3; i++) expect(await wrong()).toMatchObject({ ok: false, status: 401 });
+      expect(admitted).toHaveLength(3);
+      // Another station id from the same address is locked out too: the CSMS hears nothing.
+      expect(await wrong('CS02')).toMatchObject({ ok: false, status: 429 });
+      expect(admitted).toHaveLength(3);
+      clock.advance(DEFAULT_ADDRESS_LIMITS.lockoutMs - 1);
+      expect(await wrong()).toMatchObject({ ok: false, status: 429 });
+      clock.advance(1);
+      expect(await wrong()).toMatchObject({ ok: false, status: 401 });
+      expect(admitted).toHaveLength(4);
+    });
+
+    it('counts local refusals (no credentials, a Basic user that is not the station id) as failures', async () => {
+      await start({ clock: new ManualClock(0) });
+      expect(await connectStation({ port, id: 'CS01', ca: pki.caCert })).toMatchObject({
+        status: 401,
+      });
+      expect(
+        await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'p', username: 'CS9' }),
+      ).toMatchObject({ status: 401 });
+      expect(await connectStation({ port, id: 'CS01', ca: pki.caCert })).toMatchObject({
+        status: 401,
+      });
+      expect(await wrong()).toMatchObject({ ok: false, status: 429 });
+      expect(admitted).toEqual([]);
+    });
+
+    it('does not count refusals other than 401 as failures', async () => {
+      await start({ refuseWith: 503, clock: new ManualClock(0) });
+      for (let i = 0; i < 5; i++) expect(await wrong()).toMatchObject({ status: 503 });
+      expect(admitted).toHaveLength(5);
+    });
+
+    it('refuses an address over its upgrade rate with 429 until the window ends', async () => {
+      const clock = new ManualClock(0);
+      await start({
+        clock,
+        limits: { ...DEFAULT_ADDRESS_LIMITS, upgradesPerWindow: 3 },
+      });
+      // Non-member probes count as upgrades too (404).
+      expect(await wrong('XX01')).toMatchObject({ status: 404 });
+      for (let i = 0; i < 2; i++) {
+        const ok = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'p' });
+        expect(ok.ok).toBe(true);
+        if (ok.ok) ok.socket.terminate();
+      }
+      expect(await wrong()).toMatchObject({ ok: false, status: 429 });
+      expect(admitted).toHaveLength(2);
+      clock.advance(DEFAULT_ADDRESS_LIMITS.upgradeWindowMs);
+      expect(await wrong('XX01')).toMatchObject({ status: 404 });
+    });
   });
 });
