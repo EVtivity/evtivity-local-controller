@@ -733,6 +733,19 @@ describe('review fixes of the offline answers and the drain', () => {
     expect(queueStore.rows).toEqual([]);
   });
 
+  it('LC.123 keeps a duplicate or late CSMS reply to a drain delivery at the LC', async () => {
+    const s = session();
+    station.receive(`[2,"t1","TransactionEvent",${TX_STARTED}]`);
+    await flush();
+    station.take();
+    const drained = s.csmsBack(csms as unknown as WebSocket);
+    await flush();
+    const frames = answerCsms(ok);
+    expect(await drained).toBe('online');
+    csms.receive(ok(frames[0] ?? []));
+    expect(station.sent).toEqual([]);
+  });
+
   it('M2 relays a CSMS RequestStopTransaction to the station unchanged while the pair drains', async () => {
     const s = session();
     station.receive(`[2,"t1","TransactionEvent",${TX_STARTED}]`);

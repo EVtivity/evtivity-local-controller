@@ -36,6 +36,7 @@ export interface CsmsStubOptions {
     identity: string,
     action: string,
     payload: Record<string, unknown>,
+    messageId: string,
   ) => Record<string, unknown> | undefined;
   autoPong?: boolean;
 }
@@ -143,6 +144,7 @@ export class CsmsStub {
             identity,
             String(parsed[2]),
             parsed[3] as Record<string, unknown>,
+            String(parsed[1]),
           );
           if (reply !== undefined) ws.send(JSON.stringify([3, parsed[1], reply]));
         });

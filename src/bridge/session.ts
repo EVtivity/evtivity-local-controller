@@ -617,6 +617,12 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       if (isCallResult(message) && csmsCalls.result(message[1], message[2])) return;
       if (isCallError(message) && csmsCalls.error(message[1], message[2], message[3], message[4]))
         return;
+      // A reply to an LC call the correlator no longer knows (a duplicate, or one after its
+      // timeout) stays at the LC too: an `lc-` id is never a station's id (L16 found it).
+      if (isLcMessageId(message[1])) {
+        deps.logger.info({ stationId }, 'CSMS reply to an unknown LC call; dropped');
+        return;
+      }
       const request = stationCalls.get(message[1]);
       stationCalls.delete(message[1]);
       request?.timer.cancel();

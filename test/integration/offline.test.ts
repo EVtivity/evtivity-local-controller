@@ -35,7 +35,7 @@ beforeAll(async () => {
       const expected = `Basic ${Buffer.from(`${identity}:${PASSWORD}`).toString('base64')}`;
       return authorization === expected ? null : 401;
     },
-    answer: (identity, action) => {
+    answer: (identity, action, _payload, messageId) => {
       const own = acceptingCsms('LC01')(identity, action);
       if (own !== undefined) return own;
       if (identity === 'LC01') {
@@ -43,6 +43,14 @@ beforeAll(async () => {
         return action === 'SecurityEventNotification' ? {} : undefined;
       }
       if (action === 'TransactionEvent' && refuseTransactions) return undefined;
+      if (action === 'TransactionEvent' && txSilent) return undefined;
+      if (action === 'TransactionEvent' && txReplies.length > 0) {
+        const mode = txReplies.shift();
+        if (mode === 'drop') return undefined;
+        setImmediate(() => {
+          stub.connection(identity)?.socket.send(JSON.stringify([3, messageId, {}]));
+        });
+      }
       if (action === 'Authorize') return { idTokenInfo: { status: 'Accepted' } };
       if (action === 'BootNotification') {
         return { status: 'Accepted', interval: 300, currentTime: new Date().toISOString() };
@@ -64,6 +72,8 @@ afterEach(async () => {
   lc = undefined;
   csmsDown = false;
   refuseTransactions = false;
+  txReplies = [];
+  txSilent = false;
 });
 
 async function start(reuse?: { dir: string; storeKey: Buffer }): Promise<TestController> {
@@ -99,6 +109,14 @@ function cutWan(): void {
   csmsDown = true;
   for (const conn of stub.connections) conn.socket.terminate();
 }
+
+/**
+ * How the CSMS answers the next member TransactionEvent deliveries (L16): each entry is used
+ * once, then deliveries are answered normally. 'drop' leaves one unanswered (a lost reply),
+ * 'twice' answers it two times (a duplicate reply), 'none' leaves every one unanswered.
+ */
+let txReplies: ('drop' | 'twice')[] = [];
+let txSilent = false;
 
 /** Sends a call and resolves with the reply frame, or null after `ms`. */
 function call(
@@ -342,7 +360,7 @@ describe('E13 hold of a refused TransactionEvent (LCD-49)', () => {
     await waitFor(() => deliveredTransactions('CS01').length === 1, 'the released event');
     expect(deliveredTransactions('CS01')).toEqual([TX[0]]);
     await waitFor(
-      () => JSON.stringify(heldSnapshots().at(-1)) === '{"schemaVersion":1,"held":[]}',
+      () => JSON.stringify(heldSnapshots().at(-1)) === '{"schemaVersion":1,"held":[],"queued":[]}',
       'the empty snapshot',
     );
     const controller = lc.controller;
@@ -350,6 +368,137 @@ describe('E13 hold of a refused TransactionEvent (LCD-49)', () => {
       async () => ((await controller.store.queueDepth()) === 0 ? true : null),
       'the delivered event to leave the queue',
     );
+  }, 40_000);
+});
+
+/** The delivered payloads with repeats of the same record next to each other merged. */
+function deliveredOnce(identity: string): string[] {
+  return deliveredTransactions(identity).filter((t, i, all) => i === 0 || all[i - 1] !== t);
+}
+
+describe('failure matrix of the drain (plan 10.3, L16)', () => {
+  /** Short timeouts and retry intervals, so a lost reply is retried within the test. */
+  async function fastRetries(controller: TestController): Promise<void> {
+    await controller.controller.deviceModel.set([
+      {
+        component: { name: 'OCPPCommCtrlr' },
+        variable: { name: 'MessageTimeout', instance: 'Default' },
+        attributeValue: '1',
+      },
+      {
+        component: { name: 'OCPPCommCtrlr' },
+        variable: { name: 'MessageAttemptInterval', instance: 'TransactionEvent' },
+        attributeValue: '1',
+      },
+    ]);
+  }
+
+  /** Station CS01 online with cached credentials, then the WAN cut and the pair local. */
+  async function offlineStation(): Promise<{ socket: WebSocket; frames: string[] }> {
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    await waitForValue(
+      () => lc?.controller.store.getCredential('CS01') ?? Promise.resolve(null),
+      'the cached credentials',
+    );
+    cutWan();
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'offline',
+      'the pair to answer locally',
+    );
+    return cs;
+  }
+
+  async function queue(cs: { socket: WebSocket; frames: string[] }, from: number, to: number) {
+    for (let i = from; i < to; i++) {
+      expect(
+        await call(cs.socket, cs.frames, `[2,"q${String(i)}","TransactionEvent",${TX[i] ?? ''}]`),
+      ).toEqual([3, `q${String(i)}`, {}]);
+    }
+  }
+
+  async function drained(): Promise<void> {
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'online',
+      'the pair to relay again',
+      20_000,
+    );
+    const controller = lc?.controller;
+    await waitForValue(
+      async () => ((await controller?.store.queueDepth()) === 0 ? true : null),
+      'an empty queue',
+    );
+  }
+
+  it('a lost CSMS reply during the drain: the record goes again and the order holds', async () => {
+    await fastRetries(await start());
+    const cs = await offlineStation();
+    await queue(cs, 0, 3);
+    txReplies = ['drop'];
+    csmsDown = false;
+    await drained();
+    expect(deliveredTransactions('CS01')[0]).toBe(TX[0]);
+    expect(deliveredTransactions('CS01')[1]).toBe(TX[0]);
+    expect(deliveredOnce('CS01')).toEqual(TX);
+  }, 30_000);
+
+  it('a duplicate CSMS reply: each record goes once, and no reply reaches the station', async () => {
+    await start();
+    const cs = await offlineStation();
+    await queue(cs, 0, 3);
+    const before = cs.frames.length;
+    txReplies = ['twice', 'twice', 'twice'];
+    csmsDown = false;
+    await drained();
+    expect(deliveredTransactions('CS01')).toEqual(TX);
+    // LC.123: the replies (lc- ids) stay at the LC; the station sees none of them.
+    const replies = cs.frames
+      .slice(before)
+      .map((f) => JSON.parse(f) as unknown[])
+      .filter((f) => f[0] === 3 && isLcMessageId(String(f[1])));
+    expect(replies).toEqual([]);
+  }, 30_000);
+
+  it('a flapping link: the WAN goes again during the drain and nothing is lost or reordered', async () => {
+    await fastRetries(await start());
+    const cs = await offlineStation();
+    await queue(cs, 0, 2);
+    txSilent = true; // The first delivery hangs, then the link drops again.
+    csmsDown = false;
+    await waitFor(() => deliveredTransactions('CS01').length >= 1, 'the first delivery');
+    cutWan();
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'offline',
+      'the pair local again',
+    );
+    await queue(cs, 2, 3);
+    txSilent = false;
+    csmsDown = false;
+    await drained();
+    expect(deliveredOnce('CS01')).toEqual(TX);
+  }, 40_000);
+
+  it('a controller restart during the drain: the queue survives and goes once, in order', async () => {
+    const first = await start();
+    const cs = await offlineStation();
+    await queue(cs, 0, 3);
+    txSilent = true; // The drain waits on the first delivery when the controller stops.
+    csmsDown = false;
+    await waitFor(() => deliveredTransactions('CS01').length >= 1, 'the first delivery');
+    cs.socket.terminate();
+    await first.stopKeepingStore();
+    lc = undefined;
+    txSilent = false;
+    lc = await startTestController({
+      pki,
+      csmsUrl: stub.url,
+      members: ['CS01'],
+      reuse: { dir: first.dir, storeKey: first.storeKey },
+    });
+    const again = await station('CS01');
+    if (!again.ok) throw new Error('station did not reconnect');
+    await drained();
+    expect(deliveredOnce('CS01')).toEqual(TX);
   }, 40_000);
 });
 
