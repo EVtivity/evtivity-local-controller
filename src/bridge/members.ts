@@ -140,9 +140,9 @@ export class MemberConnections implements MemberLinkGate {
     this.#blocked = blocked;
   }
 
-  /** Ends every pair, both sockets (LC.015, shutdown). */
+  /** Ends every pair, both sockets (LC.015, shutdown): the station sees 1001, going away. */
   closeAll(reason: string): void {
-    for (const live of [...this.#live.values()]) this.#end(live, 1000, reason);
+    for (const live of [...this.#live.values()]) this.#end(live, CSMS_GONE_CLOSE, reason);
     // Admissions still opening end too: their pair never opens (LC.015, L4).
     for (const id of [...this.#pending.keys()]) this.#abort(id, reason);
   }

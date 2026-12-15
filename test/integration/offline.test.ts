@@ -147,6 +147,10 @@ describe('WAN cut with a 2.x member (plan 10.3 "CSMS link lost", I6, I7)', () =>
         '[2,"a0","Authorize",{"idToken":{"idToken":"04A1","type":"ISO14443"}}]',
       ),
     ).toEqual([3, 'a0', { idTokenInfo: { status: 'Accepted' } }]);
+    await waitForValue(
+      () => lc?.controller.store.getAuthCache('ISO14443:04A1') ?? Promise.resolve(null),
+      'the cache entry',
+    );
     cutWan();
     await waitFor(
       () => conn.socket.readyState === conn.socket.CLOSED,
