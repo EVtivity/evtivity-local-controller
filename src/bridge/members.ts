@@ -54,6 +54,9 @@ interface Live {
   stop: () => void;
 }
 
+/** CSMS frames held for a station whose socket is still upgrading, at most (L3). */
+export const EARLY_BUFFER_MAX_BYTES = 4 * 1024 * 1024;
+
 /** Close code towards a station whose CSMS socket closed while online ([P4] 6.3). */
 export const CSMS_GONE_CLOSE = 1001;
 
@@ -174,6 +177,14 @@ export class MemberConnections implements MemberLinkGate {
       return { accept: false, status: 503, reason: 'CSMS unreachable' };
     }
     const csms = result.socket;
+    // A protocol error on the CSMS socket closes that socket (and so its pair), never the
+    // process (H1). connectCsms's own error listener ends with the handshake.
+    csms.on('error', (err: Error & { code?: string }) => {
+      this.#o.logger.warn(
+        { stationId, code: err.code, message: err.message },
+        'member CSMS websocket error; closing its connection pair',
+      );
+    });
     if (basic !== undefined && attempt !== undefined) {
       // LC.052, LC.055: only what this station presented and the CSMS accepted is cached.
       this.#o.credentials?.accepted(stationId, basic.password, attempt).catch((err: unknown) => {
@@ -181,7 +192,14 @@ export class MemberConnections implements MemberLinkGate {
       });
     }
     const early: Buffer[] = [];
+    let earlyBytes = 0;
     const buffer = (data: Buffer): void => {
+      earlyBytes += data.length;
+      // Bounded while the station socket is still upgrading (L3).
+      if (earlyBytes > EARLY_BUFFER_MAX_BYTES) {
+        closeSocket(csms, this.#o.scheduler, 1009, 'too much data before the station connected');
+        return;
+      }
       early.push(data);
     };
     csms.on('message', buffer);

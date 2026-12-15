@@ -6,6 +6,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -145,5 +146,70 @@ describe('the LC process', () => {
     if (code !== 0) console.error(output.slice(-6000));
     expect(code).toBe(0);
     expect(own.frames.some((f) => f.includes('"r-1"') && f.includes('Accepted'))).toBe(true);
+  });
+
+  it('one bad frame from a member closes only that pair; the process and the other members stay up (H1)', async () => {
+    const port = await startProcess();
+    const own = await stub.waitForConnection('LC01');
+    own.socket.send(
+      JSON.stringify([
+        2,
+        'm-2',
+        'DataTransfer',
+        {
+          vendorId: 'com.evtivity.lc',
+          messageId: 'MemberList',
+          data: { schemaVersion: 1, members: ['CS01', 'CS02'] },
+        },
+      ]),
+    );
+    await waitFor(() => own.frames.some((f) => f.includes('"m-2"')), 'the member list reply');
+    const cs2 = await connectStation({ port, id: 'CS02', ca: pki.caCert, password: PASSWORD });
+    if (!cs2.ok) throw new Error('CS02 did not connect');
+    const conn2 = await stub.waitForConnection('CS02');
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64BE(2n * 1024n * 1024n);
+    const cases: { what: string; bytes: Buffer; code: number }[] = [
+      // A masked text frame (mask key 0) whose payload is not UTF-8.
+      {
+        what: 'invalid UTF-8',
+        bytes: Buffer.from([0x81, 0x82, 0, 0, 0, 0, 0xff, 0xfe]),
+        code: 1007,
+      },
+      // A client frame without the mask bit (RFC 6455 5.1).
+      { what: 'an unmasked frame', bytes: Buffer.from([0x81, 0x02, 0x5b, 0x5d]), code: 1002 },
+      // A header announcing 2 MiB, above the 1 MiB limit (L3).
+      {
+        what: 'an oversize frame',
+        bytes: Buffer.concat([Buffer.from([0x81, 0xff]), length, Buffer.alloc(4)]),
+        code: 1009,
+      },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const cs1 = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: PASSWORD });
+      if (!cs1.ok) throw new Error(`CS01 did not connect before ${c.what}`);
+      const conn1 = await stub.waitForConnection('CS01');
+      const closed = new Promise<number>((resolve) => {
+        cs1.socket.once('close', (code) => {
+          resolve(code);
+        });
+      });
+      // Raw bytes under the client's framing, as a broken or hostile station sends them.
+      (Reflect.get(cs1.socket, '_socket') as Socket).write(c.bytes);
+      expect(await closed, c.what).toBe(c.code);
+      await waitFor(
+        () => conn1.socket.readyState === conn1.socket.CLOSED,
+        `the CSMS socket of CS01 after ${c.what}`,
+      );
+      expect(child?.exitCode, c.what).toBeNull();
+      cs2.socket.send(`[2,"hb-${String(i)}","Heartbeat",{}]`);
+      await waitFor(
+        () => conn2.frames.some((f) => f.includes(`"hb-${String(i)}"`)),
+        `CS02 relayed after ${c.what}`,
+      );
+      expect(cs2.socket.readyState).toBe(cs2.socket.OPEN);
+    }
+    expect(output).toContain('station websocket error; closing its connection pair');
+    expect(output).not.toContain(PASSWORD);
   });
 });

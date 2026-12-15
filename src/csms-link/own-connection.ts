@@ -120,12 +120,17 @@ export class OwnConnection implements OwnLink {
       return;
     }
     if (generation !== this.#generation) {
+      result.socket.on('error', () => undefined);
       result.socket.close(1000, 'disabled');
       return;
     }
     this.#attempt = 0;
     const socket = result.socket;
     this.#socket = socket;
+    // A protocol error closes this socket and the LC reconnects; it never ends the process (H1).
+    socket.on('error', (err: Error & { code?: string }) => {
+      this.#o.logger.warn({ code: err.code, message: err.message }, 'own CSMS websocket error');
+    });
     keepalive(socket, this.#o.scheduler, this.#o.pingIntervalS() * 1000);
     socket.on('message', (data, isBinary) => {
       if (isBinary) return;

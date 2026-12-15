@@ -181,6 +181,33 @@ describe('member connections through the LC (plan 7.2, 7.4)', () => {
     expect(await closed).toBe(1001);
   });
 
+  it('an oversize frame from the CSMS closes only that pair with 1009; the other member keeps relaying (H1, L3)', async () => {
+    await start();
+    const cs1 = await station('CS01');
+    const cs2 = await station('CS02');
+    if (!cs1.ok || !cs2.ok) throw new Error('stations did not connect');
+    const conn1 = await stub.waitForConnection('CS01');
+    const conn2 = await stub.waitForConnection('CS02');
+    const csmsClosed = new Promise<number>((resolve) =>
+      conn1.socket.once('close', (code) => {
+        resolve(code);
+      }),
+    );
+    const stationClosed = new Promise<number>((resolve) =>
+      cs1.socket.once('close', (code) => {
+        resolve(code);
+      }),
+    );
+    conn1.socket.send(
+      `[2,"big","DataTransfer",{"vendorId":"x","data":"${'a'.repeat(1024 * 1024)}"}]`,
+    );
+    expect(await csmsClosed).toBe(1009);
+    expect(await stationClosed).toBe(1001);
+    cs2.socket.send('[2,"after","Heartbeat",{}]');
+    await waitFor(() => conn2.frames.some((f) => f.includes('"after"')), 'CS02 still relays');
+    expect(lc?.controller.members.connected()).toEqual(['CS02']);
+  });
+
   it('a station that connects again replaces its old pair', async () => {
     await start();
     const first = await station('CS01');

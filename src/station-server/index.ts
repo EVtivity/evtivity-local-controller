@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:https';
 import type { AddressInfo, Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { SUBPROTOCOLS, type OcppSubprotocol } from '../csms-link/connect.js';
+import { MAX_PAYLOAD_BYTES, SUBPROTOCOLS, type OcppSubprotocol } from '../csms-link/connect.js';
 import type { Logger } from '../lib/logger.js';
 
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
@@ -140,6 +140,7 @@ export class StationServer {
     this.#wss = new WebSocketServer({
       noServer: true,
       perMessageDeflate: true,
+      maxPayload: MAX_PAYLOAD_BYTES,
       handleProtocols: (_protocols, req) => this.#chosen.get(req) ?? false,
     });
     this.#server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
@@ -169,6 +170,13 @@ export class StationServer {
   }
 
   async #onUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
+    // Node removes its own error listener from an upgraded socket: without this one, a station
+    // that resets the connection while its admission runs would crash the process (H1).
+    const onRawError = (err: Error & { code?: string }): void => {
+      this.#o.logger.warn({ code: err.code, message: err.message }, 'station socket error');
+      socket.destroy();
+    };
+    socket.on('error', onRawError);
     const stationId = stationIdFromUrl(req.url, this.#o.path);
     if (stationId === null || !this.#o.isMember(stationId)) {
       this.#o.logger.info(
@@ -239,6 +247,16 @@ export class StationServer {
     const { onOpen } = decision;
     this.#chosen.set(req, decision.protocol);
     this.#wss.handleUpgrade(req, socket, head, (ws) => {
+      socket.off('error', onRawError);
+      // A protocol error on one station socket (invalid UTF-8, an unmasked or oversize frame)
+      // closes that socket with its close code (ws does, 1007, 1002, 1009) and so its pair;
+      // it never reaches the process (H1).
+      ws.on('error', (err: Error & { code?: string }) => {
+        this.#o.logger.warn(
+          { stationId, code: err.code, message: err.message },
+          'station websocket error; closing its connection pair',
+        );
+      });
       onOpen(ws);
     });
   }
