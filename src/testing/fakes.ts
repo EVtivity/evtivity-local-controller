@@ -26,6 +26,7 @@ export const CONTEXT: DeviceModelContext = {
   securityProfile: 2,
   lcUrl: 'wss://lc01.site.example/ocpp',
   lcTlsPort: 8443,
+  healthPort: 8081,
   vendorName: 'EVtivity',
   model: 'Local Controller',
   firmwareVersion: '0.0.0',

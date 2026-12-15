@@ -6,7 +6,9 @@
 // the member list DataTransfer and LC.015.
 
 import { rmSync } from 'node:fs';
+import { createServer as createTcpServer } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
+import { ActionRegistry } from '@evtivity/ocpp-protocol';
 import { StoreCore } from '../../src/store/index.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CsmsStub, acceptingCsms, waitFor, waitForValue } from '../../src/testing/csms-stub.js';
@@ -463,6 +465,65 @@ describe('per-source-address limits through a real controller (H2, LCD-28)', () 
       status: 401,
     });
     expect(stub.refused.filter((r) => r.identity === 'CS02').length - cs02Before).toBe(1);
+  });
+});
+
+describe('a stored OcppLcTlsPort that cannot be bound (M3, LCD-32)', () => {
+  it('falls back to the bootstrap port, opens the own connection and reports it with NotifyEvent', async () => {
+    const first = await start(['CS01']);
+    const bootstrapPort = first.controller.stationPort;
+    const blocker = createTcpServer();
+    const busyPort = await new Promise<number>((resolve) => {
+      blocker.listen(0, '127.0.0.1', () => {
+        resolve((blocker.address() as { port: number }).port);
+      });
+    });
+    try {
+      const [result] = await first.controller.deviceModel.set([
+        {
+          component: { name: 'LocalController' },
+          variable: { name: 'OcppLcTlsPort' },
+          attributeValue: String(busyPort),
+        },
+      ]);
+      expect(result?.attributeStatus).toBe('RebootRequired');
+      const firstOwn = await stub.waitForConnection('LC01');
+      await first.stopKeepingStore();
+      await waitFor(
+        () => firstOwn.socket.readyState === firstOwn.socket.CLOSED,
+        'the old own link',
+      );
+      lc = await startTestController({
+        pki,
+        csmsUrl: stub.url,
+        reuse: { dir: first.dir, storeKey: first.storeKey },
+        stationPort: bootstrapPort,
+      });
+      expect(lc.controller.stationPort).toBe(bootstrapPort);
+      const own = await stub.waitForConnection('LC01');
+      const notify = await waitForValue(
+        () => Promise.resolve(own.frames.find((f) => f.includes('"NotifyEvent"')) ?? null),
+        'the NotifyEvent',
+      );
+      const [, , action, payload] = JSON.parse(notify) as [number, string, string, unknown];
+      expect(action).toBe('NotifyEvent');
+      expect(ActionRegistry.NotifyEvent.validateRequest(payload)).toBe(true);
+      expect(payload).toMatchObject({
+        eventData: [
+          {
+            component: { name: 'LocalController' },
+            variable: { name: 'OcppLcTlsPort' },
+            actualValue: String(bootstrapPort),
+            techCode: 'EADDRINUSE',
+          },
+        ],
+      });
+      // The stored value stays for the CSMS to correct.
+      expect(lc.controller.deviceModel.integer('LocalController', 'OcppLcTlsPort')).toBe(busyPort);
+      expect((await station('CS01')).ok).toBe(true);
+    } finally {
+      blocker.close();
+    }
   });
 });
 

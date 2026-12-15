@@ -222,6 +222,20 @@ describe('GetVariables and SetVariables (B05, B06)', () => {
     expect(ActionRegistry.SetVariables.validateResponse(response)).toBe(true);
   });
 
+  it('refuses the health port and out-of-range values for OcppLcTlsPort (M3)', async () => {
+    for (const value of ['8081', '0', '65536', '-1']) {
+      const [result] = await model.set([
+        {
+          component: { name: 'LocalController' },
+          variable: { name: 'OcppLcTlsPort' },
+          attributeValue: value,
+        },
+      ]);
+      expect(result?.attributeStatus, value).toBe('Rejected');
+    }
+    expect(store.writes).toBe(0);
+  });
+
   it('defaults follow the plan: Pending local boot, no unauthenticated connects, unknown ids refused', () => {
     expect(get('LocalController', 'LocalBootNotificationResponse')).toBe('Pending');
     expect(get('LocalController', 'AcceptConnectionWithoutAuthentication')).toBe('false');

@@ -10,6 +10,8 @@ export interface DeviceModelContext {
   /** `OcppLcUrl` default: the station-facing URL without the station identity. */
   lcUrl: string;
   lcTlsPort: number;
+  /** The loopback health port (bootstrap `healthPort`); the station port may never take it. */
+  healthPort: number;
   vendorName: string;
   model: string;
   firmwareVersion: string;
@@ -64,7 +66,7 @@ export interface VariableDef {
   /** A change takes effect only after a restart (SetVariables answers RebootRequired). */
   rebootRequired?: boolean;
   /** Extra value rule beyond the data type; returns an error text or null. */
-  validate?: (value: string) => string | null;
+  validate?: (value: string, ctx: DeviceModelContext) => string | null;
 }
 
 /** The store key of a variable, `dm:<component>[/<instance>].<variable>[/<instance>]`. */
@@ -192,6 +194,9 @@ const RAW: RawDef[] = [
     minLimit: 1,
     maxLimit: 65535,
     rebootRequired: true,
+    // A port the station server cannot take would stop every start (M3, LCD-32).
+    validate: (value, ctx) =>
+      ctx.healthPort !== 0 && Number(value) === ctx.healthPort ? 'the health port' : null,
     value: stored((ctx) => String(ctx.lcTlsPort)),
   },
   {

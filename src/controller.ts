@@ -58,6 +58,34 @@ export interface Controller {
   stop(): Promise<void>;
 }
 
+/**
+ * The NotifyEvent that tells the CSMS the stored `OcppLcTlsPort` could not be bound and the
+ * station server listens on the bootstrap port instead (M3). `actualValue` is the port in use.
+ */
+export function portFallbackEvent(
+  fallback: { configuredPort: number; boundPort: number; code: string },
+  nowMs: number,
+): Record<string, unknown> {
+  const timestamp = new Date(nowMs).toISOString();
+  return {
+    generatedAt: timestamp,
+    seqNo: 0,
+    eventData: [
+      {
+        eventId: 1,
+        timestamp,
+        trigger: 'Alerting',
+        actualValue: String(fallback.boundPort),
+        techCode: fallback.code.slice(0, 50),
+        techInfo: `OcppLcTlsPort ${String(fallback.configuredPort)} cannot be bound; listening on the bootstrap port ${String(fallback.boundPort)}`,
+        eventNotificationType: 'HardWiredNotification',
+        component: { name: 'LocalController' },
+        variable: { name: 'OcppLcTlsPort' },
+      },
+    ],
+  };
+}
+
 function defaultLcUrl(bootstrap: Bootstrap): string {
   return (
     bootstrap.stationListen.publicUrl ??
@@ -84,6 +112,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       securityProfile: bootstrap.security.profile,
       lcUrl: defaultLcUrl(bootstrap),
       lcTlsPort: bootstrap.stationListen.port,
+      healthPort: bootstrap.healthPort,
       vendorName: 'EVtivity',
       model: 'Local Controller',
       firmwareVersion: o.version,
@@ -189,6 +218,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       firmwareVersion: o.version,
     },
     logger,
+    onAccepted: () => {
+      reportPortFallback();
+    },
   });
   late.bootFlow = bootFlow;
 
@@ -219,22 +251,67 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   });
   late.handle = (action, payload) => ownHandlers.handle(action, payload);
 
-  const stationServer = new StationServer({
-    host: bootstrap.stationListen.host,
-    port: deviceModel.integer('LocalController', 'OcppLcTlsPort'),
-    path: bootstrap.stationListen.path,
-    tls: keys.stationTls,
-    isMember: (id) => memberList.has(id),
-    admit: (request) => members.admit(request),
-    logger,
-  });
-  const stationPort = await stationServer.start();
+  let portFallback: { configuredPort: number; boundPort: number; code: string } | undefined;
+  let portFallbackReported = false;
+  function reportPortFallback(): void {
+    if (portFallback === undefined || portFallbackReported) return;
+    const fallback = portFallback;
+    portFallbackReported = true;
+    own.call('NotifyEvent', portFallbackEvent(fallback, clock.now())).catch((err: unknown) => {
+      portFallbackReported = false;
+      logger.warn({ err }, 'OcppLcTlsPort fallback not reported; retried after the next boot');
+    });
+  }
+
+  // The own connection opens first, so the CSMS can always reach the LC to correct its settings,
+  // whatever happens to the station port (M3).
+  own.connect();
+  const stationServerOn = (port: number): StationServer =>
+    new StationServer({
+      host: bootstrap.stationListen.host,
+      port,
+      path: bootstrap.stationListen.path,
+      tls: keys.stationTls,
+      isMember: (id) => memberList.has(id),
+      admit: (request) => members.admit(request),
+      logger,
+    });
+  const configuredPort = deviceModel.integer('LocalController', 'OcppLcTlsPort');
+  let stationServer = stationServerOn(configuredPort);
+  let stationPort: number;
+  try {
+    try {
+      stationPort = await stationServer.start();
+    } catch (err) {
+      if (configuredPort === bootstrap.stationListen.port) throw err;
+      // A stored OcppLcTlsPort that cannot be bound falls back to the bootstrap port and is
+      // reported to the CSMS, which keeps the stored value to correct (M3, LCD-32).
+      const code = (err as { code?: unknown }).code;
+      logger.error(
+        { configuredPort, bootstrapPort: bootstrap.stationListen.port, code },
+        'OcppLcTlsPort cannot be bound; listening on the bootstrap port',
+      );
+      stationServer = stationServerOn(bootstrap.stationListen.port);
+      stationPort = await stationServer.start();
+      portFallback = {
+        configuredPort,
+        boundPort: stationPort,
+        code: typeof code === 'string' ? code : 'unknown',
+      };
+      if (bootFlow.state() === 'accepted') reportPortFallback();
+    }
+  } catch (err) {
+    stopped = true;
+    bootFlow.stop();
+    own.disconnect('station port failed');
+    await store.close();
+    throw err;
+  }
   let stationListening = true;
   const health = await startHealthServer(bootstrap.healthPort, () => ({
     ownBoot: bootFlow.state(),
     stationServer: stationListening,
   }));
-  own.connect();
   logger.info({ stationPort, members: memberList.list().length }, 'local controller running');
 
   return {

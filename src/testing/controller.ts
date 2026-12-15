@@ -33,9 +33,14 @@ export async function startTestController(o: {
   password?: string;
   scheduler?: Scheduler;
   createSession?: ControllerOptions['createSession'];
+  /** Start again on the store of an earlier test controller (its dir and store key). */
+  reuse?: { dir: string; storeKey: Buffer };
+  /** The bootstrap station port; a free one when unset. */
+  stationPort?: number;
+  healthPort?: number;
 }): Promise<TestController> {
-  const dir = mkdtempSync(join(tmpdir(), 'lc-ctl-'));
-  const port = await freePort();
+  const dir = o.reuse?.dir ?? mkdtempSync(join(tmpdir(), 'lc-ctl-'));
+  const port = o.stationPort ?? (await freePort());
   const bootstrap: Bootstrap = {
     identity: 'LC01',
     csmsUrl: o.csmsUrl,
@@ -51,7 +56,7 @@ export async function startTestController(o: {
     stationListen: { host: '127.0.0.1', port, path: '/ocpp' },
     stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
     storeFile: join(dir, 'lc.db'),
-    healthPort: 0,
+    healthPort: o.healthPort ?? 0,
     keys: {
       provider: 'file',
       passphraseFile: join(dir, 'passphrase'),
@@ -59,7 +64,7 @@ export async function startTestController(o: {
     },
   };
   const stops: string[] = [];
-  const storeKey = randomBytes(32);
+  const storeKey = o.reuse?.storeKey ?? randomBytes(32);
   const { logger, lines } = memoryLogger();
   const controller = await startController({
     bootstrap,

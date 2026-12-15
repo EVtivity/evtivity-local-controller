@@ -199,7 +199,7 @@ export class DeviceModel {
       if (def.minLimit !== undefined && n < def.minLimit) return 'below the minimum';
       if (def.maxLimit !== undefined && n > def.maxLimit) return 'above the maximum';
     }
-    return def.validate?.(value) ?? null;
+    return def.validate?.(value, this.#ctx) ?? null;
   }
 
   /**

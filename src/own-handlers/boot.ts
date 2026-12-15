@@ -48,6 +48,8 @@ export interface OwnBootFlowOptions {
   deviceModel: DeviceModel;
   chargingStation: ChargingStationInfo;
   logger: Logger;
+  /** Called after each Accepted BootNotification (reports owed to the CSMS go out then). */
+  onAccepted?: () => void;
 }
 
 /**
@@ -174,6 +176,7 @@ export class OwnBootFlow {
       }
     }
     this.#scheduleHeartbeat();
+    this.#o.onAccepted?.();
   }
 
   #scheduleHeartbeat(): void {
