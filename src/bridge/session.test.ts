@@ -318,7 +318,7 @@ describe('the shared authorization cache (LC02, C12)', () => {
       '[3,"s-1",{"idTokenInfo":{"status":"Accepted","cacheExpiryDateTime":"2026-12-13T00:00:00.000Z"}}]',
     );
     station.receive(
-      '[2,"s-2","TransactionEvent",{"eventType":"Started","idToken":{"idToken":"BB","type":"ISO14443"}}]',
+      '[2,"s-2","TransactionEvent",{"eventType":"Started","timestamp":"2026-12-12T10:00:00.000Z","triggerReason":"Authorized","seqNo":0,"transactionInfo":{"transactionId":"t-1"},"idToken":{"idToken":"BB","type":"ISO14443"}}]',
     );
     csms.receive('[3,"s-2",{"idTokenInfo":{"status":"Blocked"}}]');
     await settle();
@@ -348,6 +348,67 @@ describe('the shared authorization cache (LC02, C12)', () => {
     functions = ['AuthorizationCache'];
     station.receive('[2,"s-2","Authorize",{"idToken":{"idToken":"AA","type":"ISO14443"}}]');
     csms.receive('[4,"s-2","InternalError","",{}]');
+    await settle();
+    expect(store.auth).toEqual([]);
+  });
+
+  it('refuses a second call under a message id still in use and caches only for the first (M2)', async () => {
+    bridge();
+    station.receive('[2,"dup","Authorize",{"idToken":{"idToken":"MINE","type":"ISO14443"}}]');
+    station.receive('[2,"dup","Authorize",{"idToken":{"idToken":"BLOCKED","type":"ISO14443"}}]');
+    // OCPP-J 4.2.3: answered with a CALLERROR, never forwarded.
+    expect(csms.sent).toHaveLength(1);
+    expect(JSON.parse(station.sent.at(-1) ?? '')).toEqual([
+      4,
+      'dup',
+      'RpcFrameworkError',
+      'a call with this message id is still being handled',
+      {},
+    ]);
+    csms.receive('[3,"dup",{"idTokenInfo":{"status":"Accepted"}}]');
+    await settle();
+    expect(store.auth.map((a) => a.idToken)).toEqual(['ISO14443:MINE']);
+  });
+
+  it('answers a duplicate 1.6 id with the 1.6 code (ProtocolError)', () => {
+    bridge('ocpp1.6');
+    station.receive('[2,"dup","Authorize",{"idTag":"A"}]');
+    station.receive('[2,"dup","Authorize",{"idTag":"B"}]');
+    expect(csms.sent).toHaveLength(1);
+    expect((JSON.parse(station.sent.at(-1) ?? '') as unknown[])[2]).toBe('ProtocolError');
+  });
+
+  it('caches nothing for a reply after MessageTimeout, or for a call that reused a timed-out id (L3, M2)', async () => {
+    bridge();
+    station.receive('[2,"slow","Authorize",{"idToken":{"idToken":"MINE","type":"ISO14443"}}]');
+    scheduler.advance(30_000);
+    // The id left the call map; a reused id is a new call (a legal retry), forwarded, never cached.
+    station.receive('[2,"slow","Authorize",{"idToken":{"idToken":"BLOCKED","type":"ISO14443"}}]');
+    expect(csms.sent).toHaveLength(2);
+    csms.receive('[3,"slow",{"idTokenInfo":{"status":"Accepted"}}]');
+    csms.receive('[3,"slow",{"idTokenInfo":{"status":"Accepted"}}]');
+    await settle();
+    expect(store.auth).toEqual([]);
+    expect(station.sent.filter((f) => f.startsWith('[3,"slow"'))).toHaveLength(2);
+  });
+
+  it('drops an unanswered call from the map after MessageTimeout (L3)', async () => {
+    bridge();
+    station.receive('[2,"gone","Authorize",{"idToken":{"idToken":"A","type":"ISO14443"}}]');
+    expect(scheduler.pending()).toBe(1);
+    scheduler.advance(30_000);
+    expect(scheduler.pending()).toBe(0);
+    csms.receive('[3,"gone",{"idTokenInfo":{"status":"Accepted"}}]');
+    await settle();
+    expect(store.auth).toEqual([]);
+  });
+
+  it('caches no reply that is not valid for its action and version (M2)', async () => {
+    bridge();
+    station.receive('[2,"s-1","Authorize",{"idToken":{"idToken":"AA","type":"ISO14443"}}]');
+    csms.receive('[3,"s-1",{"idTokenInfo":{"status":"Accepted","bogus":1},"extra":true}]');
+    station.receive('[2,"s-2","Authorize",{"idToken":{"idToken":"BB","type":"ISO14443"}}]');
+    csms.receive('[3,"s-2",{"idTokenInfo":{"status":"NotAStatus"}}]');
     await settle();
     expect(store.auth).toEqual([]);
   });

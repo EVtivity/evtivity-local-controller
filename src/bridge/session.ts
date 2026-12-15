@@ -3,9 +3,13 @@
 
 import { LOAD_MANAGEMENT_STACK_LEVEL } from '@evtivity/load-rules/load-management-profiles';
 import {
+  ActionRegistry,
+  ActionRegistry16,
+  ActionRegistry201,
   createCall,
   createCallError,
   createCallResult,
+  errorCodeForProtocol,
   isCall,
   isCallError,
   isCallResult,
@@ -15,7 +19,7 @@ import type { RawData } from 'ws';
 import { Correlator } from '../lib/correlator.js';
 import { parseFrame } from '../lib/frames.js';
 import type { Logger } from '../lib/logger.js';
-import type { Scheduler } from '../lib/scheduler.js';
+import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { LcFunction } from '../device-model/index.js';
 import type { MemberPair } from './members.js';
 
@@ -108,6 +112,35 @@ export function interceptedProfile(
   return folded ? { evseId, purpose, profileId: id, profile } : null;
 }
 
+const REGISTRIES: Record<
+  string,
+  Record<
+    string,
+    { validateRequest: (v: unknown) => boolean; validateResponse: (v: unknown) => boolean }
+  >
+> = {
+  'ocpp1.6': ActionRegistry16,
+  'ocpp2.0.1': ActionRegistry201,
+  'ocpp2.1': ActionRegistry,
+};
+
+/**
+ * True when request and reply are both valid for the action in the station's OCPP version: a
+ * reply is cached only when both conform to their schemas (M2).
+ */
+export function validExchange(
+  protocol: string,
+  action: string,
+  request: Record<string, unknown>,
+  reply: Record<string, unknown>,
+): boolean {
+  const entry = REGISTRIES[protocol]?.[action];
+  return entry !== undefined && entry.validateRequest(request) && entry.validateResponse(reply);
+}
+
+/** Message ids of timed-out station calls the bridge remembers, at most (M2). */
+export const EXPIRED_IDS_MAX = 1024;
+
 /** The authorization cache key and entry a CSMS reply carries, if any (C12, LC02). */
 export function authCacheEntry(
   protocol: string,
@@ -152,7 +185,24 @@ export function authCacheEntry(
  */
 export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeSession {
   const correlator = new Correlator(deps.scheduler);
-  const stationCalls = new Map<string, { action: string; payload: Record<string, unknown> }>();
+  /**
+   * Station calls waiting on a CSMS reply, by message id. An entry leaves at its reply or after
+   * MessageTimeout (L3). `cache` is false for a call that reused the id of a timed-out one: a
+   * late reply to the old call could otherwise be cached under the new call's token (M2).
+   */
+  const stationCalls = new Map<
+    string,
+    { action: string; payload: Record<string, unknown>; cache: boolean; timer: TimerHandle }
+  >();
+  const expiredIds = new Set<string>();
+  const expire = (id: string): void => {
+    stationCalls.delete(id);
+    expiredIds.add(id);
+    if (expiredIds.size > EXPIRED_IDS_MAX) {
+      const oldest = expiredIds.values().next().value;
+      if (oldest !== undefined) expiredIds.delete(oldest);
+    }
+  };
   const proxy = (): boolean => deps.functions().includes('Proxy');
 
   const toCsms = (data: Buffer): void => {
@@ -180,7 +230,36 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       return;
     }
     if (message !== null && isCall(message)) {
-      stationCalls.set(message[1], { action: message[2], payload: message[3] });
+      const id = message[1];
+      if (stationCalls.has(id)) {
+        // OCPP-J 4.2.3 (2.x Part 4, 1.6 OCPP-J): a call whose message id "is being handled
+        // already" is answered with a CALLERROR. It is not forwarded, so a CSMS reply can never
+        // be matched to the wrong request and cached under the wrong idToken (M2).
+        deps.logger.warn(
+          { stationId: pair.stationId, action: message[2] },
+          'station call with a message id still in use; refused',
+        );
+        toStation(
+          Buffer.from(
+            JSON.stringify(
+              createCallError(
+                id,
+                errorCodeForProtocol(OcppErrorCode.RpcFrameworkError, pair.protocol),
+                'a call with this message id is still being handled',
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+      stationCalls.set(id, {
+        action: message[2],
+        payload: message[3],
+        cache: !expiredIds.has(id),
+        timer: deps.scheduler.after(deps.messageTimeoutS() * 1000, () => {
+          expire(id);
+        }),
+      });
     }
     toCsms(data);
   };
@@ -228,10 +307,12 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     if (message !== null && (isCallResult(message) || isCallError(message))) {
       const request = stationCalls.get(message[1]);
       stationCalls.delete(message[1]);
+      request?.timer.cancel();
       if (
-        request !== undefined &&
+        request?.cache === true &&
         isCallResult(message) &&
-        deps.functions().includes('AuthorizationCache')
+        deps.functions().includes('AuthorizationCache') &&
+        validExchange(pair.protocol, request.action, request.payload, message[2])
       ) {
         const entry = authCacheEntry(pair.protocol, request.action, request.payload, message[2]);
         if (entry !== null) {
@@ -272,6 +353,8 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       return reply;
     },
     stop() {
+      for (const call of stationCalls.values()) call.timer.cancel();
+      stationCalls.clear();
       pair.csms.off('message', fromCsms);
       pair.station.off('message', fromStation);
       pair.station.off('close', onClose);
