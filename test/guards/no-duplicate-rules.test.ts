@@ -138,5 +138,50 @@ describe('load management rules exist once, in the pinned @evtivity/load-rules',
         'src/load-balancer/x.ts imports lodash (load-balancer/ may only call @evtivity/load-rules)',
       ]);
     });
+
+    describe('a verbatim computeEqualShareAllocation in load-balancer/ held in other shapes (M4)', () => {
+      const original = packageFunction('load-management-rules.js', 'computeEqualShareAllocation');
+      const rest = original.slice(
+        original.indexOf('computeEqualShareAllocation') + 'computeEqualShareAllocation'.length,
+      );
+      const label = 'load-management-rules.js#computeEqualShareAllocation';
+      for (const [shape, text, name] of [
+        ['an object property', `export const rules = { balance: function ${rest} };\n`, 'balance'],
+        ['a class field', `export class Z {\n  balance = function ${rest};\n}\n`, 'balance'],
+        ['a default export', `export default function ${rest}\n`, 'default'],
+        [
+          'a default-exported arrow',
+          `const x = 1;\nexport default ${'(' + rest.slice(1).replace(') {', ') => {')}\n`,
+          'default',
+        ],
+        [
+          'an assignment',
+          `export const o: Record<string, unknown> = {};\no.balance = function ${rest};\n`,
+          'balance',
+        ],
+        [
+          'an anonymous callback',
+          `export const run = (f: unknown) => f;\nrun(function ${rest});\n`,
+          '<anonymous>',
+        ],
+      ] as const) {
+        it(shape, () => {
+          const { dir, file } = fixture('src/load-balancer/zone.ts', text);
+          expect(scan(dir, file)).toContain(`src/load-balancer/zone.ts ${name} copies ${label}`);
+        });
+      }
+    });
+
+    it('a dynamic import or require of another module in load-balancer/', () => {
+      const { dir, file } = fixture(
+        'src/load-balancer/y.ts',
+        "export const a = () => import('lodash');\nexport const b = (m: string) => import(m);\ndeclare const require: (m: string) => unknown;\nexport const c = require('left-pad');\n",
+      );
+      expect(scan(dir, file)).toEqual([
+        'src/load-balancer/y.ts imports lodash (load-balancer/ may only call @evtivity/load-rules)',
+        'src/load-balancer/y.ts loads a computed module (load-balancer/ may only call @evtivity/load-rules)',
+        'src/load-balancer/y.ts imports left-pad (load-balancer/ may only call @evtivity/load-rules)',
+      ]);
+    });
   });
 });

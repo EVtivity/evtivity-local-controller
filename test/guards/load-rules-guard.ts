@@ -93,20 +93,51 @@ interface FunctionInfo {
   exact: string;
 }
 
+/** The name a function goes by in an anonymous function's place, when it has none at all. */
+export const ANONYMOUS = '<anonymous>';
+
+/**
+ * The name of a function-like node, from wherever the source gives it one (review M4): its own
+ * name; the variable, object property, class field or assignment target that holds it;
+ * `default` for a default export; `constructor`. Every function-like node gets a name, so no body
+ * escapes the fingerprint check.
+ */
 function functionName(node: ts.Node): string | null {
-  if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name !== undefined) {
-    return node.name.getText();
+  if (!(
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  )) {
+    return null;
   }
+  if (ts.isConstructorDeclaration(node)) return 'constructor';
+  if (!ts.isArrowFunction(node) && node.name !== undefined) return node.name.getText();
+  if (ts.isFunctionDeclaration(node)) return 'default';
+  const parent = node.parent;
   if (
-    (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
-    ts.isVariableDeclaration(node.parent)
+    (ts.isVariableDeclaration(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isPropertyDeclaration(parent)) &&
+    parent.name.getText() !== ''
   ) {
-    return node.parent.name.getText();
+    return parent.name.getText().replace(/^['"]|['"]$/g, '');
   }
-  return null;
+  if (ts.isExportAssignment(parent)) return 'default';
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    ts.isPropertyAccessExpression(parent.left)
+  ) {
+    return parent.left.name.getText();
+  }
+  return ANONYMOUS;
 }
 
-/** Each named function of a JavaScript text with its body fingerprints. */
+/** Each function-like node of a JavaScript text with its name and body fingerprints. */
 export function functionsOf(file: string, js: string): FunctionInfo[] {
   const source = parse(file, js);
   const out: FunctionInfo[] = [];
@@ -195,24 +226,41 @@ export function rulesInventory(distDir: string): RulesInventory {
 function loadBalancerImportFindings(rel: string, file: string, text: string): string[] {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const out: string[] = [];
-  for (const st of source.statements) {
+  const check = (spec: string): void => {
+    const allowed =
+      spec === '@evtivity/load-rules' ||
+      spec.startsWith('@evtivity/load-rules/') ||
+      spec.startsWith('node:') ||
+      spec.startsWith('./') ||
+      spec.startsWith('../') ||
+      (rel.endsWith('.test.ts') && spec === 'vitest');
+    if (!allowed)
+      out.push(`${rel} imports ${spec} (load-balancer/ may only call @evtivity/load-rules)`);
+  };
+  const visit = (node: ts.Node): void => {
     if (
-      (ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) &&
-      st.moduleSpecifier !== undefined &&
-      ts.isStringLiteral(st.moduleSpecifier)
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(node.moduleSpecifier)
     ) {
-      const spec = st.moduleSpecifier.text;
-      const allowed =
-        spec === '@evtivity/load-rules' ||
-        spec.startsWith('@evtivity/load-rules/') ||
-        spec.startsWith('node:') ||
-        spec.startsWith('./') ||
-        spec.startsWith('../') ||
-        (rel.endsWith('.test.ts') && spec === 'vitest');
-      if (!allowed)
-        out.push(`${rel} imports ${spec} (load-balancer/ may only call @evtivity/load-rules)`);
+      check(node.moduleSpecifier.text);
     }
-  }
+    // Dynamic `import()` and `require()` too (M4); a computed specifier is refused outright.
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+    ) {
+      const arg = node.arguments[0];
+      if (arg !== undefined && ts.isStringLiteralLike(arg)) check(arg.text);
+      else
+        out.push(
+          `${rel} loads a computed module (load-balancer/ may only call @evtivity/load-rules)`,
+        );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
   return out;
 }
 
@@ -240,7 +288,7 @@ export function duplicateFindings(options: {
       if (copied !== undefined) {
         const how = copied.exact === fn.exact ? 'copies' : 'is a variant of (other literals)';
         findings.push(`${rel} ${fn.name} ${how} ${copied.label}`);
-      } else if (inventory.names.has(fn.name)) {
+      } else if (fn.name !== ANONYMOUS && inventory.names.has(fn.name)) {
         findings.push(
           `${rel} ${fn.name} redefines ${String(inventory.names.get(fn.name))}#${fn.name}`,
         );
