@@ -8,22 +8,11 @@
 // Prints KILLED or SURVIVED per mutation; exit 1 when one survives or no longer applies.
 // Usage: npx tsx test/mutation/firmware.ts [F1 F2 ...]
 
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { runMutations, type Mutation } from './runner.js';
 
 const UPDATE = ['src/firmware/update.test.ts'];
 const UPDATER = 'docker/updater/evtivity-lc-updater.sh';
 const SHELL = ['bash', 'docker/updater/evtivity-lc-updater.test.sh'];
-
-interface Mutation {
-  name: string;
-  file: string;
-  from: string;
-  to: string;
-  /** Vitest files, or a whole command. */
-  tests: string[];
-  command?: string[];
-}
 
 const MUTATIONS: Mutation[] = [
   {
@@ -189,35 +178,16 @@ const MUTATIONS: Mutation[] = [
     tests: [],
     command: SHELL,
   },
+  {
+    name: 'F23 status file private',
+    file: UPDATER,
+    from: '  chmod 0640 "$spool/status.jsonl"',
+    to: '  true',
+    tests: [],
+    command: SHELL,
+  },
 ];
 // No mutation of the image check in write_image: install and the rollback check the same
 // reference first (valid_ref), so write_image's own check is a second layer no test can tell.
 
-const only = process.argv.slice(2);
-let failed = 0;
-for (const m of MUTATIONS) {
-  if (only.length > 0 && !only.includes(m.name.split(' ')[0] ?? '')) continue;
-  const original = readFileSync(m.file, 'utf8');
-  if (original.split(m.from).length !== 2) {
-    console.log(`${m.name} NOT APPLICABLE (source changed)`);
-    failed++;
-    continue;
-  }
-  writeFileSync(m.file, original.replace(m.from, m.to));
-  let killed = false;
-  try {
-    const [cmd, ...args] = m.command ?? ['npx', 'vitest', 'run', ...m.tests];
-    execFileSync(cmd ?? 'npx', args, {
-      stdio: 'ignore',
-      env: { ...process.env, NO_COLOR: '1' },
-    });
-  } catch {
-    // fail-open: a failing test run is the expected outcome of a mutation
-    killed = true;
-  } finally {
-    writeFileSync(m.file, original);
-  }
-  console.log(`${m.name} ${killed ? 'KILLED' : 'SURVIVED'}`);
-  if (!killed) failed++;
-}
-process.exit(failed === 0 ? 0 : 1);
+runMutations(MUTATIONS, process.argv);

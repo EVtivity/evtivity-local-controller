@@ -9,12 +9,11 @@
 // No Z2: the cycle's own hold of raises beside an unaccepted cut is a second layer; the
 // package's entriesForRaises refuses the same raises (RaiseBasisChanged), so no test can tell.
 
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { runMutations, type Mutation } from './runner.js';
 
 const CYCLE = ['src/load-balancer/index.test.ts', 'test/property/zone-cycle.test.ts'];
 
-const MUTATIONS = [
+const MUTATIONS: Mutation[] = [
   {
     name: 'Z1 no budget bound (I11)',
     file: 'src/load-balancer/zone-tree.ts',
@@ -80,30 +79,4 @@ const MUTATIONS = [
   },
 ];
 
-const only = process.argv.slice(2);
-let failed = 0;
-for (const m of MUTATIONS) {
-  if (only.length > 0 && !only.includes(m.name.split(' ')[0] ?? '')) continue;
-  const original = readFileSync(m.file, 'utf8');
-  if (original.split(m.from).length !== 2) {
-    console.log(`${m.name} NOT APPLICABLE (source changed)`);
-    failed++;
-    continue;
-  }
-  writeFileSync(m.file, original.replace(m.from, m.to));
-  let killed = false;
-  try {
-    execFileSync('npx', ['vitest', 'run', ...m.tests], {
-      stdio: 'ignore',
-      env: { ...process.env, NO_COLOR: '1' },
-    });
-  } catch {
-    // fail-open: a failing test run is the expected outcome of a mutation
-    killed = true;
-  } finally {
-    writeFileSync(m.file, original);
-  }
-  console.log(`${m.name} ${killed ? 'KILLED' : 'SURVIVED'}`);
-  if (!killed) failed++;
-}
-process.exit(failed === 0 ? 0 : 1);
+runMutations(MUTATIONS, process.argv);

@@ -733,6 +733,19 @@ describe('review fixes of the offline answers and the drain', () => {
     expect(queueStore.rows).toEqual([]);
   });
 
+  it('M2 relays a CSMS RequestStopTransaction to the station unchanged while the pair drains', async () => {
+    const s = session();
+    station.receive(`[2,"t1","TransactionEvent",${TX_STARTED}]`);
+    await flush();
+    station.take();
+    void s.csmsBack(csms as unknown as WebSocket);
+    await flush();
+    expect(s.mode()).toBe('draining');
+    const stop = '[2,"c9","RequestStopTransaction",{"transactionId":"T1"}]';
+    csms.receive(stop);
+    expect(station.sent).toEqual([stop]);
+  });
+
   it('M4 never goes online while a station TransactionEvent is still being stored after the last head()', async () => {
     const s = session();
     // The store commits the enqueue only when the test opens the gate; reads yield to the loop.

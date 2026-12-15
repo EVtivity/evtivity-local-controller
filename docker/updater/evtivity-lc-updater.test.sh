@@ -119,6 +119,15 @@ check "$NEW" "$(image)" "full: the new image runs"
 check "$OLD" "$(jq -r .previous "$case_dir/state/state.json")" "full: the rollback image is kept in the private state"
 check "" "$(ls "$case_dir/spool" | grep -v -e request.json -e install.json -e status.jsonl)" "full: the spool holds only the request and the status"
 check "restart evtivity-lc.service" "$(cat "$case_dir/systemctl")" "full: one restart"
+# M3: the LC (another user in the shared group) reads the status file: mode 0640 under any umask.
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+check 640 "$(mode "$case_dir/spool/status.jsonl")" "full: the status file is group-readable (M3)"
+saved_case="$case_dir"
+new_case m3
+request "{\"requestId\":3,\"location\":\"$NEW\"}"
+(umask 0077 && run)
+check 640 "$(mode "$case_dir/spool/status.jsonl")" "m3: the status file is group-readable under umask 0077 (M3)"
+case_dir="$saved_case"
 run
 check 1 "$(count systemctl)" "full: a later run changes nothing"
 

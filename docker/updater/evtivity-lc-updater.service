@@ -7,7 +7,9 @@
 # state and the image file live in /var/lib/evtivity-lc-updater (StateDirectory, mode 0700), the
 # only other path it writes is the spool, and the polkit rule 50-evtivity-lc-updater.rules lets it
 # restart evtivity-lc.service and nothing else. With Docker the user needs the docker group, which
-# is root-equivalent; rootless Podman (LC_CONTAINER_RUNTIME=podman) avoids that.
+# is root-equivalent. The spool is shared through the group evtivity-lc (setgid folder, mode
+# 2770): the LC container runs with that group added, so each side reads the other's files
+# (docs/operators/updates.md, M3).
 [Unit]
 Description=EVtivity Local Controller updater
 After=network-online.target docker.service
@@ -17,7 +19,7 @@ Wants=network-online.target
 Type=oneshot
 User=evtivity-lc-updater
 Group=evtivity-lc-updater
-SupplementaryGroups=docker
+SupplementaryGroups=docker evtivity-lc
 EnvironmentFile=-/etc/evtivity-lc/updater.env
 ExecStart=/usr/local/lib/evtivity-lc/evtivity-lc-updater.sh run
 StateDirectory=evtivity-lc-updater

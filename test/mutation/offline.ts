@@ -7,10 +7,9 @@
 // Prints KILLED or SURVIVED per mutation; exit 1 when one survives or no longer applies.
 // Usage: npx tsx test/mutation/offline.ts [M1 M2 ...]
 
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { runMutations, type Mutation } from './runner.js';
 
-const MUTATIONS = [
+const MUTATIONS: Mutation[] = [
   {
     name: 'M1 reply before commit',
     file: 'src/bridge/session.ts',
@@ -151,32 +150,20 @@ const MUTATIONS = [
     to: 'WHERE station_id = ? ORDER BY seq LIMIT ?',
     tests: ['src/store/core.test.ts'],
   },
+  {
+    name: 'M19 drain goes online with writes pending',
+    file: 'src/bridge/session.ts',
+    from: '        if (pendingLocal === 0 && localWrites === mark && released === releasedMark) {',
+    to: '        if (true) {',
+    tests: ['src/bridge/session-offline.test.ts'],
+  },
+  {
+    name: 'M20 owed read fails open',
+    file: 'src/bridge/members.ts',
+    from: 'owed(stationId).catch(() => true)',
+    to: 'owed(stationId).catch(() => false)',
+    tests: ['src/bridge/members-offline.test.ts'],
+  },
 ];
 
-const only = process.argv.slice(2);
-let failed = 0;
-for (const m of MUTATIONS) {
-  if (only.length > 0 && !only.includes(m.name.split(' ')[0] ?? '')) continue;
-  const original = readFileSync(m.file, 'utf8');
-  if (original.split(m.from).length !== 2) {
-    console.log(`${m.name} NOT APPLICABLE (source changed)`);
-    failed++;
-    continue;
-  }
-  writeFileSync(m.file, original.replace(m.from, m.to));
-  let killed = false;
-  try {
-    execFileSync('npx', ['vitest', 'run', ...m.tests], {
-      stdio: 'ignore',
-      env: { ...process.env, NO_COLOR: '1' },
-    });
-  } catch {
-    // fail-open: a failing test run is the expected outcome of a mutation
-    killed = true;
-  } finally {
-    writeFileSync(m.file, original);
-  }
-  console.log(`${m.name} ${killed ? 'KILLED' : 'SURVIVED'}`);
-  if (!killed) failed++;
-}
-process.exit(failed === 0 ? 0 : 1);
+runMutations(MUTATIONS, process.argv);

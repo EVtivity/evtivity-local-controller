@@ -107,14 +107,17 @@ status() {
     line=$(jq -nc --argjson r "$rid" --arg s "$st" '{requestId: $r, status: $s}')
   fi
   no_link "$spool/status.jsonl"
+  [ -e "$spool/status.jsonl" ] || new_status_file
   printf '%s\n' "$line" >> "$spool/status.jsonl"
   echo "evtivity-lc-updater: request $rid $st${reason:+ ($reason)}"
 }
 
 # A new status file for a new request: removed and created, never truncated through a link.
+# Mode 0640: the LC reads it through the shared group of the setgid spool (M3, LCD-67).
 new_status_file() {
   rm -f "$spool/status.jsonl"
   : > "$spool/status.jsonl"
+  chmod 0640 "$spool/status.jsonl"
 }
 
 save_state() {
