@@ -192,34 +192,79 @@ describe('the station TLS server', () => {
   describe('per-source-address limits (H2, LCD-28)', () => {
     const wrong = (id = 'CS01') => connectStation({ port, id, ca: pki.caCert, password: 'guess' });
 
-    it('locks an address out after 3 failed authentications; the next upgrade is 429 and never reaches admission', async () => {
+    it('locks one address out for one station id after 3 refused passwords; other members stay open', async () => {
       const clock = new ManualClock(1_000_000);
       await start({ refuseWith: 401, clock });
       for (let i = 0; i < 3; i++) expect(await wrong()).toMatchObject({ ok: false, status: 401 });
       expect(admitted).toHaveLength(3);
-      // Another station id from the same address is locked out too: the CSMS hears nothing.
-      expect(await wrong('CS02')).toMatchObject({ ok: false, status: 429 });
+      expect(await wrong()).toMatchObject({ ok: false, status: 429 });
       expect(admitted).toHaveLength(3);
+      // The same device cannot lock out another member: CS02 still reaches the CSMS.
+      expect(await wrong('CS02')).toMatchObject({ ok: false, status: 401 });
+      expect(admitted).toHaveLength(4);
       clock.advance(DEFAULT_ADDRESS_LIMITS.lockoutMs - 1);
       expect(await wrong()).toMatchObject({ ok: false, status: 429 });
       clock.advance(1);
       expect(await wrong()).toMatchObject({ ok: false, status: 401 });
-      expect(admitted).toHaveLength(4);
+      expect(admitted).toHaveLength(5);
     });
 
-    it('counts local refusals (no credentials, a Basic user that is not the station id) as failures', async () => {
+    it('lets at most the budget of parallel wrong-password upgrades reach the CSMS', async () => {
+      const holds: (() => void)[] = [];
+      port = await freePort();
+      server = new StationServer({
+        host: '127.0.0.1',
+        port,
+        path: '/ocpp',
+        tls: { cert: pki.lcServerCert, key: pki.lcServerKey, clientCa: pki.caCert },
+        isMember: () => true,
+        admit: (request) => {
+          admitted.push(request);
+          return new Promise((resolve) => {
+            holds.push(() => {
+              resolve({ accept: false, status: 401, reason: 'test' });
+            });
+          });
+        },
+        logger: memoryLogger().logger,
+        clock: new ManualClock(0),
+      });
+      await server.start();
+      const attempts = Array.from({ length: 8 }, () => wrong());
+      const refused = await Promise.all(attempts.slice(3));
+      expect(refused.map((r) => !r.ok && r.status)).toEqual([429, 429, 429, 429, 429]);
+      expect(admitted).toHaveLength(DEFAULT_ADDRESS_LIMITS.failuresPerStation);
+      for (const release of holds) release();
+      expect((await Promise.all(attempts.slice(0, 3))).map((r) => !r.ok && r.status)).toEqual([
+        401, 401, 401,
+      ]);
+      expect(await wrong()).toMatchObject({ status: 429 });
+      expect(admitted).toHaveLength(3);
+    });
+
+    it('releases a reserved check when the CSMS accepts the password', async () => {
       await start({ clock: new ManualClock(0) });
-      expect(await connectStation({ port, id: 'CS01', ca: pki.caCert })).toMatchObject({
-        status: 401,
-      });
-      expect(
-        await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'p', username: 'CS9' }),
-      ).toMatchObject({ status: 401 });
-      expect(await connectStation({ port, id: 'CS01', ca: pki.caCert })).toMatchObject({
-        status: 401,
-      });
-      expect(await wrong()).toMatchObject({ ok: false, status: 429 });
+      for (let i = 0; i < 5; i++) {
+        const ok = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'p' });
+        expect(ok.ok).toBe(true);
+        if (ok.ok) ok.socket.terminate();
+      }
+      expect(admitted).toHaveLength(5);
+    });
+
+    it('does not count local refusals (no credentials, a Basic user that is not the station id)', async () => {
+      await start({ refuseWith: 401, clock: new ManualClock(0) });
+      for (let i = 0; i < 3; i++) {
+        expect(await connectStation({ port, id: 'CS01', ca: pki.caCert })).toMatchObject({
+          status: 401,
+        });
+        expect(
+          await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'p', username: 'X' }),
+        ).toMatchObject({ status: 401 });
+      }
       expect(admitted).toEqual([]);
+      expect(await wrong()).toMatchObject({ ok: false, status: 401 });
+      expect(admitted).toHaveLength(1);
     });
 
     it('does not count refusals other than 401 as failures', async () => {

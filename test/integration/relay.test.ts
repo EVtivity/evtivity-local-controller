@@ -431,7 +431,7 @@ describe('profile 2 credentials cache through real connections (LC.051, LC.052)'
 });
 
 describe('per-source-address limits through a real controller (H2, LCD-28)', () => {
-  it('keeps the literal replace (LC.051, LC.094) but stops one address after 3 failures, before the CSMS hears it', async () => {
+  it('keeps the literal replace (LC.051, LC.094) but stops one address after 3 refused passwords for a station, before the CSMS hears it', async () => {
     await start();
     const real = await station('CS01');
     if (!real.ok) throw new Error('station did not connect');
@@ -456,12 +456,13 @@ describe('per-source-address limits through a real controller (H2, LCD-28)', () 
       ok: false,
       status: 429,
     });
+    expect(stub.refused.filter((r) => r.identity === 'CS01').length - refusedBefore).toBe(3);
+    // The device locked out only itself for CS01: another member id is still checked.
     expect(await station('CS02', { password: 'guess-4' })).toMatchObject({
       ok: false,
-      status: 429,
+      status: 401,
     });
-    expect(stub.refused.filter((r) => r.identity === 'CS01').length - refusedBefore).toBe(3);
-    expect(stub.refused.filter((r) => r.identity === 'CS02').length).toBe(cs02Before);
+    expect(stub.refused.filter((r) => r.identity === 'CS02').length - cs02Before).toBe(1);
   });
 });
 

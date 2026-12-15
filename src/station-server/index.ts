@@ -128,8 +128,8 @@ export function parseBasic(
  * 3.3), requires Basic credentials whose user is the station id (profile 2) or a client
  * certificate signed by the station CA whose common name is the station id (profile 3, LC.081),
  * and leaves the decision to open the CSMS side to `admit`. No plain port (D8). Each source
- * address may start a bounded number of upgrades, and one that fails authentication too often is
- * refused with 429 before anything else happens, the CSMS not contacted (H2, LCD-28).
+ * address may start a bounded number of upgrades, and an address whose passwords the CSMS refused
+ * too often, for one station id or in all, gets 429 before the CSMS hears it (H2, LCD-28).
  */
 export class StationServer {
   readonly #o: StationServerOptions;
@@ -203,10 +203,6 @@ export class StationServer {
       refuse(socket, 429, wait);
       return;
     }
-    const refuseAuth = (): void => {
-      this.#limiter.failed(address);
-      refuse(socket, 401);
-    };
     const stationId = stationIdFromUrl(req.url, this.#o.path);
     if (stationId === null || !this.#o.isMember(stationId)) {
       this.#o.logger.info(
@@ -237,7 +233,7 @@ export class StationServer {
           { stationId, error: String(tls.authorizationError) },
           'station certificate refused',
         );
-        refuseAuth();
+        refuse(socket, 401);
         return;
       }
       credentials.certificate = { commonName, fingerprint256: peer.fingerprint256 };
@@ -245,14 +241,29 @@ export class StationServer {
     const basic = parseBasic(req.headers.authorization);
     if (basic !== null) {
       if (basic.username !== stationId) {
-        refuseAuth();
+        refuse(socket, 401);
         return;
       }
       credentials.basic = basic;
     }
     if (credentials.basic === undefined && credentials.certificate === undefined) {
-      refuseAuth();
+      refuse(socket, 401);
       return;
+    }
+    // Only a password the CSMS checks counts against the limits (a certificate station is
+    // relayed with the LC certificate), and the check is reserved before the CSMS hears it, so
+    // parallel attempts cannot pass the budget together (H2, LCD-28).
+    const passwordCheck = credentials.certificate === undefined;
+    if (passwordCheck) {
+      const checkWait = this.#limiter.beginCheck(address, stationId);
+      if (checkWait !== null) {
+        this.#o.logger.warn(
+          { address, stationId },
+          'station upgrade refused: too many refused passwords from this address',
+        );
+        refuse(socket, 429, checkWait);
+        return;
+      }
     }
     let decision: AdmitDecision;
     try {
@@ -266,9 +277,11 @@ export class StationServer {
       this.#o.logger.error({ err, stationId }, 'station admission failed');
       decision = { accept: false, status: 503, reason: 'admission failed' };
     }
+    if (passwordCheck) {
+      this.#limiter.endCheck(address, stationId, !decision.accept && decision.status === 401);
+    }
     if (!decision.accept) {
-      if (decision.status === 401) refuseAuth();
-      else refuse(socket, decision.status);
+      refuse(socket, decision.status);
       return;
     }
     if (socket.destroyed) {
