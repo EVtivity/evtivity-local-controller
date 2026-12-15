@@ -2,13 +2,19 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
-import { isLcMessageId, newLcMessageId } from './ids.js';
+import { MAX_MESSAGE_ID_LENGTH, isLcMessageId, newLcMessageId } from './ids.js';
 
 describe('newLcMessageId', () => {
-  it('is lc- followed by a UUID v4', () => {
+  it('is lc- followed by a UUID v4 without hyphens', () => {
     const id = newLcMessageId();
-    expect(id).toMatch(/^lc-[0-9a-f-]{36}$/);
+    expect(id).toMatch(/^lc-[0-9a-f]{32}$/);
     expect(isLcMessageId(id)).toBe(true);
+  });
+
+  it('fits the OCPP-J message id limit of 36 characters (LCD-43)', () => {
+    for (let i = 0; i < 100; i++) {
+      expect(newLcMessageId().length).toBeLessThanOrEqual(MAX_MESSAGE_ID_LENGTH);
+    }
   });
 
   it('never repeats', () => {
@@ -20,6 +26,8 @@ describe('newLcMessageId', () => {
     const uuid = newLcMessageId().slice(3);
     expect(isLcMessageId(uuid)).toBe(false);
     expect(isLcMessageId(`cs-${uuid}`)).toBe(false);
-    expect(isLcMessageId('lc-00000000-0000-1000-8000-000000000000')).toBe(false);
+    expect(isLcMessageId('lc-00000000000010008000000000000000')).toBe(false);
+    // The hyphenated form is 39 characters, over the OCPP-J limit: never an LC id.
+    expect(isLcMessageId('lc-00000000-0000-4000-8000-000000000000')).toBe(false);
   });
 });

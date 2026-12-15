@@ -142,8 +142,8 @@ describe('relay (LC.030, LC.040)', () => {
 
   it('LC.040 never forwards a reply with an lc- id, even one it no longer knows (L5)', () => {
     bridge();
-    station.receive('[3,"lc-00000000-0000-4000-8000-000000000000",{}]');
-    station.receive('[4,"lc-00000000-0000-4000-8000-000000000001","GenericError","",{}]');
+    station.receive('[3,"lc-00000000000040008000000000000000",{}]');
+    station.receive('[4,"lc-00000000000040008000000000000001","GenericError","",{}]');
     expect(csms.sent).toEqual([]);
     // Any other id is relayed (LC.040).
     station.receive('[3,"c-9",{}]');
