@@ -297,6 +297,14 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     }
   };
   const proxy = (): boolean => deps.functions().includes('Proxy');
+  /** The zone state reads only: an error there is logged and never stops the relay. */
+  const observeSafely = (read: () => void): void => {
+    try {
+      read();
+    } catch (err) {
+      deps.logger.error({ err, stationId }, 'zone state not updated from a station message');
+    }
+  };
 
   let csms: WebSocket | undefined;
   let mode: SessionMode = pair.csms === undefined ? 'offline' : 'online';
@@ -522,7 +530,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     }
     if (message !== null && isCall(message)) {
       const [, id, action, payload] = message;
-      deps.observe?.call(stationId, action, payload);
+      observeSafely(() => deps.observe?.call(stationId, action, payload));
       const local =
         offline !== undefined &&
         (mode === 'offline' || (mode === 'draining' && waitsBehindDrain(action, payload)));
@@ -556,7 +564,9 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       stationCalls.delete(message[1]);
       request?.timer.cancel();
       if (request !== undefined && isCallResult(message)) {
-        deps.observe?.result(stationId, request.action, request.payload, message[2]);
+        observeSafely(() =>
+          deps.observe?.result(stationId, request.action, request.payload, message[2]),
+        );
       }
       if (
         request?.cache === true &&

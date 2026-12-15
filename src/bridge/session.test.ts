@@ -389,3 +389,42 @@ describe('the shared authorization cache (LC02, C12)', () => {
     expect(store.auth).toEqual([]);
   });
 });
+
+describe('zone state reads (plan Phase 5)', () => {
+  it('hands the zone state every station call and relayed result, and keeps relaying when it throws', () => {
+    const pair: MemberPair = {
+      stationId: 'CS01',
+      protocol: 'ocpp1.6',
+      station: station as unknown as WebSocket,
+      csms: csms as unknown as WebSocket,
+      early: [],
+    };
+    const seen: string[] = [];
+    createBridgeSession(pair, {
+      functions: () => functions,
+      store,
+      scheduler,
+      logger: memoryLogger().logger,
+      messageTimeoutS: () => 30,
+      observe: {
+        call: (_id, action) => {
+          seen.push(action);
+          throw new Error('observer broke');
+        },
+        result: (_id, action, _req, response) => {
+          seen.push(`${action}:${String(response['transactionId'])}`);
+          throw new Error('observer broke');
+        },
+      },
+    });
+    station.receive(
+      '[2,"s-1","StartTransaction",{"connectorId":1,"idTag":"A","meterStart":0,"timestamp":"2026-12-15T00:00:00Z"}]',
+    );
+    expect(csms.sent).toHaveLength(1);
+    csms.receive('[3,"s-1",{"transactionId":7,"idTagInfo":{"status":"Accepted"}}]');
+    expect(station.sent).toEqual([
+      '[3,"s-1",{"transactionId":7,"idTagInfo":{"status":"Accepted"}}]',
+    ]);
+    expect(seen).toEqual(['StartTransaction', 'StartTransaction:7']);
+  });
+});

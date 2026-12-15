@@ -24,22 +24,43 @@ function num(v: unknown): number | null {
   return typeof n === 'number' && Number.isFinite(n) ? n : null;
 }
 
-/** The total active power of one meterValue list in kW, from a value without a phase. */
-function powerKw(meterValue: unknown): number | null {
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Unit multipliers a reading may carry: an integer power of ten from 10^-3 to 10^3. */
+const MULTIPLIER_MAX = 3;
+
+/**
+ * The total active power of one meterValue list in kW, from a value without a phase. Null when
+ * the list holds no such value; 'invalid' when it holds one the LC cannot trust (not finite,
+ * negative, an unknown unit, a multiplier that is not an integer from -3 to 3).
+ */
+export function powerKw(meterValue: unknown): number | 'invalid' | null {
   if (!Array.isArray(meterValue)) return null;
-  let found: number | null = null;
-  for (const mv of meterValue as { sampledValue?: unknown }[]) {
-    if (!Array.isArray(mv.sampledValue)) continue;
-    for (const sv of mv.sampledValue as Record<string, unknown>[]) {
-      if (sv['measurand'] !== POWER || sv['phase'] != null) continue;
+  let found: number | 'invalid' | null = null;
+  for (const mv of meterValue as unknown[]) {
+    if (!isObject(mv) || !Array.isArray(mv['sampledValue'])) continue;
+    for (const sv of mv['sampledValue'] as unknown[]) {
+      if (!isObject(sv) || sv['measurand'] !== POWER || sv['phase'] != null) continue;
       const value = num(sv['value']);
-      if (value == null) continue;
-      const unitInfo = sv['unitOfMeasure'] as { unit?: unknown; multiplier?: unknown } | undefined;
+      const unitInfo = isObject(sv['unitOfMeasure']) ? sv['unitOfMeasure'] : {};
       // 2.x: unitOfMeasure, 1.6: unit beside the value; W unless kW.
-      const unit = unitInfo?.unit ?? sv['unit'] ?? 'W';
-      const multiplier = num(unitInfo?.multiplier) ?? 0;
-      const watts = (unit === 'kW' ? value * 1000 : value) * 10 ** multiplier;
-      found = watts / 1000;
+      const unit = unitInfo['unit'] ?? sv['unit'] ?? 'W';
+      const multiplier = unitInfo['multiplier'] ?? 0;
+      if (
+        value == null ||
+        value < 0 ||
+        (unit !== 'W' && unit !== 'kW') ||
+        typeof multiplier !== 'number' ||
+        !Number.isInteger(multiplier) ||
+        Math.abs(multiplier) > MULTIPLIER_MAX
+      ) {
+        found = 'invalid';
+        continue;
+      }
+      const kw = ((unit === 'kW' ? value * 1000 : value) * 10 ** multiplier) / 1000;
+      found = Number.isFinite(kw) ? kw : 'invalid';
     }
   }
   return found;
@@ -59,6 +80,8 @@ export class ZoneState {
   /** 1.6 StartTransaction requests waiting for the CSMS's transactionId, by connector. */
   readonly #starting = new Map<string, Map<number, number>>();
   readonly #onEvent: (stationId: string, event: ZoneEvent) => void;
+  /** The EVSEs the zone configuration lists per member, with the most each may draw, kW. */
+  #ceilings = new Map<string, Map<number, number>>();
 
   constructor(onEvent: (stationId: string, event: ZoneEvent) => void = () => undefined) {
     this.#onEvent = onEvent;
@@ -93,11 +116,32 @@ export class ZoneState {
     return ids;
   }
 
+  /**
+   * The EVSEs of the zone configuration and the most each may draw, kW. Readings of EVSEs not
+   * listed are dropped (a station cannot add load the zone does not know); readings left over from
+   * an EVSE no longer listed go.
+   */
+  setCeilings(ceilings: Map<string, Map<number, number>>): void {
+    this.#ceilings = ceilings;
+    for (const [stationId, map] of this.#readings) {
+      const allowed = ceilings.get(stationId);
+      for (const evse of map.keys()) if (allowed?.has(evse) !== true) map.delete(evse);
+    }
+  }
+
+  /**
+   * One power reading. A reading the LC cannot trust (`powerKw` 'invalid') or above the EVSE's
+   * ceiling counts at the ceiling: fail closed, the cycle never counts less draw than the EVSE
+   * may take (docs/decisions.md LCD-58).
+   */
   #reading(stationId: string, evse: number, meterValue: unknown, nowMs: number): void {
-    const kw = powerKw(meterValue);
-    if (kw == null) return;
+    const ceiling = this.#ceilings.get(stationId)?.get(evse);
+    if (ceiling == null) return;
+    const read = powerKw(meterValue);
+    if (read == null) return;
+    const kw = read === 'invalid' || read > ceiling ? ceiling : read;
     const map = this.#readings.get(stationId) ?? new Map<number, ZoneReading>();
-    map.set(evse, { kw: Math.max(0, kw), atMs: nowMs });
+    map.set(evse, { kw, atMs: nowMs });
     this.#readings.set(stationId, map);
   }
 

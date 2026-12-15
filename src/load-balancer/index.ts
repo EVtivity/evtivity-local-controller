@@ -112,6 +112,24 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     if (!closed) o.scheduler.after(0, () => void runCycle(o.scheduler.now()));
   };
 
+  /** The most each listed EVSE may draw, kW: the highest rating the configuration gives. */
+  const applyCeilings = (zone: ZoneConfig | null): void => {
+    const ceilings = new Map<string, Map<number, number>>();
+    for (const station of zone == null ? [] : configStations(zone.root)) {
+      const volts = station.circuitVoltageV ?? 230;
+      const phases = station.circuitPhases ?? 3;
+      const evses = new Map<number, number>();
+      for (const evse of station.stationEvses ?? []) {
+        evses.set(
+          evse.evseNumber,
+          Math.max(station.maxPowerKw, evse.ratingKw ?? 0, (evse.ratingA * volts * phases) / 1000),
+        );
+      }
+      ceilings.set(station.stationId, evses);
+    }
+    o.state.setCeilings(ceilings);
+  };
+
   const loadConfig = (): void => {
     const raw = o.config.read();
     if (raw === undefined) return;
@@ -362,6 +380,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   return {
     async init() {
       loadConfig();
+      applyCeilings(config);
       await budget.load();
     },
     runCycle,
@@ -371,6 +390,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       if (parsed == null) return 'Rejected';
       await o.config.write(JSON.stringify(data), parsed.hash);
       config = parsed;
+      applyCeilings(parsed);
       o.logger.info({ hash: parsed.hash }, 'zone configuration stored');
       soon();
       return 'Accepted';

@@ -22,6 +22,7 @@ describe('zone state (plan 10.2 inputs)', () => {
   it('reads 2.x sessions and their power readings', () => {
     const events: ZoneEvent[] = [];
     const state = new ZoneState((_id, e) => events.push(e));
+    state.setCeilings(new Map([['CS1', new Map([[2, 22]])]]));
     state.connected('CS1');
     state.observeCall(
       'CS1',
@@ -61,6 +62,7 @@ describe('zone state (plan 10.2 inputs)', () => {
 
   it('reads 1.6 sessions with the transactionId of the CSMS reply', () => {
     const state = new ZoneState();
+    state.setCeilings(new Map([['CS16', new Map([[1, 22]])]]));
     state.observeCall('CS16', 'StartTransaction', { connectorId: 1 }, 1_000);
     expect(state.sessions('CS16')[0]?.transactionId).toBe('pending:1');
     state.observeReply('CS16', 'StartTransaction', { connectorId: 1 }, { transactionId: 42 });
@@ -85,5 +87,56 @@ describe('zone state (plan 10.2 inputs)', () => {
     expect(state.takeBooted()).toEqual([]);
     state.disconnected('CS1');
     expect(state.isOnline('CS1')).toBe(false);
+  });
+});
+
+describe('readings the LC cannot trust (review 2026-12-15, LCD-58)', () => {
+  const sv = (extra: Record<string, unknown>) => [
+    { sampledValue: [{ measurand: 'Power.Active.Import', value: 5000, ...extra }] },
+  ];
+  const read = (meterValue: unknown, evseId = 1): number | undefined => {
+    const state = new ZoneState();
+    state.setCeilings(new Map([['CS1', new Map([[1, 22]])]]));
+    state.observeCall('CS1', 'MeterValues', { evseId, meterValue }, 1);
+    return state.readings('CS1').get(evseId)?.kw;
+  };
+
+  it('skips malformed entries without throwing', () => {
+    for (const bad of [
+      null,
+      [null],
+      [1],
+      [{ sampledValue: [null, 3, 'x'] }],
+      [{ sampledValue: 'x' }],
+    ]) {
+      expect(() => read(bad)).not.toThrow();
+      expect(read(bad)).toBeUndefined();
+    }
+  });
+
+  it('counts a value it cannot trust at the EVSE ceiling, never lower (fail closed)', () => {
+    expect(read(sv({}))).toBe(5);
+    for (const extra of [
+      { unitOfMeasure: { multiplier: 4 } },
+      { unitOfMeasure: { multiplier: -4 } },
+      { unitOfMeasure: { multiplier: 0.5 } },
+      { unitOfMeasure: { multiplier: '1' } },
+      { unitOfMeasure: { unit: 'Wh' } },
+      { value: -100 },
+      { value: 'Infinity' },
+      { value: 'NaN' },
+      { value: 1e9 },
+    ]) {
+      expect(read(sv(extra)), JSON.stringify(extra)).toBe(22);
+    }
+    expect(read(sv({ unitOfMeasure: { multiplier: 3 } }))).toBe(22);
+    expect(read(sv({ unitOfMeasure: { multiplier: -3 } }))).toBe(0.005);
+  });
+
+  it('drops a reading of an EVSE the zone configuration does not list', () => {
+    expect(read(sv({}), 9)).toBeUndefined();
+    const state = new ZoneState();
+    state.observeCall('CS1', 'MeterValues', { evseId: 1, meterValue: sv({}) }, 1);
+    expect(state.readings('CS1').size).toBe(0);
   });
 });

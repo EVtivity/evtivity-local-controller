@@ -329,6 +329,19 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
     expect(sent.map((s) => s.stationId).sort()).toEqual(['CS1', 'CS2']);
   });
 
+  it('R8: an unanswered cut holds the raises too', async () => {
+    await lb.onZoneConfig(zoneConfig());
+    startSession('CS1', 'T1');
+    await run();
+    await run(10_000);
+    startSession('CS2', 'T2');
+    await lb.onBudget(budgetRequest(15));
+    replyOf = (id) => (id === 'CS1' ? 'none' : 'Accepted');
+    sent = [];
+    await run();
+    expect(sent.map((s) => s.stationId)).toEqual(['CS1']);
+  });
+
   it('R7: a refused limit waits for its backoff; a lost one goes again next cycle', async () => {
     await lb.onZoneConfig(zoneConfig());
     replyOf = (id) => (id === 'CS1' ? 'Rejected' : 'none');
