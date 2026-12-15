@@ -274,6 +274,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       tls: keys.stationTls,
       isMember: (id) => memberList.has(id),
       admit: (request) => members.admit(request),
+      cachedPasswordMatches: (id, password) => credentials.verify(id, password),
       logger,
     });
   const configuredPort = deviceModel.integer('LocalController', 'OcppLcTlsPort');

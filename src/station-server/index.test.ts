@@ -110,6 +110,12 @@ describe('the station TLS server', () => {
       logger: memoryLogger().logger,
       ...(o.limits === undefined ? {} : { limits: o.limits }),
       ...(o.clock === undefined ? {} : { clock: o.clock }),
+      ...(o.onlyPassword === undefined
+        ? {}
+        : {
+            cachedPasswordMatches: (_id: string, password: string) =>
+              Promise.resolve(password === o.onlyPassword),
+          }),
     });
     await server.start();
   }
@@ -218,7 +224,7 @@ describe('the station TLS server', () => {
       expect(admitted).toHaveLength(4);
     });
 
-    it('a member whose password the CSMS accepted before passes the limits a guessing device spent', async () => {
+    it('a member whose password matches its cached hash passes the limits a guessing device spent', async () => {
       await start({ onlyPassword: 'real', clock: new ManualClock(0) });
       const first = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'real' });
       expect(first.ok).toBe(true);

@@ -1,7 +1,6 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIPv4, isIPv6 } from 'node:net';
 import type { Clock } from '../lib/clock.js';
 
@@ -107,6 +106,8 @@ interface Bucket {
   failures: number;
   inFlight: number;
   lockedUntil: number;
+  /** Address buckets: when this address last had a password refused. */
+  lastRefusalAt?: number;
 }
 
 const newBucket = (now: number): Bucket => ({
@@ -160,28 +161,38 @@ export class AddressLimiter {
   /**
    * Reserves one password check of `stationId` from `address` before the CSMS hears it: checks
    * still running count as failures in every bucket until they end, so parallel attempts cannot
-   * pass a budget together. A `trusted` check (a password the CSMS accepted for this station
-   * before, `KnownGoodCredentials`) skips the lockouts and budgets, as the CSMS lets a cached
-   * success through, so a locked-out device never keeps a real member off; it still reserves.
-   * Returns null with the reservation made, or the seconds to wait.
+   * pass a budget together. The address buckets (per address and station id, per address,
+   * refused replacements) apply to every address. The station id and controller budgets protect
+   * the CSMS's counter of the LC's one address, and refuse only an address that itself had a
+   * refusal within the window: a clean address is never refused by another device's failures.
+   * A `trusted` check (the password matches the station's cached hash, LC.052) passes without
+   * reserving or checking any budget. Returns null when it may go on, or the seconds to wait.
    */
   beginCheck(address: string, stationId: string, trusted = false): number | null {
+    if (trusted) return null;
     const now = this.#clock.now();
     const b = this.#checkBuckets(address, stationId, now);
-    if (!trusted) {
-      const budgets: [Bucket, number][] = [
-        [b.replacements, this.#limits.replacementsPerAddress],
-        [b.address, this.#limits.failuresPerAddress],
-        [b.pair, this.#limits.failuresPerPair],
+    const dirty =
+      (b.address.lastRefusalAt !== undefined &&
+        now - b.address.lastRefusalAt < this.#limits.failureWindowMs) ||
+      b.address.lockedUntil > now ||
+      b.replacements.lockedUntil > now;
+    const budgets: [Bucket, number][] = [
+      [b.replacements, this.#limits.replacementsPerAddress],
+      [b.address, this.#limits.failuresPerAddress],
+      [b.pair, this.#limits.failuresPerPair],
+    ];
+    if (dirty) {
+      budgets.push(
         [b.station, this.#limits.failuresPerStation],
         [b.controller, this.#limits.failuresPerController],
-      ];
-      for (const [bucket, limit] of budgets) {
-        this.#roll(bucket, now);
-        if (bucket.lockedUntil > now) return this.#seconds(bucket.lockedUntil - now);
-        if (bucket.failures + bucket.inFlight >= limit) {
-          return this.#seconds(bucket.windowStart + this.#limits.failureWindowMs - now);
-        }
+      );
+    }
+    for (const [bucket, limit] of budgets) {
+      this.#roll(bucket, now);
+      if (bucket.lockedUntil > now) return this.#seconds(bucket.lockedUntil - now);
+      if (bucket.failures + bucket.inFlight >= limit) {
+        return this.#seconds(bucket.windowStart + this.#limits.failureWindowMs - now);
       }
     }
     for (const bucket of [b.address, b.pair, b.station, b.controller]) bucket.inFlight++;
@@ -189,10 +200,17 @@ export class AddressLimiter {
   }
 
   /**
-   * Ends a check `beginCheck` reserved. `refused`: the CSMS refused the password. `replaced`: the
-   * attempt had closed a live member pair first (the literal LC.051 replace).
+   * Ends a check. `refused`: the CSMS refused the password. `replaced`: the attempt had closed a
+   * live member pair first (the literal LC.051 replace). `reserved`: `beginCheck` reserved it
+   * (false for a trusted check).
    */
-  endCheck(address: string, stationId: string, refused: boolean, replaced = false): void {
+  endCheck(
+    address: string,
+    stationId: string,
+    refused: boolean,
+    replaced = false,
+    reserved = true,
+  ): void {
     const now = this.#clock.now();
     const b = this.#checkBuckets(address, stationId, now);
     const counted: [Bucket, number, number][] = [
@@ -201,8 +219,11 @@ export class AddressLimiter {
       [b.station, this.#limits.failuresPerStation, this.#limits.lockoutMs],
       [b.controller, this.#limits.failuresPerController, this.#limits.lockoutMs],
     ];
-    for (const [bucket] of counted) bucket.inFlight = Math.max(0, bucket.inFlight - 1);
+    if (reserved) {
+      for (const [bucket] of counted) bucket.inFlight = Math.max(0, bucket.inFlight - 1);
+    }
     if (!refused) return;
+    b.address.lastRefusalAt = now;
     if (replaced) {
       counted.push([
         b.replacements,
@@ -259,54 +280,5 @@ export class AddressLimiter {
       map.delete(oldest);
     }
     return entry;
-  }
-}
-
-/** How long a password the CSMS accepted counts as known good for the limits. */
-export const KNOWN_GOOD_TTL_MS = 24 * 60 * 60_000;
-
-/**
- * Passwords the CSMS accepted recently, per station id, as an HMAC under a key that lives only in
- * this process (memory only, never stored, so it is not the credentials cache of LC.053 and the
- * literal LC.094 removal does not touch it). It lets a real member pass the limits that an
- * attacker's refused guesses spent, as the CSMS lets a cached success pass its backoff.
- */
-export class KnownGoodCredentials {
-  readonly #key = randomBytes(32);
-  readonly #clock: Clock;
-  readonly #entries = new Map<string, { digest: Buffer; until: number }>();
-  readonly #max: number;
-
-  constructor(clock: Clock, max = 4096) {
-    this.#clock = clock;
-    this.#max = max;
-  }
-
-  #digest(stationId: string, password: string): Buffer {
-    return createHmac('sha256', this.#key).update(stationId).update('\0').update(password).digest();
-  }
-
-  remember(stationId: string, password: string): void {
-    this.#entries.delete(stationId);
-    this.#entries.set(stationId, {
-      digest: this.#digest(stationId, password),
-      until: this.#clock.now() + KNOWN_GOOD_TTL_MS,
-    });
-    while (this.#entries.size > this.#max) {
-      const oldest = this.#entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.#entries.delete(oldest);
-    }
-  }
-
-  /** The CSMS refused a password trusted by this entry: it no longer is (no stale trust). */
-  forget(stationId: string): void {
-    this.#entries.delete(stationId);
-  }
-
-  matches(stationId: string, password: string): boolean {
-    const entry = this.#entries.get(stationId);
-    if (entry === undefined || entry.until <= this.#clock.now()) return false;
-    return timingSafeEqual(entry.digest, this.#digest(stationId, password));
   }
 }

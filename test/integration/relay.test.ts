@@ -432,10 +432,11 @@ describe('profile 2 credentials cache through real connections (LC.051, LC.052)'
   });
 });
 
-describe('per-source-address limits through a real controller (H2, LCD-28)', () => {
-  it('keeps the literal replace (LC.051, LC.094), stops repeated guesses before the CSMS hears them, and lets real members back', async () => {
+describe('password check limits through a real controller (H2, LCD-28)', () => {
+  const refusedOf = (id: string): number => stub.refused.filter((r) => r.identity === id).length;
+
+  it('keeps the literal replace (LC.051, LC.094) and stops repeated guesses before the CSMS hears them', async () => {
     await start();
-    const refusedOf = (id: string): number => stub.refused.filter((r) => r.identity === id).length;
     const cs01Before = refusedOf('CS01');
     const cs02Before = refusedOf('CS02');
     const real = await station('CS01');
@@ -454,22 +455,50 @@ describe('per-source-address limits through a real controller (H2, LCD-28)', () 
     // The OCA text replaces the live pair and removes the cached credentials (owner decision).
     expect(await realClosed).toBe(1000);
     expect(refusedOf('CS01') - cs01Before).toBe(3);
-    // The fourth guess never reaches the CSMS's failure counter.
     expect(await station('CS01', { password: 'guess-3' })).toMatchObject({ status: 429 });
     expect(refusedOf('CS01') - cs01Before).toBe(3);
-    // The real CS01 holds a password the CSMS accepted before: it passes the spent budget.
-    const back = await station('CS01');
-    expect(back.ok).toBe(true);
 
     // A second refused replacement of a live member locks the address out for every id.
-    const cs02 = await station('CS02');
-    expect(cs02.ok).toBe(true);
+    expect((await station('CS02')).ok).toBe(true);
     expect(await station('CS02', { password: 'guess-4' })).toMatchObject({ status: 401 });
-    expect(refusedOf('CS02') - cs02Before).toBe(1);
     expect(await station('CS02', { password: 'guess-5' })).toMatchObject({ status: 429 });
     expect(refusedOf('CS02') - cs02Before).toBe(1);
-    // The real CS02 still connects.
-    expect((await station('CS02')).ok).toBe(true);
+    // Every test station shares 127.0.0.1 with the guessing device here, and the literal LC.094
+    // removed the members' cached passwords: this is the accepted trade-off of LCD-28.
+    expect(await station('CS02')).toMatchObject({ status: 429 });
+  });
+
+  it('a member whose password matches the persisted cache is admitted after a restart, while the guessing device stays refused below the CSMS limits', async () => {
+    const first = await start(['CS01', 'CS02', 'CS03']);
+    expect((await station('CS01')).ok).toBe(true);
+    await waitForValue(
+      () => first.controller.store.getCredential('CS01'),
+      'the cached credentials of CS01',
+    );
+    const firstOwn = await stub.waitForConnection('LC01');
+    await first.stopKeepingStore();
+    await waitFor(() => firstOwn.socket.readyState === firstOwn.socket.CLOSED, 'the old own link');
+    lc = await startTestController({
+      pki,
+      csmsUrl: stub.url,
+      reuse: { dir: first.dir, storeKey: first.storeKey },
+    });
+    await stub.waitForConnection('LC01');
+    const before = refusedOf('CS02') + refusedOf('CS03');
+    // The device spends the address budget (5) on two other members.
+    for (let i = 0; i < 3; i++) {
+      expect(await station('CS02', { password: `g-${String(i)}` })).toMatchObject({ status: 401 });
+    }
+    for (let i = 0; i < 2; i++) {
+      expect(await station('CS03', { password: `h-${String(i)}` })).toMatchObject({ status: 401 });
+    }
+    expect(await station('CS03', { password: 'h-9' })).toMatchObject({ status: 429 });
+    expect(await station('CS01', { password: 'guess' })).toMatchObject({ status: 429 });
+    // The CSMS saw 5 refusals: below its 5 per station id and 20 per address.
+    expect(refusedOf('CS02') + refusedOf('CS03') - before).toBe(5);
+    // The real CS01, from the same locked-out address, matches its cached hash: admitted.
+    const back = await station('CS01');
+    expect(back.ok).toBe(true);
   });
 });
 

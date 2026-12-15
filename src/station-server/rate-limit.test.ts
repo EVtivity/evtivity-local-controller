@@ -3,13 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { ManualClock } from '../lib/clock.js';
-import {
-  AddressLimiter,
-  DEFAULT_ADDRESS_LIMITS,
-  KNOWN_GOOD_TTL_MS,
-  KnownGoodCredentials,
-  addressKey,
-} from './rate-limit.js';
+import { AddressLimiter, DEFAULT_ADDRESS_LIMITS, addressKey } from './rate-limit.js';
 
 const L = DEFAULT_ADDRESS_LIMITS;
 
@@ -67,29 +61,36 @@ describe('password check budgets (H2, LCD-28)', () => {
     expect(limiter.beginCheck('10.0.0.6', 'CS99')).toBeNull();
   });
 
-  it('per station id across addresses: 3 refusals stay below the CSMS limit of 5', () => {
+  it('per station id across addresses: 3 refusals stay below the CSMS limit of 5; only addresses with refusals are refused', () => {
     expect(L.failuresPerStation).toBeLessThan(5);
     const limiter = new AddressLimiter(new ManualClock(0));
     for (let i = 0; i < L.failuresPerStation; i++) {
       expect(refused(limiter, `10.0.0.${String(i + 1)}`, 'CS01')).toBeNull();
     }
-    expect(limiter.beginCheck('10.0.0.50', 'CS01')).not.toBeNull();
-    expect(limiter.beginCheck('10.0.0.50', 'CS02')).toBeNull();
+    // An address that had a refusal itself is refused for CS01 now.
+    expect(limiter.beginCheck('10.0.0.1', 'CS01')).toBe(L.lockoutMs / 1000);
+    expect(limiter.beginCheck('10.0.0.1', 'CS02')).toBeNull();
+    // A clean address is never refused by the station id budget (the real CS01).
+    expect(limiter.beginCheck('10.0.0.50', 'CS01')).toBeNull();
   });
 
-  it('the whole controller: 15 refusals stay below the CSMS limit of 20, serial and parallel', () => {
+  it('the whole controller: 15 refusals stay below the CSMS limit of 20; a clean address still passes', () => {
     expect(L.failuresPerController).toBeLessThan(20);
     const serial = new AddressLimiter(new ManualClock(0));
     for (let i = 0; i < L.failuresPerController; i++) {
       expect(refused(serial, `10.0.1.${String(i)}`, `CS${String(i)}`)).toBeNull();
     }
-    expect(serial.beginCheck('10.0.2.1', 'CS99')).not.toBeNull();
+    expect(serial.beginCheck('10.0.1.0', 'CS99')).toBe(L.lockoutMs / 1000);
+    expect(serial.beginCheck('10.0.2.1', 'CS99')).toBeNull();
+  });
 
-    const parallel = new AddressLimiter(new ManualClock(0));
-    const admitted = Array.from({ length: 40 }, (_, i) =>
-      parallel.beginCheck(`10.0.3.${String(i)}`, `CS${String(i)}`),
+  it('the controller budget holds against parallel attempts from addresses with refusals', () => {
+    const limiter = new AddressLimiter(new ManualClock(0));
+    for (let i = 0; i < 10; i++) refused(limiter, `10.0.1.${String(i)}`, `CS${String(i)}`);
+    const passed = Array.from({ length: 10 }, (_, i) =>
+      limiter.beginCheck(`10.0.1.${String(i)}`, `CX${String(i)}`),
     ).filter((w) => w === null);
-    expect(admitted).toHaveLength(L.failuresPerController);
+    expect(passed).toHaveLength(L.failuresPerController - 10);
   });
 
   it('counts checks still running and releases them on success', () => {
@@ -120,10 +121,17 @@ describe('password check budgets (H2, LCD-28)', () => {
     expect(limiter.beginCheck('10.0.0.5', 'CS03')).toBeNull();
   });
 
-  it('a trusted check passes every spent budget and still reserves', () => {
+  it('a trusted check (cached password) passes every spent budget and spends none', () => {
     const limiter = new AddressLimiter(new ManualClock(0));
-    for (let i = 0; i < L.failuresPerStation; i++) refused(limiter, '10.0.0.5', 'CS01', true);
+    for (let i = 0; i < 2; i++) refused(limiter, '10.0.0.5', 'CS01');
+    for (let i = 0; i < 5; i++) {
+      expect(limiter.beginCheck('10.0.0.5', 'CS01', true)).toBeNull();
+      limiter.endCheck('10.0.0.5', 'CS01', false, false, false);
+    }
+    // One untrusted check is still left in the pair budget (3): trusted checks reserved nothing.
+    expect(limiter.beginCheck('10.0.0.5', 'CS01')).toBeNull();
     expect(limiter.beginCheck('10.0.0.5', 'CS01')).not.toBeNull();
+    refused(limiter, '10.0.0.5', 'CS02', true);
     expect(limiter.beginCheck('10.0.0.5', 'CS01', true)).toBeNull();
   });
 
@@ -145,21 +153,5 @@ describe('password check budgets (H2, LCD-28)', () => {
       limiter.beginCheck(a, 'CS01');
     }
     expect(limiter.size()).toEqual({ upgrades: 2, buckets: 2 });
-  });
-});
-
-describe('known good credentials', () => {
-  it('matches only the remembered password, forgets on demand and after 24 hours', () => {
-    const clock = new ManualClock(0);
-    const known = new KnownGoodCredentials(clock);
-    known.remember('CS01', 'real');
-    expect(known.matches('CS01', 'real')).toBe(true);
-    expect(known.matches('CS01', 'guess')).toBe(false);
-    expect(known.matches('CS02', 'real')).toBe(false);
-    known.forget('CS01');
-    expect(known.matches('CS01', 'real')).toBe(false);
-    known.remember('CS01', 'real');
-    clock.advance(KNOWN_GOOD_TTL_MS);
-    expect(known.matches('CS01', 'real')).toBe(false);
   });
 });

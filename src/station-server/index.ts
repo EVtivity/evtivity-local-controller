@@ -9,12 +9,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { MAX_PAYLOAD_BYTES, SUBPROTOCOLS, type OcppSubprotocol } from '../csms-link/connect.js';
 import { systemClock, type Clock } from '../lib/clock.js';
 import type { Logger } from '../lib/logger.js';
-import {
-  AddressLimiter,
-  DEFAULT_ADDRESS_LIMITS,
-  KnownGoodCredentials,
-  type AddressLimits,
-} from './rate-limit.js';
+import { AddressLimiter, DEFAULT_ADDRESS_LIMITS, type AddressLimits } from './rate-limit.js';
 
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
 export const STATION_ID = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
@@ -68,6 +63,11 @@ export interface StationServerOptions {
   limits?: AddressLimits;
   /** Clock of the limits; the system clock when unset. */
   clock?: Clock;
+  /**
+   * True when the password matches the station's hash in the credentials cache (LC.052, the
+   * store): such a station passes the limits without spending a budget, also after a restart.
+   */
+  cachedPasswordMatches?: (stationId: string, password: string) => Promise<boolean>;
 }
 
 const STATUS_TEXT: Record<number, string> = {
@@ -148,7 +148,6 @@ export class StationServer {
   readonly #wss: WebSocketServer;
   readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
   readonly #limiter: AddressLimiter;
-  readonly #knownGood: KnownGoodCredentials;
 
   constructor(options: StationServerOptions) {
     this.#o = options;
@@ -156,7 +155,6 @@ export class StationServer {
       options.clock ?? systemClock,
       options.limits ?? DEFAULT_ADDRESS_LIMITS,
     );
-    this.#knownGood = new KnownGoodCredentials(options.clock ?? systemClock);
     this.#server = createServer({
       cert: options.tls.cert,
       key: options.tls.key,
@@ -199,6 +197,15 @@ export class StationServer {
         resolve();
       });
     });
+  }
+
+  async #cachedPasswordMatches(stationId: string, password: string): Promise<boolean> {
+    try {
+      return (await this.#o.cachedPasswordMatches?.(stationId, password)) ?? false;
+    } catch (err) {
+      this.#o.logger.warn({ err, stationId }, 'credentials cache check failed');
+      return false;
+    }
   }
 
   async #onUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
@@ -271,8 +278,9 @@ export class StationServer {
     let trusted = false;
     if (password !== undefined) {
       let checkWait = this.#limiter.beginCheck(address, stationId);
-      if (checkWait !== null && this.#knownGood.matches(stationId, password)) {
-        // A password the CSMS accepted before passes limits an attacker's guesses spent.
+      if (checkWait !== null && (await this.#cachedPasswordMatches(stationId, password))) {
+        // The password the CSMS last accepted for this station (the persisted cache) passes the
+        // limits other attempts spent, without spending any itself.
         trusted = true;
         checkWait = this.#limiter.beginCheck(address, stationId, true);
       }
@@ -304,9 +312,8 @@ export class StationServer {
         stationId,
         refused,
         !decision.accept && decision.replaced === true,
+        !trusted,
       );
-      if (decision.accept) this.#knownGood.remember(stationId, password);
-      else if (refused && trusted) this.#knownGood.forget(stationId);
     }
     if (!decision.accept) {
       refuse(socket, decision.status);
