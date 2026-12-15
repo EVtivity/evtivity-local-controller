@@ -55,6 +55,9 @@ function setup(
     createSession: () => ({
       stop: () => undefined,
       callStation: () => Promise.reject(new Error('none')),
+      mode: () => 'online',
+      csmsLost: () => undefined,
+      csmsBack: () => Promise.resolve('online'),
     }),
     connect: (options) => {
       attempts.push(options);
@@ -273,6 +276,9 @@ describe('admission rechecked after the CSMS handshake (L4)', () => {
       createSession: () => ({
         stop: () => undefined,
         callStation: () => Promise.reject(new Error('none')),
+        mode: () => 'online',
+        csmsLost: () => undefined,
+        csmsBack: () => Promise.resolve('online'),
       }),
       connect: () =>
         new Promise((resolve) => {

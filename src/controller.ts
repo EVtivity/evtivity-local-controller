@@ -10,6 +10,7 @@ import {
   parseMemberList,
   type SessionFactory,
 } from './bridge/index.js';
+import { LocalAuthorizer } from './auth/index.js';
 import { CredentialsCache } from './credentials-cache/index.js';
 import { CLOSE_GRACE_MS, OwnConnection, type CsmsAuth } from './csms-link/index.js';
 import { DeviceModel } from './device-model/index.js';
@@ -18,12 +19,22 @@ import { CsmsClock } from './lib/csms-clock.js';
 import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
 import { systemScheduler, type Scheduler } from './lib/scheduler.js';
-import { LcCertificate, OwnBootFlow, createOwnHandlers } from './own-handlers/index.js';
+import { CutOffProcedure, NO_LOCAL_LIMITS } from './ocpp16/index.js';
+import { OfflineQueue } from './offline-queue/index.js';
+import {
+  LcCertificate,
+  OwnBootFlow,
+  SecurityEvents,
+  createOwnHandlers,
+} from './own-handlers/index.js';
 import { StationServer } from './station-server/index.js';
 import { openStore, type Store } from './store/index.js';
 
 /** How often the LC checks whether its server certificate needs renewal (D12). */
 export const LC_CERTIFICATE_CHECK_MS = 6 * 60 * 60 * 1000;
+
+/** Share of `StoreQuotaMB` at which the LC warns the CSMS (plan 7.9). */
+export const STORE_WARN_SHARE = 0.8;
 
 /** Vendor id of the LC's DataTransfer messages on its own connection (plan 7.6, F7). */
 export const LC_VENDOR_ID = 'com.evtivity.lc';
@@ -124,6 +135,31 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     store,
   );
   let stopped = false;
+  // Store quota (plan 7.9, F14): at 80 percent a security event, at 100 percent the LC.140 drops,
+  // no new offline station, and the stations answered locally are closed so they queue themselves.
+  let storeFull = false;
+  let storeHigh = false;
+  const checkStoreSize = async (): Promise<void> => {
+    const quota = deviceModel.integer('EVtivityLocalController', 'StoreQuotaMB') * 1024 * 1024;
+    const size = await store.sizeBytes();
+    const high = size >= quota * STORE_WARN_SHARE;
+    const full = size >= quota;
+    if (high && !storeHigh) {
+      securityEvents.report(
+        'StoreQuotaHigh',
+        `store ${String(Math.round(size / 1048576))} MB of ${String(quota / 1048576)} MB`,
+      );
+    }
+    if (full && !storeFull) {
+      logger.error(
+        { size, quota },
+        'store at its quota; stations answered locally are closed (F14)',
+      );
+      members.closeLocalOnly('local controller store full');
+    }
+    storeHigh = high;
+    storeFull = full;
+  };
   const refreshDepth = (): void => {
     if (stopped) return;
     store.queueDepth().then(
@@ -132,6 +168,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       },
       () => undefined,
     );
+    checkStoreSize().catch((err: unknown) => {
+      logger.warn({ err }, 'store size not read');
+    });
     scheduler.after(10_000, refreshDepth);
   };
   scheduler.after(10_000, refreshDepth);
@@ -154,6 +193,25 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     scheduler.after(60_000, purgeCredentials);
   };
   scheduler.after(60_000, purgeCredentials);
+  const offlineQueue = new OfflineQueue(store);
+  const authorizer = new LocalAuthorizer(store, {
+    listActive: () => deviceModel.hasFunction('LocalAuthorizationList'),
+    cacheActive: () => deviceModel.hasFunction('AuthorizationCache'),
+    unknownAllowed: () => deviceModel.value('AuthCtrlr', 'OfflineTxForUnknownIdEnabled') === 'true',
+    cacheLifetimeS: () => deviceModel.integer('AuthCacheCtrlr', 'LifeTime'),
+  });
+  const ownLinkUp = (): boolean => own.isOpen();
+  const cutOff = new CutOffProcedure({
+    limits: NO_LOCAL_LIMITS,
+    linkUp: ownLinkUp,
+    scheduler,
+    logger,
+  });
+  const dropCredentials = (stationId: string): void => {
+    store.deleteCredential(stationId).catch((err: unknown) => {
+      logger.error({ err, stationId }, 'cached credentials not removed');
+    });
+  };
   const members = new MemberConnections({
     csmsBaseUrl: bootstrap.csmsUrl,
     csmsCa: keys.csmsCa,
@@ -165,6 +223,17 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     credentials,
     isMember: (id) => memberList.has(id),
     ...(keys.lcClient === undefined ? {} : { lcClient: keys.lcClient }),
+    offline: {
+      owed: async (stationId) =>
+        (await offlineQueue.head(stationId)) !== undefined ||
+        (await store.listStatus(stationId, true)).length > 0,
+      verifyCached: (stationId, password) => credentials.verify(stationId, password),
+      acceptWithoutAuth: () =>
+        deviceModel.value('LocalController', 'AcceptConnectionWithoutAuthentication') === 'true',
+      proxy: () => deviceModel.hasFunction('Proxy'),
+      storeFull: () => storeFull,
+    },
+    cutOff,
     createSession:
       o.createSession ??
       ((pair) =>
@@ -174,6 +243,25 @@ export async function startController(o: ControllerOptions): Promise<Controller>
           scheduler,
           logger,
           messageTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
+          offline: {
+            queue: offlineQueue,
+            statuses: store,
+            auth: authorizer,
+            clock,
+            heartbeatIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'HeartbeatInterval'),
+            offlineThresholdS: () => deviceModel.integer('OCPPCommCtrlr', 'OfflineThreshold'),
+            localBootResponse: () =>
+              deviceModel.value('LocalController', 'LocalBootNotificationResponse') ?? 'Pending',
+            messageAttempts: () =>
+              deviceModel.integer('OCPPCommCtrlr', 'MessageAttempts', 'TransactionEvent'),
+            messageAttemptIntervalS: () =>
+              deviceModel.integer('OCPPCommCtrlr', 'MessageAttemptInterval', 'TransactionEvent'),
+            storeFull: () => storeFull,
+            securityEvent: (type, techInfo) => {
+              securityEvents.report(type, techInfo);
+            },
+          },
+          onBootRefused: dropCredentials,
         })),
   });
 
@@ -208,9 +296,15 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       late.handle === undefined
         ? Promise.resolve({ error: { code: 'InternalError', description: 'starting' } })
         : late.handle(action, payload),
-    onConnected: () => late.bootFlow?.onConnected(),
+    onConnected: () => {
+      late.bootFlow?.onConnected();
+      // Plan 12 order: the own connection first, then every lost member socket reopens (LC.093).
+      members.csmsReachable();
+      if (late.bootFlow?.state() === 'accepted') void securityEvents.flush();
+    },
     onDisconnected: () => late.bootFlow?.onDisconnected(),
   });
+  const securityEvents = new SecurityEvents(own, logger, () => clock.iso());
   // The LC server certificate the CSMS signs (plan 8.3); served instead of the bootstrap one
   // once installed, renewed at two thirds of its life.
   const lcCertificate = new LcCertificate({
@@ -261,6 +355,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     logger,
     onAccepted: () => {
       reportPortFallback();
+      void securityEvents.flush();
       requestLcCertificate();
     },
   });
@@ -274,7 +369,11 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     const list = parseMemberList(req.data);
     if (list === null) return { status: 'Rejected' };
     const removed = await memberList.replace(list);
-    for (const id of removed) members.disconnect(id, 'removed from the member list');
+    for (const id of removed) {
+      members.disconnect(id, 'removed from the member list');
+      // A station that left the list may not connect offline with its old credentials (I-11).
+      dropCredentials(id);
+    }
     logger.info({ members: list.length, removed: removed.length }, 'member list stored');
     return { status: 'Accepted' };
   };
@@ -291,6 +390,11 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     },
     onDataTransfer,
     onCertificateSigned: (req) => lcCertificate.onCertificateSigned(req),
+    authData: {
+      listVersion: async () => Number((await store.getConfig('LocalAuthListCtrlr.Version')) ?? '0'),
+      writeList: (mode, version, entries) => store.writeLocalList(mode, version, entries),
+      clearCache: () => store.clearAuthCache(),
+    },
   });
   late.handle = (action, payload) => ownHandlers.handle(action, payload);
 
@@ -377,6 +481,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     async stop() {
       stopped = true;
       bootFlow.stop();
+      cutOff.stop();
       own.disconnect('stopping');
       members.closeAll('local controller stopping');
       // Pairs end before the store closes, so their last states are written (CLOSE_GRACE_MS).

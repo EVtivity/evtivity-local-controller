@@ -7,19 +7,24 @@ import {
   ActionRegistry201,
   createCall,
   createCallError,
+  createCallResult,
   errorCodeForProtocol,
   isCall,
   isCallError,
   isCallResult,
   OcppErrorCode,
 } from '@evtivity/ocpp-protocol';
-import type { RawData } from 'ws';
+import type { RawData, WebSocket } from 'ws';
+import type { LocalAuthorizer } from '../auth/index.js';
 import { Correlator, type LateReply } from '../lib/correlator.js';
 import { isLcMessageId } from '../lib/ids.js';
 import { parseFrame } from '../lib/frames.js';
 import type { Logger } from '../lib/logger.js';
+import { callFrame, rawCallPayload } from '../lib/raw-payload.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { LcFunction } from '../device-model/index.js';
+import { droppableWhenFull, type OfflineQueue } from '../offline-queue/index.js';
+import type { StatusRow } from '../store/core.js';
 import type { MemberPair } from './members.js';
 
 /** What the bridge persists (the store's FULL connection). */
@@ -29,6 +34,40 @@ export interface BridgeStore {
     idTokenInfo: string;
     expiresAt: number | null;
   }): Promise<void>;
+}
+
+/** The latest status per EVSE and connector (LC.120, LC.150). */
+export interface StatusStore {
+  putStatus(row: Omit<StatusRow, 'updatedAt'>): Promise<number>;
+  listStatus(stationId: string, unsentOnly?: boolean): Promise<StatusRow[]>;
+  markStatusSent(
+    stationId: string,
+    evseId: number,
+    connectorId: number,
+    updatedAt: number,
+  ): Promise<void>;
+}
+
+/** What the bridge needs to answer a station while its CSMS socket is away (table 7.4). */
+export interface OfflineServices {
+  queue: OfflineQueue;
+  statuses: StatusStore;
+  auth: LocalAuthorizer;
+  /** The LC clock (synced from the CSMS Heartbeat replies): the only time source offline. */
+  clock: { now(): number; iso(): string };
+  heartbeatIntervalS(): number;
+  /** `OCPPCommCtrlr.OfflineThreshold` (LC.150). */
+  offlineThresholdS(): number;
+  /** `LocalController.LocalBootNotificationResponse` (LC.090 to LC.092). */
+  localBootResponse(): string;
+  /** `OCPPCommCtrlr.MessageAttempts[TransactionEvent]` (E13, LC.220). */
+  messageAttempts(): number;
+  /** `OCPPCommCtrlr.MessageAttemptInterval[TransactionEvent]` in seconds (E13, LC.220). */
+  messageAttemptIntervalS(): number;
+  /** The store is at its quota: LC.140 drops are allowed. */
+  storeFull(): boolean;
+  /** Reports a security event on the LC's own connection (plan 11). */
+  securityEvent(type: string, techInfo: string): void;
 }
 
 export interface BridgeDeps {
@@ -43,12 +82,31 @@ export interface BridgeDeps {
    * to the CSMS (LC.040); the zone cycle of Phase 5 settles its limit record with it (R7).
    */
   onLateReply?: (stationId: string, late: LateReply) => void;
+  /** Offline answers and the drain (Phase 4); without them the bridge only relays. */
+  offline?: OfflineServices;
+  /** The CSMS refused the BootNotification the LC sent for the station (LC.098). */
+  onBootRefused?: (stationId: string) => void;
 }
+
+/** How a pair handles station calls now (plan 12, table 7.4). */
+export type SessionMode = 'online' | 'offline' | 'draining';
+
+/** How a drain ended. */
+export type DrainResult = 'online' | 'lost';
 
 /** A running bridge of one pair. */
 export interface BridgeSession {
   /** Sends an LC-initiated call to the station (an `lc-` id); its reply is never forwarded. */
   callStation(action: string, payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+  mode(): SessionMode;
+  /** The CSMS socket of the pair is gone: answer the station locally from now on (LC.110). */
+  csmsLost(): void;
+  /**
+   * A new CSMS socket for the pair (LC.093): first the boot handshake owed (LC.066, LC.095 to
+   * LC.099), then the statuses kept (LC.120, LC.150), then the queue in seq order (LC.200 to
+   * LC.230), then plain relay. Resolves when the drain ends.
+   */
+  csmsBack(socket: WebSocket): Promise<DrainResult>;
   stop(): void;
 }
 
@@ -56,6 +114,13 @@ export class ProxyModeError extends Error {
   constructor() {
     super('the LC sends no calls of its own in Proxy mode (LC03)');
     this.name = 'ProxyModeError';
+  }
+}
+
+class CsmsGoneError extends Error {
+  constructor() {
+    super('the CSMS socket of the pair closed');
+    this.name = 'CsmsGoneError';
   }
 }
 
@@ -69,6 +134,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function integer(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) ? value : fallback;
 }
 
 const REGISTRIES: Record<
@@ -134,23 +203,55 @@ export function authCacheEntry(
 }
 
 /**
- * The bridge of one station pair (plan 7.3, table 7.4 online column):
+ * The EVSE and connector a status message is about (LC.120), or null when it is not one the LC
+ * keeps latest: a StatusNotification, or a NotifyEvent whose single event is AvailabilityState
+ * (a NotifyEvent with several events is queued whole instead, LC.122, LCD-45).
+ */
+export function statusKey(
+  protocol: string,
+  action: string,
+  payload: Record<string, unknown>,
+): { evseId: number; connectorId: number } | null {
+  if (action === 'StatusNotification') {
+    if (protocol === 'ocpp1.6')
+      return { evseId: integer(payload['connectorId'], 0), connectorId: 0 };
+    return {
+      evseId: integer(payload['evseId'], 0),
+      connectorId: integer(payload['connectorId'], 0),
+    };
+  }
+  if (action !== 'NotifyEvent' || protocol === 'ocpp1.6') return null;
+  const events = payload['eventData'];
+  if (!Array.isArray(events) || events.length !== 1) return null;
+  const event = record(events[0]);
+  if (record(event?.['variable'])?.['name'] !== 'AvailabilityState') return null;
+  const evse = record(record(event?.['component'])?.['evse']);
+  return { evseId: integer(evse?.['id'], 0), connectorId: integer(evse?.['connectorId'], 0) };
+}
+
+/**
+ * The bridge of one station pair (plan 7.3, table 7.4):
  * - Proxy (LC03): every frame goes on unchanged, both ways, uninspected.
- * - Otherwise every frame is relayed as received (LC.030, LC.040), except that replies to the LC's
+ * - Online: every frame is relayed as received (LC.030, LC.040), except that replies to the LC's
  *   own calls stay at the LC (LC.040). CSMS calls, charging limits included, always reach the
- *   station unchanged: the CSMS is the one authority for member limits (docs/decisions.md LCD-39).
- *   With `AuthorizationCache` on, the CSMS's idTokenInfo answers are written to the shared cache
- *   (LC02, C12).
- * Relayed frames keep their bytes: the LC never re-serializes what it forwards (I6).
+ *   station unchanged (LCD-39). With `AuthorizationCache` on, the CSMS's idTokenInfo answers are
+ *   written to the shared cache (LC02, C12). StatusNotifications are kept latest (LC.150).
+ * - Offline (no CSMS socket, LC.110): the offline column of table 7.4 (LC.120 to LC.125, LC.130,
+ *   LC.063, LC.064, LC.090 to LC.092), and for a 1.6 station step 4 of the cut-off procedure
+ *   (7.8: Heartbeat, Authorize and StatusNotification only).
+ * - Draining (the CSMS socket is back, plan 12): what is owed goes first, and the station's new
+ *   queued and status messages wait behind it, so the CSMS sees them in the station's order.
+ * Relayed and queued payloads keep their bytes: the LC never re-serializes them (I6).
  */
 export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeSession {
+  const { stationId, protocol } = pair;
+  const offline = deps.offline;
   const correlator = new Correlator(deps.scheduler, (late) => {
-    deps.logger.info(
-      { stationId: pair.stationId, action: late.action },
-      'late station reply to an LC call',
-    );
-    deps.onLateReply?.(pair.stationId, late);
+    deps.logger.info({ stationId, action: late.action }, 'late station reply to an LC call');
+    deps.onLateReply?.(stationId, late);
   });
+  /** The LC's own calls on the member's CSMS socket (the drain, LC.097); replies stay here. */
+  const csmsCalls = new Correlator(deps.scheduler);
   /**
    * Station calls waiting on a CSMS reply, by message id. An entry leaves at its reply or after
    * MessageTimeout (L3). `cache` is false for a call that reused the id of a timed-out one: a
@@ -171,21 +272,204 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
   };
   const proxy = (): boolean => deps.functions().includes('Proxy');
 
-  const toCsms = (data: Buffer): void => {
-    pair.csms.send(data, { binary: false });
+  let csms: WebSocket | undefined;
+  let mode: SessionMode = pair.csms === undefined ? 'offline' : 'online';
+  let offlineSince: number | undefined = pair.csms === undefined ? offline?.clock.now() : undefined;
+  /** False for a station admitted without verified credentials (LC.061) until the CSMS accepts. */
+  let verified = pair.verified !== false;
+  /** The station's last BootNotification payload text, when the LC answered it (LC.097). */
+  let localBoot: string | undefined;
+  /** Bumped on every CSMS socket change; a drain of an older socket stops. */
+  let generation = 0;
+  let stopped = false;
+  /** Local writes (queue and status) started and still running, for the drain's last check. */
+  let localWrites = 0;
+  let pendingLocal = 0;
+  let sleeper: { timer: TimerHandle; wake: () => void } | undefined;
+
+  const toStation = (data: Buffer | string): void => {
+    if (pair.station.readyState === pair.station.OPEN) pair.station.send(data, { binary: false });
   };
-  const toStation = (data: Buffer): void => {
-    pair.station.send(data, { binary: false });
+  const replyResult = (id: string, payload: Record<string, unknown>): void => {
+    toStation(JSON.stringify(createCallResult(id, payload)));
+  };
+  const replyError = (id: string, code: string, description: string): void => {
+    toStation(
+      JSON.stringify(createCallError(id, errorCodeForProtocol(code, protocol), description)),
+    );
+  };
+
+  const keepStatus = async (
+    action: string,
+    raw: string,
+    key: { evseId: number; connectorId: number },
+    sent: boolean,
+  ): Promise<void> => {
+    if (offline === undefined) return;
+    await offline.statuses.putStatus({ stationId, ...key, action, payload: raw, sent });
+  };
+
+  /** Runs a local write the drain must wait for (it counts until it is committed). */
+  const local = async <T>(work: () => Promise<T>): Promise<T> => {
+    localWrites++;
+    pendingLocal++;
+    try {
+      return await work();
+    } finally {
+      pendingLocal--;
+    }
+  };
+
+  /** A station call the LC answers, queues or leaves unanswered (table 7.4 offline column). */
+  const handleLocal = async (
+    id: string,
+    action: string,
+    payload: Record<string, unknown>,
+    raw: string,
+  ): Promise<void> => {
+    if (offline === undefined) return;
+    const nowMs = offline.clock.now();
+    if (protocol === 'ocpp1.6') {
+      // 7.8 step 4: a 1.6 station waiting for its cut-off limit; StartTransaction,
+      // StopTransaction and MeterValues stay unanswered (no transactionId without the CSMS).
+      if (action === 'Heartbeat') {
+        replyResult(id, { currentTime: offline.clock.iso() });
+      } else if (action === 'Authorize') {
+        const answer = await offline.auth.authorizeResponse(protocol, payload, nowMs);
+        if (answer !== null) replyResult(id, answer);
+      } else if (action === 'StatusNotification') {
+        const key = statusKey(protocol, action, payload);
+        if (key === null) return;
+        await local(() => keepStatus(action, raw, key, false));
+        replyResult(id, {});
+      }
+      return;
+    }
+    // LC.064: an unverified station gets SecurityError for everything but its BootNotification.
+    if (!verified && action !== 'BootNotification') {
+      replyError(id, OcppErrorCode.SecurityError, 'not accepted yet');
+      return;
+    }
+    switch (action) {
+      case 'BootNotification': {
+        // LC.090 to LC.092 for a station with verified credentials, LC.063 Pending otherwise.
+        localBoot = raw;
+        const status = verified ? offline.localBootResponse() : 'Pending';
+        replyResult(id, {
+          currentTime: offline.clock.iso(),
+          interval: offline.heartbeatIntervalS(),
+          status,
+        });
+        return;
+      }
+      case 'Heartbeat':
+        // The LC clock is the only time source while offline (table 7.4).
+        replyResult(id, { currentTime: offline.clock.iso() });
+        return;
+      case 'Authorize': {
+        // LC.124, LC02.FR.030, LC02.FR.120; LC.125 when the LC has nothing to answer from.
+        const answer = await offline.auth.authorizeResponse(protocol, payload, nowMs);
+        if (answer !== null) replyResult(id, answer);
+        return;
+      }
+      case 'TransactionEvent': {
+        if (offline.storeFull() && droppableWhenFull(action, payload)) {
+          // LC.140: answered, not stored, reported.
+          offline.securityEvent('TransactionEventDropped', `${stationId} Updated event dropped`);
+          deps.logger.warn({ stationId }, 'store full: Updated TransactionEvent dropped (LC.140)');
+          replyResult(id, {});
+          return;
+        }
+        try {
+          const refusal = await local(async () => {
+            await offline.queue.enqueue(stationId, 'TransactionEvent', raw);
+            return offline.auth.transactionRefusal(payload, nowMs).catch(() => null);
+          });
+          // LC.121: answered only after the commit; a refused token gets its idTokenInfo (I7).
+          replyResult(id, refusal === null ? {} : { idTokenInfo: refusal });
+        } catch (err) {
+          // Not stored, not answered: the station keeps it and retries (I6, P9).
+          deps.logger.error({ err, stationId }, 'TransactionEvent not queued; not answered');
+        }
+        return;
+      }
+      case 'StatusNotification':
+      case 'NotifyEvent': {
+        const key = statusKey(protocol, action, payload);
+        try {
+          if (key !== null) {
+            await local(() => keepStatus(action, raw, key, false)); // LC.120
+          } else {
+            await local(async () => {
+              await offline.queue.enqueue(stationId, 'NotifyEvent', raw); // LC.122
+            });
+          }
+          replyResult(id, {});
+        } catch (err) {
+          deps.logger.error({ err, stationId, action }, 'station message not stored; not answered');
+        }
+        return;
+      }
+      default:
+        // LC.125: no reply, as if the CSMS were offline.
+        return;
+    }
+  };
+
+  /** True for a station call that waits behind the drain (queued or kept latest). */
+  const waitsBehindDrain = (action: string, payload: Record<string, unknown>): boolean =>
+    action === 'TransactionEvent' ||
+    action === 'NotifyEvent' ||
+    statusKey(protocol, action, payload) !== null;
+
+  const forwardCall = (
+    data: Buffer,
+    id: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): void => {
+    if (stationCalls.has(id)) {
+      // OCPP-J 4.2.3: a call whose message id "is being handled already" gets a CALLERROR; it is
+      // not forwarded, so a CSMS reply can never be cached under the wrong idToken (M2).
+      deps.logger.warn(
+        { stationId, action },
+        'station call with a message id still in use; refused',
+      );
+      replyError(
+        id,
+        OcppErrorCode.RpcFrameworkError,
+        'a call with this message id is still being handled',
+      );
+      return;
+    }
+    stationCalls.set(id, {
+      action,
+      payload,
+      cache: !expiredIds.has(id),
+      timer: deps.scheduler.after(deps.messageTimeoutS() * 1000, () => {
+        expire(id);
+      }),
+    });
+    // Read for availability while online (LC.150 needs the current status after an outage).
+    const key = offline === undefined ? null : statusKey(protocol, action, payload);
+    const raw = key === null ? null : rawCallPayload(data.toString('utf8'));
+    if (key !== null && raw !== null) {
+      keepStatus(action, raw, key, true).catch((err: unknown) => {
+        deps.logger.warn({ err, stationId }, 'latest status not kept');
+      });
+    }
+    csms?.send(data, { binary: false });
   };
 
   const fromStation = (raw: RawData, isBinary: boolean): void => {
     if (isBinary) return;
     const data = asBuffer(raw);
     if (proxy()) {
-      toCsms(data);
+      csms?.send(data, { binary: false });
       return;
     }
-    const message = parseFrame(data.toString('utf8'));
+    const text = data.toString('utf8');
+    const message = parseFrame(text);
     if (message !== null && isCallResult(message) && correlator.result(message[1], message[2]))
       return;
     if (
@@ -195,50 +479,35 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     ) {
       return;
     }
-    // LC.040: a reply to an LC call stays at the LC, even one the correlator no longer knows
-    // (an `lc-` id is never a CSMS id, plan 7.2).
     if (message !== null && (isCallResult(message) || isCallError(message))) {
+      // LC.040: a reply to an LC call stays at the LC, even one the correlator no longer knows
+      // (an `lc-` id is never a CSMS id, plan 7.2).
       if (isLcMessageId(message[1])) {
-        deps.logger.info(
-          { stationId: pair.stationId },
-          'station reply to an unknown LC call; dropped',
-        );
+        deps.logger.info({ stationId }, 'station reply to an unknown LC call; dropped');
         return;
       }
+      // LC.130: a reply to a CSMS call that arrives while the CSMS is away is neither stored
+      // nor forwarded later.
+      if (mode === 'offline' || csms === undefined) return;
+      csms.send(data, { binary: false });
+      return;
     }
     if (message !== null && isCall(message)) {
-      const id = message[1];
-      if (stationCalls.has(id)) {
-        // OCPP-J 4.2.3 (2.x Part 4, 1.6 OCPP-J): a call whose message id "is being handled
-        // already" is answered with a CALLERROR. It is not forwarded, so a CSMS reply can never
-        // be matched to the wrong request and cached under the wrong idToken (M2).
-        deps.logger.warn(
-          { stationId: pair.stationId, action: message[2] },
-          'station call with a message id still in use; refused',
-        );
-        toStation(
-          Buffer.from(
-            JSON.stringify(
-              createCallError(
-                id,
-                errorCodeForProtocol(OcppErrorCode.RpcFrameworkError, pair.protocol),
-                'a call with this message id is still being handled',
-              ),
-            ),
-          ),
-        );
+      const [, id, action, payload] = message;
+      const local =
+        offline !== undefined &&
+        (mode === 'offline' || (mode === 'draining' && waitsBehindDrain(action, payload)));
+      if (local) {
+        const rawPayload = rawCallPayload(text);
+        if (rawPayload === null) return;
+        void handleLocal(id, action, payload, rawPayload);
         return;
       }
-      stationCalls.set(id, {
-        action: message[2],
-        payload: message[3],
-        cache: !expiredIds.has(id),
-        timer: deps.scheduler.after(deps.messageTimeoutS() * 1000, () => {
-          expire(id);
-        }),
-      });
+      forwardCall(data, id, action, payload);
+      return;
     }
-    toCsms(data);
+    // A frame the LC cannot read goes on unchanged while online; the CSMS answers it (LC.030).
+    if (mode !== 'offline') csms?.send(data, { binary: false });
   };
 
   const fromCsms = (raw: RawData, isBinary: boolean): void => {
@@ -250,6 +519,10 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     }
     const message = parseFrame(data.toString('utf8'));
     if (message !== null && (isCallResult(message) || isCallError(message))) {
+      // LC.123: the CSMS's replies to what the LC delivered after an outage stay at the LC.
+      if (isCallResult(message) && csmsCalls.result(message[1], message[2])) return;
+      if (isCallError(message) && csmsCalls.error(message[1], message[2], message[3], message[4]))
+        return;
       const request = stationCalls.get(message[1]);
       stationCalls.delete(message[1]);
       request?.timer.cancel();
@@ -257,9 +530,9 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
         request?.cache === true &&
         isCallResult(message) &&
         deps.functions().includes('AuthorizationCache') &&
-        validExchange(pair.protocol, request.action, request.payload, message[2])
+        validExchange(protocol, request.action, request.payload, message[2])
       ) {
-        const entry = authCacheEntry(pair.protocol, request.action, request.payload, message[2]);
+        const entry = authCacheEntry(protocol, request.action, request.payload, message[2]);
         if (entry !== null) {
           deps.store
             .putAuthCache({
@@ -268,10 +541,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
               expiresAt: entry.expiresAt,
             })
             .catch((err: unknown) => {
-              deps.logger.warn(
-                { err, stationId: pair.stationId },
-                'authorization cache not updated',
-              );
+              deps.logger.warn({ err, stationId }, 'authorization cache not updated');
             });
         }
       }
@@ -279,8 +549,176 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     toStation(data);
   };
 
-  for (const frame of pair.early.splice(0)) fromCsms(frame, false);
-  pair.csms.on('message', fromCsms);
+  const attach = (socket: WebSocket): void => {
+    csms = socket;
+    socket.on('message', fromCsms);
+  };
+  const detach = (): void => {
+    csms?.off('message', fromCsms);
+    csms = undefined;
+    csmsCalls.rejectAll(new CsmsGoneError());
+    // Station calls the CSMS will never answer now: LC.125, no reply.
+    for (const call of stationCalls.values()) call.timer.cancel();
+    stationCalls.clear();
+    if (sleeper !== undefined) {
+      sleeper.timer.cancel();
+      sleeper.wake();
+      sleeper = undefined;
+    }
+  };
+
+  const callCsmsRaw = (action: string, rawPayload: string): Promise<Record<string, unknown>> => {
+    const socket = csms;
+    if (socket === undefined || socket.readyState !== socket.OPEN) {
+      return Promise.reject(new CsmsGoneError());
+    }
+    const { id, reply } = csmsCalls.open(action, deps.messageTimeoutS() * 1000);
+    socket.send(callFrame(id, action, rawPayload));
+    return reply;
+  };
+
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      const wake = (): void => {
+        resolve();
+      };
+      sleeper = {
+        wake,
+        timer: deps.scheduler.after(ms, () => {
+          sleeper = undefined;
+          wake();
+        }),
+      };
+    });
+
+  const callStation = (
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    if (proxy()) return Promise.reject(new ProxyModeError());
+    if (pair.station.readyState !== pair.station.OPEN) {
+      return Promise.reject(new Error('the station is not connected'));
+    }
+    const { id, reply } = correlator.open(action, deps.messageTimeoutS() * 1000);
+    pair.station.send(JSON.stringify(createCall(id, action, payload)));
+    return reply;
+  };
+
+  /** LC.066, LC.095 to LC.099: the boot the CSMS has not seen yet. */
+  const bootHandshake = async (alive: () => boolean): Promise<void> => {
+    const owed = !verified || localBoot !== undefined;
+    verified = true;
+    if (!owed) return;
+    const boot = localBoot;
+    localBoot = undefined;
+    const trigger = await callStation('TriggerMessage', {
+      requestedMessage: 'BootNotification',
+    }).catch(() => undefined);
+    if (!alive() || trigger?.['status'] === 'Accepted' || boot === undefined) return;
+    // LC.097: the station may not boot again (F06.FR.17), so the LC sends its boot for it.
+    const reply = await callCsmsRaw('BootNotification', boot).catch(() => undefined);
+    if (!alive() || reply === undefined || reply['status'] === 'Accepted') return;
+    // LC.098, LC.099: the CSMS does not accept the station; it must connect without the cache.
+    deps.logger.warn(
+      { stationId, status: reply['status'] },
+      'CSMS refused the boot sent for the station',
+    );
+    deps.onBootRefused?.(stationId);
+    await callStation('Reset', { type: 'Immediate' }).catch(() => undefined);
+  };
+
+  /** LC.200 to LC.230 and LC.120, LC.150, in that order per round, until nothing is owed. */
+  const drain = async (gen: number): Promise<DrainResult> => {
+    if (offline === undefined) {
+      mode = 'online';
+      return 'online';
+    }
+    const alive = (): boolean => !stopped && gen === generation;
+    const offlineForMs = offlineSince === undefined ? 0 : offline.clock.now() - offlineSince;
+    await bootHandshake(alive);
+    if (!alive()) return 'lost';
+    // LC.150: after more than OfflineThreshold every status goes again, else only the unsent.
+    let everyStatus =
+      offlineSince !== undefined && offlineForMs > offline.offlineThresholdS() * 1000;
+    for (;;) {
+      const mark = localWrites;
+      const rows = await offline.statuses.listStatus(stationId, !everyStatus);
+      everyStatus = false;
+      for (const row of rows) {
+        if (!alive()) return 'lost';
+        // LC.230: a status is sent once; a CALLERROR or a timeout drops it.
+        const outcome = await callCsmsRaw(row.action, row.payload).then(
+          () => 'ok',
+          () => 'failed',
+        );
+        if (!alive()) return 'lost';
+        if (outcome === 'failed')
+          deps.logger.warn({ stationId }, 'kept status not accepted; dropped');
+        await offline.statuses.markStatusSent(
+          stationId,
+          row.evseId,
+          row.connectorId,
+          row.updatedAt,
+        );
+      }
+      if (!alive()) return 'lost';
+      const head = await offline.queue.head(stationId);
+      if (!alive()) return 'lost';
+      if (head === undefined) {
+        if (pendingLocal === 0 && localWrites === mark) {
+          mode = 'online';
+          offlineSince = undefined;
+          return 'online';
+        }
+        continue;
+      }
+      const wait = head.nextAttemptAt - offline.clock.now();
+      if (wait > 0) {
+        await sleep(wait);
+        if (!alive()) return 'lost';
+      }
+      const delivered = await callCsmsRaw(head.action, head.payload).then(
+        () => true,
+        () => false,
+      );
+      if (!alive()) return 'lost'; // The link went: the message stays, no attempt counted.
+      if (delivered) {
+        await offline.queue.ack(stationId, head.seq);
+        continue;
+      }
+      if (head.action !== 'TransactionEvent') {
+        // LC.230: other requests are dropped after one failure.
+        deps.logger.warn(
+          { stationId, action: head.action },
+          'queued message not accepted; dropped',
+        );
+        await offline.queue.ack(stationId, head.seq);
+        continue;
+      }
+      // LC.220, E13: retried after MessageAttemptInterval times the failures so far, and
+      // discarded only after MessageAttempts failures (E13.FR.04).
+      const failures = head.attempts + 1;
+      if (failures >= offline.messageAttempts()) {
+        deps.logger.error(
+          { stationId, seq: head.seq },
+          'TransactionEvent refused by the CSMS; discarded (E13)',
+        );
+        offline.securityEvent('TransactionEventDiscarded', `${stationId} seq ${String(head.seq)}`);
+        await offline.queue.ack(stationId, head.seq);
+        continue;
+      }
+      await offline.queue.markAttempt(
+        stationId,
+        head.seq,
+        offline.clock.now() + failures * offline.messageAttemptIntervalS() * 1000,
+      );
+    }
+  };
+
+  if (pair.csms !== undefined) {
+    attach(pair.csms);
+    for (const frame of pair.early.splice(0)) fromCsms(frame, false);
+  }
   pair.station.on('message', fromStation);
   const onClose = (): void => {
     correlator.rejectAll(new Error('the station connection closed'));
@@ -288,19 +726,30 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
   pair.station.once('close', onClose);
 
   return {
-    callStation(action, payload) {
-      if (proxy()) return Promise.reject(new ProxyModeError());
-      if (pair.station.readyState !== pair.station.OPEN) {
-        return Promise.reject(new Error('the station is not connected'));
-      }
-      const { id, reply } = correlator.open(action, deps.messageTimeoutS() * 1000);
-      pair.station.send(JSON.stringify(createCall(id, action, payload)));
-      return reply;
+    callStation,
+    mode: () => mode,
+    csmsLost() {
+      generation++;
+      detach();
+      if (offline === undefined) return;
+      if (mode === 'online') offlineSince = offline.clock.now();
+      mode = 'offline';
+    },
+    csmsBack(socket) {
+      generation++;
+      detach();
+      attach(socket);
+      mode = 'draining';
+      return drain(generation).catch((err: unknown) => {
+        // A store failure stops the LC (P9); the pair stays where it is meanwhile.
+        deps.logger.error({ err, stationId }, 'drain failed');
+        return 'lost' as const;
+      });
     },
     stop() {
-      for (const call of stationCalls.values()) call.timer.cancel();
-      stationCalls.clear();
-      pair.csms.off('message', fromCsms);
+      stopped = true;
+      generation++;
+      detach();
       pair.station.off('message', fromStation);
       pair.station.off('close', onClose);
       correlator.rejectAll(new Error('the bridge stopped'));

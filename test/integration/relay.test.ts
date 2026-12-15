@@ -192,7 +192,7 @@ describe('member connections through the LC (plan 7.2, 7.4)', () => {
     await waitFor(() => lc?.controller.members.connected().length === 0, 'the pair to end');
   });
 
-  it('closes the station when its CSMS socket closes while online ([P4] 6.3)', async () => {
+  it('LC.100 closes the station when its CSMS socket closes in Proxy mode ([P4] 6.3)', async () => {
     await start();
     const cs = await station('CS01');
     if (!cs.ok) throw new Error('station did not connect');

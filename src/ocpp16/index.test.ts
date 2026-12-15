@@ -2,35 +2,92 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
-import { NotImplementedError } from '../lib/not-implemented.js';
-import { MODULE, TASK, createCutOffProcedure } from './index.js';
+import { ManualScheduler } from '../lib/scheduler.js';
+import { memoryLogger, settle } from '../testing/fakes.js';
+import {
+  CUT_OFF_RECHECK_MS,
+  CutOffProcedure,
+  NO_LOCAL_LIMITS,
+  type CutOffLimitState,
+} from './index.js';
 
-describe('ocpp16 stub', () => {
-  it('names plan task 4.7', () => {
-    expect(MODULE).toBe('ocpp16');
-    expect(TASK).toBe('4.7');
+function procedure(
+  states: CutOffLimitState[] | 'throw',
+  linkUp = false,
+): {
+  cutOff: CutOffProcedure;
+  scheduler: ManualScheduler;
+} {
+  const scheduler = new ManualScheduler();
+  const cutOff = new CutOffProcedure({
+    limits: {
+      putInForce: () =>
+        states === 'throw'
+          ? Promise.reject(new Error('store down'))
+          : Promise.resolve(states.shift() ?? 'pending'),
+    },
+    linkUp: () => linkUp,
+    scheduler,
+    logger: memoryLogger().logger,
+  });
+  return { cutOff, scheduler };
+}
+
+describe('1.6 cut-off procedure (plan 7.8)', () => {
+  it('closes at once when the LC enforces no limit of its own', async () => {
+    const scheduler = new ManualScheduler();
+    const cutOff = new CutOffProcedure({
+      limits: NO_LOCAL_LIMITS,
+      linkUp: () => false,
+      scheduler,
+      logger: memoryLogger().logger,
+    });
+    let closed = 0;
+    cutOff.memberLost('CS16', () => closed++);
+    await settle();
+    expect(closed).toBe(1);
+    expect(cutOff.refusesReconnect('CS16')).toBe(true);
+    expect(cutOff.memberBack('CS16')).toBe(true);
+    expect(cutOff.refusesReconnect('CS16')).toBe(false);
   });
 
-  it('fails loud on every operation until task 4.7', async () => {
-    const stub = createCutOffProcedure();
-    const calls: [string, () => unknown][] = [
-      ['onCsmsLost', () => stub.onCsmsLost(0)],
-      ['onCsmsBack', () => stub.onCsmsBack(0)],
-      ['refusesReconnect', () => stub.refusesReconnect('CS01')],
-    ];
-    expect(Object.keys(stub).sort()).toEqual(calls.map(([operation]) => operation).sort());
-    for (const [operation, call] of calls) {
-      const outcome = Promise.resolve().then(call);
-      await expect(outcome).rejects.toBeInstanceOf(NotImplementedError);
-      await expect(outcome).rejects.toMatchObject({ module: MODULE, task: TASK });
-      await expect(outcome).rejects.toThrow(`${MODULE}.${operation} is not implemented yet`);
-    }
+  it('keeps checking a pending limit every cycle and closes only once it is in force', async () => {
+    const { cutOff, scheduler } = procedure(['pending', 'pending', 'in_force']);
+    let closed = 0;
+    cutOff.memberLost('CS16', () => closed++);
+    await settle();
+    scheduler.advance(CUT_OFF_RECHECK_MS);
+    await settle();
+    expect(closed).toBe(0);
+    expect(cutOff.refusesReconnect('CS16')).toBe(false);
+    scheduler.advance(CUT_OFF_RECHECK_MS);
+    await settle();
+    expect(closed).toBe(1);
   });
 
-  it('rejects instead of throwing synchronously for async operations', () => {
-    const stub = createCutOffProcedure();
-    const result = stub.onCsmsLost(0);
-    expect(result).toBeInstanceOf(Promise);
-    return expect(result).rejects.toBeInstanceOf(NotImplementedError);
+  it('treats a failed limit send as not in force (fail closed toward I1)', async () => {
+    const { cutOff } = procedure('throw');
+    let closed = 0;
+    cutOff.memberLost('CS16', () => closed++);
+    await settle();
+    expect(closed).toBe(0);
+  });
+
+  it('stops when the CSMS returns before the limit is in force', async () => {
+    const { cutOff, scheduler } = procedure(['pending', 'in_force']);
+    let closed = 0;
+    cutOff.memberLost('CS16', () => closed++);
+    await settle();
+    expect(cutOff.memberBack('CS16')).toBe(false);
+    scheduler.advance(CUT_OFF_RECHECK_MS);
+    await settle();
+    expect(closed).toBe(0);
+  });
+
+  it('refuses no reconnect while the CSMS link is up', async () => {
+    const { cutOff } = procedure(['not_needed'], true);
+    cutOff.memberLost('CS16', () => undefined);
+    await settle();
+    expect(cutOff.refusesReconnect('CS16')).toBe(false);
   });
 });

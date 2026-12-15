@@ -10,14 +10,15 @@ export type ConnectionState = 'pending_csms' | 'bridged' | 'local_only' | 'close
  * The moves a member connection may make:
  * - pending_csms: the station is connecting and the LC opens its CSMS socket (LC.050, LC.082).
  * - bridged: both sockets open, messages relayed (LC.030, LC.040).
- * - local_only: the station stays connected while the CSMS is unreachable (Phase 4, LC.110).
+ * - local_only: the station stays connected while its CSMS socket is away and is answered locally
+ *   (LC.110); its CSMS socket reopens to bridged (LC.093).
  * - closed: the station socket is gone, or was refused.
  */
 const ALLOWED: Record<ConnectionState | 'none', readonly ConnectionState[]> = {
   none: ['pending_csms', 'local_only'],
   pending_csms: ['bridged', 'closed', 'local_only'],
   bridged: ['closed', 'local_only'],
-  local_only: ['pending_csms', 'closed'],
+  local_only: ['pending_csms', 'bridged', 'closed'],
   closed: ['pending_csms', 'local_only'],
 };
 

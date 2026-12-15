@@ -1,0 +1,261 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+// A whole controller in-process between a TLS CSMS stub and TLS test stations, with the WAN cut
+// by refusing and dropping every CSMS connection (plan 10.3, 12, 13): charging records queued and
+// delivered in order after the CSMS returns, also across a controller restart, offline
+// authorization, and the 1.6 cut-off.
+
+import { rmSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import type { WebSocket } from 'ws';
+import { isLcMessageId } from '../../src/lib/ids.js';
+import { CsmsStub, acceptingCsms, waitFor, waitForValue } from '../../src/testing/csms-stub.js';
+import { startTestController, type TestController } from '../../src/testing/controller.js';
+import { createTestPki, type TestPki } from '../../src/testing/pki.js';
+import { connectStation } from '../../src/testing/station.js';
+
+const PASSWORD = 'station-password-1';
+let pki: TestPki;
+let stub: CsmsStub;
+let lc: TestController | undefined;
+let csmsDown = false;
+/** Stub connections before this index belong to earlier tests. */
+let firstConnection = 0;
+
+beforeAll(async () => {
+  pki = createTestPki();
+  stub = new CsmsStub({
+    pki,
+    authorize: (identity, authorization) => {
+      if (csmsDown) return 503;
+      if (identity === 'LC01') return null;
+      const expected = `Basic ${Buffer.from(`${identity}:${PASSWORD}`).toString('base64')}`;
+      return authorization === expected ? null : 401;
+    },
+    answer: (identity, action) => {
+      const own = acceptingCsms('LC01')(identity, action);
+      if (own !== undefined) return own;
+      if (identity === 'LC01') return action === 'SecurityEventNotification' ? {} : undefined;
+      if (action === 'Authorize') return { idTokenInfo: { status: 'Accepted' } };
+      if (action === 'BootNotification') {
+        return { status: 'Accepted', interval: 300, currentTime: new Date().toISOString() };
+      }
+      return {};
+    },
+  });
+  await stub.start();
+});
+
+afterAll(async () => {
+  await stub.stop();
+  rmSync(pki.dir, { recursive: true, force: true });
+});
+
+afterEach(async () => {
+  firstConnection = stub.connections.length;
+  await lc?.stop();
+  lc = undefined;
+  csmsDown = false;
+});
+
+async function start(reuse?: { dir: string; storeKey: Buffer }): Promise<TestController> {
+  lc = await startTestController({
+    pki,
+    csmsUrl: stub.url,
+    members: ['CS01', 'CS16'],
+    ...(reuse === undefined ? {} : { reuse }),
+  });
+  await stub.waitForConnection('LC01');
+  // The CSMS turns the offline functions on (LC.014: none stored means Proxy).
+  await lc.controller.deviceModel.set([
+    {
+      component: { name: 'LocalController' },
+      variable: { name: 'Functions' },
+      attributeValue: 'AuthorizationCache,LocalAuthorizationList',
+    },
+  ]);
+  return lc;
+}
+
+const station = (id: string, protocols = ['ocpp2.1']) =>
+  connectStation({
+    port: lc?.controller.stationPort ?? 0,
+    id,
+    ca: pki.caCert,
+    password: PASSWORD,
+    protocols,
+  });
+
+/** The WAN goes down: the CSMS refuses and every open CSMS socket drops. */
+function cutWan(): void {
+  csmsDown = true;
+  for (const conn of stub.connections) conn.socket.terminate();
+}
+
+/** Sends a call and resolves with the reply frame, or null after `ms`. */
+function call(
+  socket: WebSocket,
+  frames: string[],
+  text: string,
+  ms = 1500,
+): Promise<unknown[] | null> {
+  const id = (JSON.parse(text) as unknown[])[1];
+  socket.send(text);
+  return waitFor(
+    () => frames.some((f) => (JSON.parse(f) as unknown[])[1] === id),
+    `the reply to ${String(id)}`,
+    ms,
+  ).then(
+    () =>
+      JSON.parse(frames.find((f) => (JSON.parse(f) as unknown[])[1] === id) ?? '[]') as unknown[],
+    () => null,
+  );
+}
+
+const TX = [
+  '{"eventType":"Started","timestamp":"2026-12-15T11:00:00.000Z","triggerReason":"Authorized","seqNo":0,"offline":true,"transactionInfo":{"transactionId":"TX1"},"idToken":{"idToken":"04A1","type":"ISO14443"},"evse":{"id":1,"connectorId":1}}',
+  '{"eventType":"Updated","timestamp":"2026-12-15T11:05:00.000Z","triggerReason":"MeterValuePeriodic","seqNo":1,"offline":true,"transactionInfo":{"transactionId":"TX1"},"meterValue":[{"timestamp":"2026-12-15T11:05:00.000Z","sampledValue":[{"value":1500.50}]}]}',
+  '{"eventType":"Ended","timestamp":"2026-12-15T11:10:00.000Z","triggerReason":"StopAuthorized","seqNo":2,"offline":true,"transactionInfo":{"transactionId":"TX1","stoppedReason":"Local"}}',
+];
+
+/** The TransactionEvent payload texts the CSMS stub received from a member, in order. */
+function deliveredTransactions(identity: string): string[] {
+  return stub.connections
+    .slice(firstConnection)
+    .filter((c) => c.identity === identity)
+    .flatMap((c) => c.frames)
+    .filter((f) => f.includes('"TransactionEvent"'))
+    .map((f) => {
+      const id = (JSON.parse(f) as unknown[])[1] as string;
+      expect(isLcMessageId(id)).toBe(true);
+      return f.slice(f.indexOf('"TransactionEvent",') + '"TransactionEvent",'.length, -1);
+    });
+}
+
+describe('WAN cut with a 2.x member (plan 10.3 "CSMS link lost", I6, I7)', () => {
+  it('keeps the station connected, answers it locally, and delivers its records in order byte for byte once the CSMS is back', async () => {
+    await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    const conn = await stub.waitForConnection('CS01');
+    // Online: the CSMS accepts the token; the reply fills the shared cache.
+    expect(
+      await call(
+        cs.socket,
+        cs.frames,
+        '[2,"a0","Authorize",{"idToken":{"idToken":"04A1","type":"ISO14443"}}]',
+      ),
+    ).toEqual([3, 'a0', { idTokenInfo: { status: 'Accepted' } }]);
+    cutWan();
+    await waitFor(
+      () => conn.socket.readyState === conn.socket.CLOSED,
+      'the member CSMS socket to drop',
+    );
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'offline',
+      'the pair to answer locally',
+    );
+    expect(cs.socket.readyState).toBe(cs.socket.OPEN);
+    // I7: the cached token is accepted, an unknown one refused.
+    expect(
+      await call(
+        cs.socket,
+        cs.frames,
+        '[2,"a1","Authorize",{"idToken":{"idToken":"04A1","type":"ISO14443"}}]',
+      ),
+    ).toEqual([3, 'a1', { idTokenInfo: { status: 'Accepted' } }]);
+    expect(
+      await call(
+        cs.socket,
+        cs.frames,
+        '[2,"a2","Authorize",{"idToken":{"idToken":"FFFF","type":"ISO14443"}}]',
+      ),
+    ).toEqual([3, 'a2', { idTokenInfo: { status: 'Unknown' } }]);
+    for (const [i, payload] of TX.entries()) {
+      expect(
+        await call(cs.socket, cs.frames, `[2,"t${String(i)}","TransactionEvent",${payload}]`),
+      ).toEqual([3, `t${String(i)}`, {}]);
+    }
+    // LC.125: MeterValues get no answer while offline.
+    expect(
+      await call(
+        cs.socket,
+        cs.frames,
+        '[2,"mv","MeterValues",{"evseId":1,"meterValue":[{"timestamp":"2026-12-15T11:06:00Z","sampledValue":[{"value":1}]}]}]',
+        300,
+      ),
+    ).toBeNull();
+    expect(await lc?.controller.store.queueDepth()).toBe(3);
+    csmsDown = false;
+    await waitFor(() => deliveredTransactions('CS01').length === 3, 'the queue to drain', 20_000);
+    expect(deliveredTransactions('CS01')).toEqual(TX);
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'online',
+      'the pair to relay again',
+    );
+    expect(await lc?.controller.store.queueDepth()).toBe(0);
+  }, 30_000);
+
+  it('keeps the queue through a controller restart and delivers it once (no lost record)', async () => {
+    const first = await start();
+    const cs = await station('CS01');
+    if (!cs.ok) throw new Error('station did not connect');
+    // Accepted credentials are cached (LC.052), so the station can come back offline (LC.080).
+    await waitForValue(
+      () => first.controller.store.getCredential('CS01'),
+      'the cached credentials',
+    );
+    cutWan();
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'offline',
+      'the pair to answer locally',
+    );
+    expect(await call(cs.socket, cs.frames, `[2,"t0","TransactionEvent",${TX[0] ?? ''}]`)).toEqual([
+      3,
+      't0',
+      {},
+    ]);
+    cs.socket.terminate();
+    await first.stopKeepingStore();
+    lc = undefined;
+    lc = await startTestController({
+      pki,
+      csmsUrl: stub.url,
+      members: ['CS01'],
+      reuse: { dir: first.dir, storeKey: first.storeKey },
+    });
+    // The CSMS is still away: the station connects with its cached password (LC.080).
+    const again = await station('CS01');
+    if (!again.ok) throw new Error('station did not reconnect offline');
+    expect(
+      await call(again.socket, again.frames, `[2,"t1","TransactionEvent",${TX[1] ?? ''}]`),
+    ).toEqual([3, 't1', {}]);
+    csmsDown = false;
+    await waitFor(() => deliveredTransactions('CS01').length === 2, 'the queue to drain', 20_000);
+    expect(deliveredTransactions('CS01')).toEqual([TX[0], TX[1]]);
+  }, 30_000);
+});
+
+describe('WAN cut with a 1.6 member (plan 7.8)', () => {
+  it('closes the 1.6 station, refuses it with 503 until the CSMS is back, then relays it again and asks for its status', async () => {
+    await start();
+    const cs = await station('CS16', ['ocpp1.6']);
+    if (!cs.ok) throw new Error('station did not connect');
+    const closed = new Promise<number>((resolve) => cs.socket.once('close', resolve));
+    cutWan();
+    expect(await closed).toBe(1001);
+    expect(await station('CS16', ['ocpp1.6'])).toMatchObject({ ok: false, status: 503 });
+    csmsDown = false;
+    await waitFor(() => stub.connection('LC01') !== undefined, 'the own connection', 20_000);
+    const back = await station('CS16', ['ocpp1.6']);
+    if (!back.ok) throw new Error('station did not reconnect');
+    await waitFor(() => back.frames.length === 1, 'the status trigger');
+    expect(JSON.parse(back.frames[0] ?? '[]')).toMatchObject([
+      2,
+      expect.any(String),
+      'TriggerMessage',
+      { requestedMessage: 'StatusNotification' },
+    ]);
+  }, 30_000);
+});

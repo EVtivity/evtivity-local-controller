@@ -4,8 +4,10 @@
 import type { WebSocket } from 'ws';
 import { connectCsms, type CsmsAuth, type CsmsConnectResult } from '../csms-link/connect.js';
 import { closeSocket, keepalive } from '../csms-link/keepalive.js';
+import { backoffMs } from '../csms-link/own-connection.js';
 import type { Logger } from '../lib/logger.js';
-import type { Scheduler } from '../lib/scheduler.js';
+import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
+import type { CutOffProcedure } from '../ocpp16/index.js';
 import type { MemberLinkGate } from '../own-handlers/index.js';
 import type { AdmitDecision, AdmitRequest } from '../station-server/index.js';
 import type { ConnectionStates } from './connection-state.js';
@@ -16,13 +18,30 @@ export interface MemberPair {
   stationId: string;
   protocol: string;
   station: WebSocket;
-  csms: WebSocket;
+  /** The CSMS socket at the start; none for a station admitted while the CSMS is away. */
+  csms?: WebSocket;
   /** CSMS frames that arrived before the station socket was upgraded, in order. */
   early: Buffer[];
+  /** False for a station admitted offline without verified credentials (LC.061). */
+  verified?: boolean;
 }
 
 /** Starts the bridge of one pair (Task 2.4). */
 export type SessionFactory = (pair: MemberPair) => BridgeSession;
+
+/** What member admission needs to answer stations while the CSMS is away (Phase 4). */
+export interface OfflineAdmission {
+  /** True when the station has queued messages or unsent statuses to deliver first (LC.200). */
+  owed(stationId: string): Promise<boolean>;
+  /** The password matches the credentials cache (LC.080). */
+  verifyCached(stationId: string, password: string): Promise<boolean>;
+  /** `LocalController.AcceptConnectionWithoutAuthentication` (LC.061, default false). */
+  acceptWithoutAuth(): boolean;
+  /** `Proxy` is the active function: no offline mode (LC.100, LC03). */
+  proxy(): boolean;
+  /** The store is at its quota: no new offline station (F14). */
+  storeFull(): boolean;
+}
 
 export interface MemberConnectionsOptions {
   csmsBaseUrl: string;
@@ -41,6 +60,12 @@ export interface MemberConnectionsOptions {
   credentials?: CredentialsCacheHooks;
   /** The member list (F15), checked again once the CSMS accepted (L4); all admitted when unset. */
   isMember?: (stationId: string) => boolean;
+  /** Offline mode (Phase 4); without it a lost CSMS socket closes the station ([P4] 6.3). */
+  offline?: OfflineAdmission;
+  /** The 1.6 cut-off procedure (plan 7.8). */
+  cutOff?: CutOffProcedure;
+  /** Reconnect jitter; Math.random by default. */
+  random?: () => number;
 }
 
 /** What member admission tells the credentials cache (LC.051, LC.052, LC.055). */
@@ -56,23 +81,47 @@ interface Pending {
   csms: WebSocket | undefined;
 }
 
+/** What a live pair keeps to reopen its CSMS socket (LC.093): in memory only (LC.053). */
 interface Live {
-  pair: MemberPair | undefined;
-  session: BridgeSession | undefined;
-  stop: () => void;
+  pair: MemberPair;
+  session: BridgeSession;
+  auth: CsmsAuth;
+  password: string | undefined;
+  csms: WebSocket | undefined;
+  /** The pair is over (the station left, or the LC closed it). */
+  ended: boolean;
+  retry: TimerHandle | undefined;
+  connecting: boolean;
+  attempt: number;
+  /** Bumped by every reopen attempt and by the end, so a stale attempt is dropped. */
+  generation: number;
+  stopPing: () => void;
 }
 
 /** CSMS frames held for a station whose socket is still upgrading, at most (L3). */
 export const EARLY_BUFFER_MAX_BYTES = 4 * 1024 * 1024;
 
-/** Close code towards a station whose CSMS socket closed while online ([P4] 6.3). */
+/** Close code towards a station whose CSMS socket closed ([P4] 6.3, plan 7.8). */
 export const CSMS_GONE_CLOSE = 1001;
 
+/** True for a connect result that means the CSMS cannot be reached now (LC.060, LC.065). */
+function unreachable(result: CsmsConnectResult): boolean {
+  return (
+    !result.ok &&
+    (result.reason === 'unreachable' ||
+      (result.reason === 'refused' && result.status !== undefined && result.status >= 500))
+  );
+}
+
 /**
- * Member connections (plan 7.2, 7.4 online column): for each admitted station the LC first opens
- * a CSMS socket on the same path with the station's own credentials and the highest common
- * version (LC.020, LC.050), accepts the station only once the CSMS accepted, and closes each side
- * when the other goes (LC.022; while online, the CSMS side closing closes the station, [P4] 6.3).
+ * Member connections (plan 7.2, 7.4, 12): for each admitted station the LC first opens a CSMS
+ * socket on the same path with the station's own credentials and the highest common version
+ * (LC.020, LC.050) and accepts the station once the CSMS accepted. While the CSMS cannot be
+ * reached it admits a 2.x station with cached credentials (LC.080), a certificate (LC.081) or, when
+ * the CSMS allowed it, without (LC.061), and answers it locally; a lost CSMS socket leaves the
+ * station connected (LC.110) and is reopened with the credentials the station presented (LC.065,
+ * LC.093). A 1.6 station follows the cut-off procedure instead (7.8). The station side closing
+ * always closes the CSMS side (LC.022).
  */
 export class MemberConnections implements MemberLinkGate {
   readonly #o: MemberConnectionsOptions;
@@ -88,10 +137,9 @@ export class MemberConnections implements MemberLinkGate {
     this.#blocked = blocked;
   }
 
+  /** Ends every pair, both sockets (LC.015, shutdown). */
   closeAll(reason: string): void {
-    for (const live of [...this.#live.values()]) {
-      if (live.pair !== undefined) closeSocket(live.pair.csms, this.#o.scheduler, 1000, reason);
-    }
+    for (const live of [...this.#live.values()]) this.#end(live, 1000, reason);
     // Admissions still opening end too: their pair never opens (LC.015, L4).
     for (const id of [...this.#pending.keys()]) this.#abort(id, reason);
   }
@@ -100,9 +148,28 @@ export class MemberConnections implements MemberLinkGate {
   disconnect(stationId: string, reason: string): void {
     this.#abort(stationId, reason);
     const live = this.#live.get(stationId);
-    if (live?.pair === undefined) return;
-    closeSocket(live.pair.station, this.#o.scheduler, 1000, reason);
-    closeSocket(live.pair.csms, this.#o.scheduler, 1000, reason);
+    if (live !== undefined) this.#end(live, 1000, reason);
+  }
+
+  /**
+   * Closes the stations answered locally (F14: the store is full), so they queue in their own
+   * memory instead; they get 503 until the CSMS is back or the store has room.
+   */
+  closeLocalOnly(reason: string): void {
+    for (const live of [...this.#live.values()]) {
+      if (live.csms === undefined) this.#end(live, CSMS_GONE_CLOSE, reason);
+    }
+  }
+
+  /** The CSMS link is back (the own connection opened): reopen every lost CSMS socket now. */
+  csmsReachable(): void {
+    for (const live of this.#live.values()) {
+      if (live.ended || live.csms !== undefined || live.connecting) continue;
+      live.retry?.cancel();
+      live.retry = undefined;
+      live.attempt = 0;
+      void this.#reopen(live);
+    }
   }
 
   #abort(stationId: string, reason: string): void {
@@ -151,20 +218,18 @@ export class MemberConnections implements MemberLinkGate {
     const { stationId } = request;
     if (this.#blocked)
       return { accept: false, status: 503, reason: 'CSMS connections blocked (LC.015)' };
+    // 7.8 step 3: a 1.6 station closed by the cut-off stays out while the CSMS link is down.
+    if (this.#o.cutOff?.refusesReconnect(stationId) === true) {
+      return { accept: false, status: 503, reason: 'CSMS unreachable (1.6 cut-off)' };
+    }
     const state = this.#o.states.get(stationId);
     if (state === 'pending_csms')
       return { accept: false, status: 409, reason: 'already connecting' };
     const existing = this.#live.get(stationId);
-    const replaced = existing?.pair !== undefined;
+    const replaced = existing !== undefined;
     if (existing !== undefined) {
       // A station that connects again replaces its old pair (it rebooted or lost the socket).
-      if (existing.pair !== undefined) {
-        closeSocket(existing.pair.station, this.#o.scheduler, 1000, 'replaced by a new connection');
-        closeSocket(existing.pair.csms, this.#o.scheduler, 1000, 'replaced by a new connection');
-      }
-      existing.stop();
-      this.#live.delete(stationId);
-      if (this.#o.states.get(stationId) !== 'closed') this.#o.states.move(stationId, 'closed');
+      this.#end(existing, 1000, 'replaced by a new connection');
     }
     const auth = this.#authFor(request);
     if (auth === null) return { accept: false, status: 401, reason: 'no credentials to relay' };
@@ -184,8 +249,6 @@ export class MemberConnections implements MemberLinkGate {
       handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
     });
     if (!result.ok) {
-      this.#pending.delete(stationId);
-      this.#o.states.move(stationId, 'closed');
       if (result.reason === 'unauthorized' && attempt !== undefined) {
         // LC.051: refused credentials leave the cache too, and stay out (P5).
         this.#o.credentials?.rejected(stationId, attempt).catch((err: unknown) => {
@@ -196,6 +259,12 @@ export class MemberConnections implements MemberLinkGate {
         { stationId, reason: result.reason },
         'CSMS did not open the member connection',
       );
+      if (unreachable(result)) {
+        const local = await this.#admitOffline(request, auth, pending);
+        if (local !== null) return local;
+      }
+      this.#pending.delete(stationId);
+      this.#o.states.move(stationId, 'closed');
       if (result.reason === 'unauthorized') {
         return { accept: false, status: 401, reason: 'CSMS refused the credentials', replaced };
       }
@@ -205,19 +274,13 @@ export class MemberConnections implements MemberLinkGate {
       if (result.reason === 'refused' && (result.status === undefined || result.status < 500)) {
         return { accept: false, status: 400, reason: 'CSMS refused the connection' };
       }
-      // CSMS unreachable or unavailable (5xx) and no cached credentials: LC.060. Offline
-      // admission from the credentials cache arrives with Phase 4 (LC.061 to LC.099).
+      // LC.060: the CSMS cannot be reached and the station cannot be admitted locally.
       return { accept: false, status: 503, reason: 'CSMS unreachable' };
     }
     const csms = result.socket;
     // A protocol error on the CSMS socket closes that socket (and so its pair), never the
     // process (H1). connectCsms's own error listener ends with the handshake.
-    csms.on('error', (err: Error & { code?: string }) => {
-      this.#o.logger.warn(
-        { stationId, code: err.code, message: err.message },
-        'member CSMS websocket error; closing its connection pair',
-      );
-    });
+    this.#onSocketError(stationId, csms);
     pending.csms = csms;
     // LC.015 or a member list change may have landed while the CSMS handshake ran (L4).
     const staleAfterConnect = this.#stale(stationId, pending);
@@ -233,6 +296,8 @@ export class MemberConnections implements MemberLinkGate {
         this.#o.logger.error({ err, stationId }, 'station credentials not cached');
       });
     }
+    // Queued messages of an earlier connection (an outage, an LC restart) go before new ones.
+    const owed = (await this.#o.offline?.owed(stationId).catch(() => true)) ?? false;
     const early: Buffer[] = [];
     let earlyBytes = 0;
     const buffer = (data: Buffer): void => {
@@ -289,7 +354,65 @@ export class MemberConnections implements MemberLinkGate {
           this.#o.states.move(stationId, 'closed');
           return;
         }
-        this.#open({ stationId, protocol: result.protocol, station, csms, early });
+        const live = this.#open(
+          { stationId, protocol: result.protocol, station, csms, early },
+          auth,
+          basic?.password,
+        );
+        if (owed) void live.session.csmsBack(csms);
+        this.#afterCutOff(live);
+      },
+    };
+  }
+
+  /**
+   * Offline admission (LC.060 to LC.064, LC.080 to LC.092): a 2.x station with cached credentials
+   * or a valid certificate is admitted verified; any other only with
+   * `AcceptConnectionWithoutAuthentication`, unverified (Pending, SecurityError). Never a 1.6
+   * station (it uses its own offline mode, 7.8), never in Proxy mode, never with the store full.
+   */
+  async #admitOffline(
+    request: AdmitRequest,
+    auth: CsmsAuth,
+    pending: Pending,
+  ): Promise<AdmitDecision | null> {
+    const offline = this.#o.offline;
+    const protocol = request.protocols[0];
+    if (offline === undefined || protocol === undefined || protocol === 'ocpp1.6') return null;
+    if (offline.proxy() || offline.storeFull()) return null;
+    const { stationId } = request;
+    const basic = request.credentials.basic;
+    let verified = request.credentials.certificate !== undefined; // LC.081
+    if (!verified && basic !== undefined) {
+      verified = await offline.verifyCached(stationId, basic.password).catch(() => false); // LC.080
+    }
+    if (!verified && !offline.acceptWithoutAuth()) return null; // LC.060
+    if (this.#stale(stationId, pending) !== null) return null;
+    this.#o.logger.info({ stationId, verified }, 'station admitted while the CSMS is unreachable');
+    let settled = false;
+    return {
+      accept: true,
+      protocol,
+      onAbandon: () => {
+        if (settled) return;
+        settled = true;
+        this.#pending.delete(stationId);
+        this.#o.states.move(stationId, 'closed');
+      },
+      onOpen: (station) => {
+        if (settled) {
+          closeSocket(station, this.#o.scheduler, 1000, 'admission ended');
+          return;
+        }
+        settled = true;
+        this.#pending.delete(stationId);
+        const stale = this.#stale(stationId, pending);
+        if (stale !== null) {
+          closeSocket(station, this.#o.scheduler, 1000, stale.reason);
+          this.#o.states.move(stationId, 'closed');
+          return;
+        }
+        this.#open({ stationId, protocol, station, early: [], verified }, auth, basic?.password);
       },
     };
   }
@@ -316,38 +439,195 @@ export class MemberConnections implements MemberLinkGate {
     return null;
   }
 
-  #open(pair: MemberPair): void {
-    const { stationId, station, csms } = pair;
-    this.#o.states.move(stationId, 'bridged');
-    const stopPing = [
-      keepalive(station, this.#o.scheduler, this.#o.pingIntervalS() * 1000),
-      keepalive(csms, this.#o.scheduler, this.#o.pingIntervalS() * 1000),
-    ];
+  #onSocketError(stationId: string, socket: WebSocket): void {
+    socket.on('error', (err: Error & { code?: string }) => {
+      this.#o.logger.warn(
+        { stationId, code: err.code, message: err.message },
+        'member CSMS websocket error; closing that socket',
+      );
+    });
+  }
+
+  #open(pair: MemberPair, auth: CsmsAuth, password: string | undefined): Live {
+    const { stationId, station } = pair;
+    this.#o.states.move(stationId, pair.csms === undefined ? 'local_only' : 'bridged');
     const session = this.#o.createSession(pair);
     const live: Live = {
       pair,
       session,
-      stop: () => {
-        session.stop();
-        for (const stop of stopPing) stop();
-      },
+      auth,
+      password,
+      csms: pair.csms,
+      ended: false,
+      retry: undefined,
+      connecting: false,
+      attempt: 0,
+      generation: 0,
+      stopPing: keepalive(station, this.#o.scheduler, this.#o.pingIntervalS() * 1000),
     };
     this.#live.set(stationId, live);
-    const end = (): void => {
-      if (this.#live.get(stationId) !== live) return;
-      this.#live.delete(stationId);
-      live.stop();
-      this.#o.states.move(stationId, 'closed');
-    };
+    if (pair.csms === undefined) this.#scheduleReopen(live);
+    else this.#watchCsms(live, pair.csms);
     // LC.022: the station gone closes its CSMS socket.
     station.once('close', () => {
-      closeSocket(csms, this.#o.scheduler, 1000, 'station connection closed');
-      end();
+      this.#end(live, 1000, 'station connection closed');
     });
-    // Online only (Phase 2): the CSMS socket gone closes the station, which reconnects ([P4] 6.3).
-    csms.once('close', () => {
-      closeSocket(station, this.#o.scheduler, CSMS_GONE_CLOSE, 'CSMS connection closed');
-      end();
+    return live;
+  }
+
+  /** Ends a pair: both sockets close, the reopen stops, the state moves to closed. */
+  #end(live: Live, stationCode: number, reason: string): void {
+    if (live.ended) return;
+    live.ended = true;
+    live.generation++;
+    live.retry?.cancel();
+    live.retry = undefined;
+    live.stopPing();
+    live.session.stop();
+    this.#o.cutOff?.forget(live.pair.stationId);
+    closeSocket(live.pair.station, this.#o.scheduler, stationCode, reason);
+    if (live.csms !== undefined) closeSocket(live.csms, this.#o.scheduler, 1000, reason);
+    live.csms = undefined;
+    if (this.#live.get(live.pair.stationId) === live) {
+      this.#live.delete(live.pair.stationId);
+      if (this.#o.states.get(live.pair.stationId) !== 'closed') {
+        this.#o.states.move(live.pair.stationId, 'closed');
+      }
+    }
+  }
+
+  #watchCsms(live: Live, socket: WebSocket): void {
+    const stopPing = keepalive(socket, this.#o.scheduler, this.#o.pingIntervalS() * 1000);
+    socket.once('close', () => {
+      stopPing();
+      this.#csmsGone(live, socket);
     });
+  }
+
+  /** The pair's CSMS socket closed (plan 10.3, "CSMS link lost"). */
+  #csmsGone(live: Live, socket: WebSocket): void {
+    if (live.ended || live.csms !== socket) return;
+    live.csms = undefined;
+    const { stationId, protocol, station } = live.pair;
+    const offline = this.#o.offline;
+    if (offline === undefined || offline.proxy()) {
+      // [P4] 6.3 and LC.100: without offline answers the station is closed and reconnects.
+      this.#end(live, CSMS_GONE_CLOSE, 'CSMS connection closed');
+      return;
+    }
+    live.session.csmsLost();
+    this.#o.states.move(stationId, 'local_only');
+    if (protocol === 'ocpp1.6') {
+      // 7.8: closed once its cut-off limit is in force; until then answered as in step 4.
+      const cutOff = this.#o.cutOff;
+      if (cutOff === undefined) {
+        this.#end(live, CSMS_GONE_CLOSE, 'CSMS unreachable');
+        return;
+      }
+      cutOff.memberLost(stationId, () => {
+        this.#end(live, CSMS_GONE_CLOSE, 'CSMS unreachable');
+      });
+    }
+    this.#o.logger.info({ stationId }, 'member CSMS socket lost; station answered locally');
+    if (station.readyState === station.OPEN) this.#scheduleReopen(live);
+  }
+
+  #scheduleReopen(live: Live): void {
+    if (live.ended || live.retry !== undefined || live.connecting) return;
+    const wait = backoffMs(live.attempt++, this.#o.random ?? Math.random);
+    live.retry = this.#o.scheduler.after(wait, () => {
+      live.retry = undefined;
+      void this.#reopen(live);
+    });
+  }
+
+  /** LC.065, LC.093: reopen the CSMS socket with the credentials the station presented. */
+  async #reopen(live: Live): Promise<void> {
+    if (live.ended || live.connecting || live.csms !== undefined) return;
+    if (this.#blocked) {
+      this.#scheduleReopen(live);
+      return;
+    }
+    const { stationId, protocol } = live.pair;
+    live.connecting = true;
+    const generation = ++live.generation;
+    const attempt = live.password === undefined ? undefined : this.#o.credentials?.newAttempt();
+    const connect = this.#o.connect ?? connectCsms;
+    const result = await connect({
+      baseUrl: this.#o.csmsBaseUrl,
+      identity: stationId,
+      protocols: [protocol as 'ocpp2.1' | 'ocpp2.0.1' | 'ocpp1.6'],
+      ca: this.#o.csmsCa,
+      auth: live.auth,
+      handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
+    });
+    live.connecting = false;
+    if (this.#superseded(live, generation)) {
+      if (result.ok) closeSocket(result.socket, this.#o.scheduler, 1000, 'pair ended');
+      return;
+    }
+    if (!result.ok) {
+      if (unreachable(result)) {
+        this.#scheduleReopen(live);
+        return;
+      }
+      if (result.reason === 'unauthorized' && attempt !== undefined) {
+        // LC.070, LC.094: the CSMS refused the station: close it and drop its cached credentials.
+        await this.#o.credentials?.rejected(stationId, attempt).catch((err: unknown) => {
+          this.#o.logger.error({ err, stationId }, 'cached credentials not removed');
+        });
+      }
+      this.#o.logger.info(
+        { stationId, reason: result.reason },
+        'CSMS refused the reopened member connection; station closed',
+      );
+      this.#end(live, 1000, 'CSMS refused the connection');
+      return;
+    }
+    const socket = result.socket;
+    this.#onSocketError(stationId, socket);
+    if (this.#o.isMember !== undefined && !this.#o.isMember(stationId)) {
+      closeSocket(socket, this.#o.scheduler, 1000, 'no longer a member');
+      this.#end(live, 1000, 'no longer a member');
+      return;
+    }
+    if (this.#isBlocked()) {
+      closeSocket(socket, this.#o.scheduler, 1000, 'CSMS connections blocked (LC.015)');
+      this.#scheduleReopen(live);
+      return;
+    }
+    live.attempt = 0;
+    if (live.password !== undefined && attempt !== undefined) {
+      // LC.066: the credentials the CSMS accepted now go into the cache (refreshed when cached).
+      this.#o.credentials?.accepted(stationId, live.password, attempt).catch((err: unknown) => {
+        this.#o.logger.error({ err, stationId }, 'station credentials not cached');
+      });
+    }
+    live.csms = socket;
+    this.#watchCsms(live, socket);
+    this.#o.states.move(stationId, 'bridged');
+    this.#o.logger.info({ stationId }, 'member CSMS socket reopened; delivering what is owed');
+    void live.session.csmsBack(socket);
+    this.#afterCutOff(live);
+  }
+
+  /** The pair ended, or a newer reopen attempt started, while this one awaited the CSMS. */
+  #superseded(live: Live, generation: number): boolean {
+    return live.ended || generation !== live.generation;
+  }
+
+  /** LC.015 may block the member connections while a reopen awaits the CSMS. */
+  #isBlocked(): boolean {
+    return this.#blocked;
+  }
+
+  /** A 1.6 station relayed again after the cut-off closed it: ask for its status (7.8). */
+  #afterCutOff(live: Live): void {
+    if (this.#o.cutOff?.memberBack(live.pair.stationId) !== true) return;
+    live.session
+      .callStation('TriggerMessage', { requestedMessage: 'StatusNotification' })
+      .catch((err: unknown) => {
+        this.#o.logger.warn({ err, stationId: live.pair.stationId }, 'status trigger failed');
+      });
   }
 }

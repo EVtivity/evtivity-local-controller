@@ -331,6 +331,28 @@ const RAW: RawDef[] = [
     maxLimit: 600,
     value: stored(() => '30'),
   },
+  // E13 retries of queued TransactionEvents after the CSMS returns (LC.220).
+  {
+    component: 'OCPPCommCtrlr',
+    variable: 'MessageAttempts',
+    variableInstance: 'TransactionEvent',
+    dataType: 'integer',
+    mutability: 'ReadWrite',
+    minLimit: 1,
+    maxLimit: 100,
+    value: stored(() => '3'),
+  },
+  {
+    component: 'OCPPCommCtrlr',
+    variable: 'MessageAttemptInterval',
+    variableInstance: 'TransactionEvent',
+    dataType: 'integer',
+    mutability: 'ReadWrite',
+    unit: 's',
+    minLimit: 1,
+    maxLimit: 3_600,
+    value: stored(() => '60'),
+  },
   {
     component: 'OCPPCommCtrlr',
     variable: 'WebSocketPingInterval',

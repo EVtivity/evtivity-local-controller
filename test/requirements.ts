@@ -42,6 +42,31 @@ export const REQUIRED_IDS: readonly string[] = [
   // Task 2.6: profile 3.
   'LC.081',
   'LC.082',
+  // Phase 4: offline and reconnect.
+  'LC.061',
+  'LC.063',
+  'LC.066',
+  'LC.080',
+  'LC.090',
+  'LC.093',
+  'LC.094',
+  'LC.095',
+  'LC.097',
+  'LC.100',
+  'LC.110',
+  'LC.120',
+  'LC.121',
+  'LC.122',
+  'LC.124',
+  'LC.125',
+  'LC.130',
+  'LC.140',
+  'LC.150',
+  'LC.200',
+  'LC.220',
+  'LC.230',
+  'LC02.FR.120',
+  'LC02.FR.130',
 ];
 
 /** A test name that starts with a requirement id, such as `LC.121 answers {} and queues`. */

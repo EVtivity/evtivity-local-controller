@@ -16,12 +16,14 @@ let model: DeviceModel;
 let flow: OwnBootFlow;
 let handlers: ReturnType<typeof createOwnHandlers>;
 let bootStatus: 'Pending' | 'Accepted';
+let list: { version: number; entries: Map<string, string>; cacheCleared: number };
 
 beforeEach(async () => {
   scheduler = new ManualScheduler(Date.parse('2026-12-12T10:00:00.000Z'));
   calls = [];
   resets = [];
   bootStatus = 'Pending';
+  list = { version: 0, entries: new Map(), cacheCleared: 0 };
   const link: OwnLink = {
     call(action, payload) {
       calls.push({ action, payload });
@@ -56,6 +58,79 @@ beforeEach(async () => {
     onReset: (t) => resets.push(t),
     onDataTransfer: () => Promise.resolve({ status: 'UnknownVendorId' }),
     onCertificateSigned: () => Promise.resolve({ status: 'Rejected', reason: 'no open request' }),
+    authData: {
+      listVersion: () => Promise.resolve(list.version),
+      writeList: (mode, version, entries) => {
+        if (mode === 'Full') list.entries.clear();
+        for (const e of entries) {
+          if (e.idTokenInfo === null) list.entries.delete(e.idToken);
+          else list.entries.set(e.idToken, e.idTokenInfo);
+        }
+        list.version = version;
+        return Promise.resolve();
+      },
+      clearCache: () => {
+        list.cacheCleared++;
+        return Promise.resolve();
+      },
+    },
+  });
+});
+
+describe('local authorization list on the own connection (LC02.FR.130)', () => {
+  const token = (id: string): { idToken: string; type: string } => ({
+    idToken: id,
+    type: 'ISO14443',
+  });
+
+  it('LC02.FR.130 stores a Full list, applies a Differential one and reports its version', async () => {
+    await model.set([
+      {
+        component: { name: 'LocalController' },
+        variable: { name: 'Functions' },
+        attributeValue: 'LocalAuthorizationList,AuthorizationCache',
+      },
+    ]);
+    expect(
+      await handlers.handle('SendLocalList', {
+        versionNumber: 3,
+        updateType: 'Full',
+        localAuthorizationList: [
+          { idToken: token('A'), idTokenInfo: { status: 'Accepted' } },
+          { idToken: token('B'), idTokenInfo: { status: 'Blocked' } },
+        ],
+      }),
+    ).toEqual({ payload: { status: 'Accepted' } });
+    expect(
+      await handlers.handle('SendLocalList', {
+        versionNumber: 4,
+        updateType: 'Differential',
+        localAuthorizationList: [{ idToken: token('A') }],
+      }),
+    ).toEqual({ payload: { status: 'Accepted' } });
+    expect([...list.entries.keys()]).toEqual(['ISO14443:B']);
+    expect(await handlers.handle('GetLocalListVersion', {})).toEqual({
+      payload: { versionNumber: 4 },
+    });
+    // D01.FR.19: a Differential update at or below the current version is refused.
+    expect(
+      await handlers.handle('SendLocalList', { versionNumber: 4, updateType: 'Differential' }),
+    ).toEqual({ payload: { status: 'VersionMismatch' } });
+    expect(await handlers.handle('ClearCache', {})).toEqual({ payload: { status: 'Accepted' } });
+    expect(list.cacheCleared).toBe(1);
+  });
+
+  it('refuses the list while LocalAuthorizationList is off and reports version 0 (D02.FR.03)', async () => {
+    list.version = 7;
+    expect(
+      await handlers.handle('SendLocalList', { versionNumber: 8, updateType: 'Full' }),
+    ).toEqual({ payload: { status: 'Failed' } });
+    expect(await handlers.handle('GetLocalListVersion', {})).toEqual({
+      payload: { versionNumber: 0 },
+    });
+    // C11.FR.04: the cache is off, so ClearCache is Rejected.
+    expect(await handlers.handle('ClearCache', {})).toEqual({ payload: { status: 'Rejected' } });
+    expect(list.version).toBe(7);
   });
 });
 
@@ -108,7 +183,13 @@ describe('own connection handlers (plan 7.3)', () => {
     expect(await handlers.handle('GetVariables', { getVariableData: 'x' })).toMatchObject({
       error: { code: 'FormatViolation' },
     });
-    expect(await handlers.handle('ClearCache', {})).toMatchObject({
+    expect(
+      await handlers.handle('GetLog', {
+        logType: 'DiagnosticsLog',
+        requestId: 1,
+        log: { remoteLocation: 'https://x' },
+      }),
+    ).toMatchObject({
       error: { code: 'NotSupported' },
     });
     expect(await handlers.handle('FlyToTheMoon', {})).toMatchObject({

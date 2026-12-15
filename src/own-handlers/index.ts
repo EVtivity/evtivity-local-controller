@@ -9,6 +9,7 @@ import {
   type GetBaseReportRequest,
   type GetVariablesRequest,
   type ResetRequest,
+  type SendLocalListRequest,
   type SetVariablesRequest,
   type TriggerMessageRequest,
 } from '@evtivity/ocpp-protocol';
@@ -20,6 +21,7 @@ import type { OwnBootFlow, OwnLink } from './boot.js';
 
 export * from './boot.js';
 export * from './lc-certificate.js';
+export * from './security-events.js';
 
 /** The answer to one CSMS call: a CALLRESULT payload or a CALLERROR. */
 export type HandlerResult =
@@ -46,6 +48,20 @@ export interface OwnHandlersOptions {
   onCertificateSigned: (
     request: CertificateSignedRequest,
   ) => Promise<{ status: 'Accepted' | 'Rejected'; reason?: string }>;
+  /** The LC's local authorization list and cache (LC02, plan 8.6). */
+  authData: LocalAuthData;
+}
+
+/** The stored local list and authorization cache, as the own handlers change them. */
+export interface LocalAuthData {
+  /** The local list version; 0 when none was ever sent (D02.FR.02). */
+  listVersion(): Promise<number>;
+  writeList(
+    mode: 'Full' | 'Differential',
+    version: number,
+    entries: { idToken: string; idTokenInfo: string | null }[],
+  ): Promise<void>;
+  clearCache(): Promise<void>;
 }
 
 /** CSMS calls handled on the LC's own connection in this build. */
@@ -57,6 +73,9 @@ export const HANDLED_ACTIONS = [
   'TriggerMessage',
   'DataTransfer',
   'CertificateSigned',
+  'SendLocalList',
+  'GetLocalListVersion',
+  'ClearCache',
 ] as const;
 
 type Registry = Record<
@@ -128,6 +147,52 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
             ? { status: result.status }
             : { status: result.status, statusInfo: { reasonCode: result.reason.slice(0, 20) } },
       };
+    },
+    // LC02.FR.130, D01: the cluster's local list. Refused (Failed) while LocalAuthorizationList
+    // is not an active function, as GetLocalListVersion then reports no list (D02.FR.03).
+    SendLocalList: async (req: SendLocalListRequest) => {
+      if (!o.deviceModel.hasFunction('LocalAuthorizationList')) {
+        return { payload: { status: 'Failed' } };
+      }
+      const current = await o.authData.listVersion();
+      if (req.updateType === 'Differential' && req.versionNumber <= current) {
+        return { payload: { status: 'VersionMismatch' } }; // D01.FR.19
+      }
+      const keys = new Set<string>();
+      const entries: { idToken: string; idTokenInfo: string | null }[] = [];
+      for (const item of req.localAuthorizationList ?? []) {
+        const key = `${item.idToken.type}:${item.idToken.idToken}`;
+        if (keys.has(key)) return { payload: { status: 'Failed' } }; // D01.FR.06
+        keys.add(key);
+        entries.push({
+          idToken: key,
+          idTokenInfo: item.idTokenInfo === undefined ? null : JSON.stringify(item.idTokenInfo),
+        });
+      }
+      // A Full list without entries empties the list (D01.FR.04); a Differential one changes
+      // only the version (D01.FR.05).
+      await o.authData.writeList(req.updateType, req.versionNumber, entries);
+      return { payload: { status: 'Accepted' } };
+    },
+    GetLocalListVersion: async () => ({
+      payload: {
+        versionNumber: o.deviceModel.hasFunction('LocalAuthorizationList')
+          ? await o.authData.listVersion()
+          : 0,
+      },
+    }),
+    // C11.FR.03, C11.FR.04: Rejected while the cache is off or cannot be cleared.
+    ClearCache: async () => {
+      if (!o.deviceModel.hasFunction('AuthorizationCache')) {
+        return { payload: { status: 'Rejected' } };
+      }
+      try {
+        await o.authData.clearCache();
+        return { payload: { status: 'Accepted' } };
+      } catch (err) {
+        o.logger.error({ err }, 'authorization cache not cleared');
+        return { payload: { status: 'Rejected' } };
+      }
     },
     TriggerMessage: (req: TriggerMessageRequest) => {
       if (req.evse !== undefined) return Promise.resolve({ payload: { status: 'Rejected' } });
