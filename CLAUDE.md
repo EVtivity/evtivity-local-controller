@@ -19,6 +19,8 @@ npm test              # vitest run (unit tests, source guards, the requirement l
 npm run test:integration -- test/integration/<file>.test.ts  # one integration file
 npm run test:integration -- test/integration/csms.test.ts  # against the real CSMS: CSMS_DIR, migrated CSMS integration database
 npx tsx test/mutation/offline.ts      # mutation check of the Phase 4 safety tests
+npx tsx test/mutation/zone.ts         # mutation check of the Phase 5 safety tests
+npx tsx test/mutation/firmware.ts     # mutation check of the Phase 6 safety tests
 npm run test:load     # store load test (Task 2.9), run in the image: docker build --target loadtest
 npm run test:scripts  # shell tests of scripts/ and the updater skeleton
 npm run check:node-image  # base image rule
@@ -39,9 +41,9 @@ Keep output small: `NO_COLOR=1 FORCE_COLOR=0`, `--silent=passed-only` for Vitest
 ## Layout
 
 - `src/main.ts`: bootstrap file, startup line, wiring.
-- `src/<module>/`: one folder per module of plan 7.3 (`station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`), plus `ocpp16/` (7.8) and `lib/` (clock, `lc-` ids, logger, bootstrap). Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError` naming its plan task.
+- `src/<module>/`: one folder per module of plan 7.3 (`station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`), plus `ocpp16/` (7.8), `zone/` (Phase 5), `firmware/` (Phase 6: updates, resets, published files) and `lib/` (clock, `lc-` ids, logger, bootstrap). Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError` naming its plan task.
 - `test/`: integration, load and property tests, fixtures, the requirement list check (`requirements.ts`). `test/guards/`: the one-copy guard of the load rules (I2) and the state model guard (10.2).
-- `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host updater service, F2).
+- `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host updater service and its systemd units, F2, docs/decisions.md LCD-62).
 - `scripts/`: `release.sh` and `release-version.sh` (refuse to run until a release is planned), `generate-changelog.sh`, `check-node-image.sh`, `check-commit-msg.sh`, `smoke.sh`, with their tests.
 - `docs/operators/`: what ships with the source for operators.
 
