@@ -61,7 +61,12 @@ export interface StatusRow {
   stationId: string;
   evseId: number;
   connectorId: number;
+  /** `StatusNotification` or `NotifyEvent` (AvailabilityState, LC.120). */
+  action: string;
+  /** The station's payload text, as received. */
   payload: string;
+  /** True once the CSMS has this status (relayed, or delivered after an outage). */
+  sent: boolean;
   updatedAt: number;
 }
 
@@ -206,6 +211,8 @@ export class StoreCore {
       throw error;
     }
   }
+
+  #lastStatusAt = 0;
 
   #now(): number {
     return this.#scheduler.now();
@@ -436,35 +443,73 @@ export class StoreCore {
 
   // Latest status per EVSE and connector (LC.120): NORMAL.
 
-  putStatus(row: Omit<StatusRow, 'updatedAt'>): Promise<void> {
-    const now = this.#now();
+  putStatus(row: Omit<StatusRow, 'updatedAt'>): Promise<number> {
+    // Strictly increasing, so markStatusSent never marks a newer status of the same EVSE.
+    const now = Math.max(this.#now(), this.#lastStatusAt + 1);
+    this.#lastStatusAt = now;
     return this.#normalCommit.submit((db) => {
       db.prepare(
-        'INSERT INTO latest_status (station_id, evse_id, connector_id, payload, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (station_id, evse_id, connector_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at',
-      ).run(row.stationId, row.evseId, row.connectorId, row.payload, now);
+        'INSERT INTO latest_status (station_id, evse_id, connector_id, action, payload, sent, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (station_id, evse_id, connector_id) DO UPDATE SET action = excluded.action, payload = excluded.payload, sent = excluded.sent, updated_at = excluded.updated_at',
+      ).run(
+        row.stationId,
+        row.evseId,
+        row.connectorId,
+        row.action,
+        row.payload,
+        row.sent ? 1 : 0,
+        now,
+      );
+      return now;
     });
   }
 
-  listStatus(stationId: string): StatusRow[] {
+  /** The latest status rows of a station; only the unsent ones with `unsentOnly`. */
+  listStatus(stationId: string, unsentOnly = false): StatusRow[] {
     return (
       this.#normal
         .prepare(
-          'SELECT station_id, evse_id, connector_id, payload, updated_at FROM latest_status WHERE station_id = ? ORDER BY evse_id, connector_id',
+          `SELECT station_id, evse_id, connector_id, action, payload, sent, updated_at FROM latest_status WHERE station_id = ?${unsentOnly ? ' AND sent = 0' : ''} ORDER BY evse_id, connector_id`,
         )
         .all(stationId) as {
         station_id: string;
         evse_id: number;
         connector_id: number;
+        action: string;
         payload: string;
+        sent: number;
         updated_at: number;
       }[]
     ).map((r) => ({
       stationId: r.station_id,
       evseId: r.evse_id,
       connectorId: r.connector_id,
+      action: r.action,
       payload: r.payload,
+      sent: r.sent === 1,
       updatedAt: r.updated_at,
     }));
+  }
+
+  /** Marks a status delivered, unless a newer one replaced it meanwhile (LC.120). */
+  markStatusSent(
+    stationId: string,
+    evseId: number,
+    connectorId: number,
+    updatedAt: number,
+  ): Promise<void> {
+    return this.#normalCommit.submit((db) => {
+      db.prepare(
+        'UPDATE latest_status SET sent = 1 WHERE station_id = ? AND evse_id = ? AND connector_id = ? AND updated_at = ?',
+      ).run(stationId, evseId, connectorId, updatedAt);
+    });
+  }
+
+  /** Bytes the store file uses (pages in use times the page size), for StoreQuotaMB (7.9). */
+  sizeBytes(): number {
+    const pages = this.#full.pragma('page_count', { simple: true }) as number;
+    const free = this.#full.pragma('freelist_count', { simple: true }) as number;
+    const size = this.#full.pragma('page_size', { simple: true }) as number;
+    return (pages - free) * size;
   }
 
   // Latest reading per EVSE (7.9): NORMAL, overwritten.

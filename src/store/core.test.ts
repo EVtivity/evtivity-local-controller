@@ -232,7 +232,14 @@ describe('group commit on the FULL connection (plan 7.9)', () => {
 
   it('batches NORMAL writes once per second', async () => {
     const core = openCore();
-    const write = core.putStatus({ stationId: 'CS01', evseId: 1, connectorId: 1, payload: '{}' });
+    const write = core.putStatus({
+      stationId: 'CS01',
+      evseId: 1,
+      connectorId: 1,
+      action: 'StatusNotification',
+      payload: '{}',
+      sent: false,
+    });
     scheduler.advance(999);
     await settle();
     expect(core.listStatus('CS01')).toEqual([]);
@@ -325,6 +332,45 @@ describe('store tables', () => {
     expect(tables).not.toContain('intercepted_profiles');
     expect(tables).toContain('connections');
     db.close();
+  });
+
+  it('schema v4 keeps the stored statuses, marked as delivered (LC.120)', () => {
+    const db = new Database(':memory:');
+    for (const migration of MIGRATIONS.slice(0, 3)) {
+      for (const statement of migration.statements) db.exec(statement);
+    }
+    db.pragma('user_version = 3');
+    db.prepare(
+      "INSERT INTO latest_status (station_id, evse_id, connector_id, payload, updated_at) VALUES ('CS01', 1, 1, '{}', 5)",
+    ).run();
+    expect(migrate(db)).toBe(SCHEMA_VERSION);
+    expect(db.prepare('SELECT action, sent FROM latest_status').get()).toEqual({
+      action: 'StatusNotification',
+      sent: 1,
+    });
+    db.close();
+  });
+
+  it('latest status: unsent rows and a delivery mark that never covers a newer status (LC.120)', async () => {
+    const core = openCore();
+    const row = {
+      stationId: 'CS01',
+      evseId: 1,
+      connectorId: 1,
+      action: 'StatusNotification',
+      payload: '{"a":1}',
+      sent: false,
+    };
+    const first = await commit(core, core.putStatus(row));
+    const second = await commit(core, core.putStatus({ ...row, payload: '{"a":2}' }));
+    expect(second).toBeGreaterThan(first);
+    expect(core.listStatus('CS01', true).map((r) => r.payload)).toEqual(['{"a":2}']);
+    await commit(core, core.markStatusSent('CS01', 1, 1, first));
+    expect(core.listStatus('CS01', true)).toHaveLength(1);
+    await commit(core, core.markStatusSent('CS01', 1, 1, second));
+    expect(core.listStatus('CS01', true)).toEqual([]);
+    expect(core.listStatus('CS01')).toHaveLength(1);
+    expect(core.sizeBytes()).toBeGreaterThan(0);
   });
 
   it('offline queue: attempts and delete', async () => {

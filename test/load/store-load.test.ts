@@ -240,7 +240,9 @@ describe('store load at the design target (plan 7.9, F13)', () => {
             stationId: `CS${String(tick % EVSES)}`,
             evseId: 1,
             connectorId: 1,
+            action: 'StatusNotification',
             payload: '{"connectorStatus":"Occupied"}',
+            sent: false,
           }),
         );
       }

@@ -29,6 +29,8 @@ export const STORE_METHODS = [
   'queueDepth',
   'putStatus',
   'listStatus',
+  'markStatusSent',
+  'sizeBytes',
   'putReading',
   'listReadings',
   'appendAllocationLog',

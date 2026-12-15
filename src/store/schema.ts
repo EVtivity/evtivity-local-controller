@@ -129,6 +129,31 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 3,
     statements: [`DROP TABLE IF EXISTS intercepted_profiles`],
   },
+  {
+    // v4 (Phase 4, LC.120, LC.150): the latest status per EVSE and connector keeps the action it
+    // came with (StatusNotification or a NotifyEvent with AvailabilityState) and whether the CSMS
+    // has it, so the LC forwards only what it kept while the CSMS was away, or every status after
+    // an outage longer than OfflineThreshold.
+    version: 4,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS latest_status_v4 (
+        station_id TEXT NOT NULL,
+        evse_id INTEGER NOT NULL,
+        connector_id INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        sent INTEGER NOT NULL CHECK (sent IN (0, 1)),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (station_id, evse_id, connector_id)
+      ) WITHOUT ROWID`,
+      `INSERT OR IGNORE INTO latest_status_v4
+        (station_id, evse_id, connector_id, action, payload, sent, updated_at)
+        SELECT station_id, evse_id, connector_id, 'StatusNotification', payload, 1, updated_at
+        FROM latest_status`,
+      `DROP TABLE IF EXISTS latest_status`,
+      `ALTER TABLE latest_status_v4 RENAME TO latest_status`,
+    ],
+  },
 ];
 
 /** The schema version the newest migration produces. */
