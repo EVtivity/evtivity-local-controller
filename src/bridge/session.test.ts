@@ -286,6 +286,52 @@ describe('CSMS charging limits for members pass through unchanged (LCD-39)', () 
   });
 });
 
+describe('U4 member firmware updates and resets pass through unchanged (safety spec 10.7)', () => {
+  const CALLS_21 = [
+    '[2,"f-1","UpdateFirmware",{"requestId":3,"firmware":{"location":"https://lc01.site.example:8443/firmware/0123456789abcdef0123456789abcdef/fw.bin","retrieveDateTime":"2026-12-15T10:00:00Z","signingCertificate":"-----BEGIN CERTIFICATE-----\\nAA==\\n-----END CERTIFICATE-----","signature":"c2ln"}, "retries": 2}]',
+    '[2, "f-2", "Reset", {"type": "Immediate"}]',
+    '[2,"f-3","Reset",{"type":"OnIdle","evseId":1}]',
+    '[2,"f-4","PublishFirmware",{"location":"https://v.example/fw.bin","checksum":"0123456789abcdef0123456789abcdef","requestId":4}]',
+  ];
+  const UP_21 = [
+    '[2,"s-1","FirmwareStatusNotification",{"status":"Downloading","requestId":3}]',
+    '[2, "s-2", "FirmwareStatusNotification", {"status": "Installing", "requestId": 3}]',
+    '[2,"s-3","SecurityEventNotification",{"type":"FirmwareUpdated","timestamp":"2026-12-15T10:05:00Z"}]',
+  ];
+
+  it.each([
+    { active: [] as LcFunction[] },
+    { active: ['LocalLoadBalancing', 'AuthorizationCache'] as LcFunction[] },
+  ])(
+    'relays UpdateFirmware and Reset to a 2.1 member and its firmware statuses back, byte for byte, with functions $active',
+    ({ active }) => {
+      functions = active;
+      bridge();
+      for (const f of CALLS_21) csms.receive(f);
+      expect(station.sent).toEqual(CALLS_21);
+      for (const f of UP_21) station.receive(f);
+      expect(csms.sent).toEqual(UP_21);
+    },
+  );
+
+  it('relays 1.6 UpdateFirmware, SignedUpdateFirmware and Reset and the 1.6 statuses byte for byte', () => {
+    bridge('ocpp1.6');
+    const down = [
+      '[2,"f-1","UpdateFirmware",{"location":"https://v.example/fw.bin","retrieveDate":"2026-12-15T10:00:00Z"}]',
+      '[2,"f-2","SignedUpdateFirmware",{"requestId":5,"firmware":{"location":"https://v.example/fw.bin","retrieveDateTime":"2026-12-15T10:00:00Z","signingCertificate":"x","signature":"y"}}]',
+      '[2, "f-3", "Reset", {"type": "Hard"}]',
+    ];
+    for (const f of down) csms.receive(f);
+    expect(station.sent).toEqual(down);
+    const up = [
+      '[2,"s-1","FirmwareStatusNotification",{"status":"Installing"}]',
+      '[2,"s-2","SignedFirmwareStatusNotification",{"status":"Installed","requestId":5}]',
+    ];
+    for (const f of up) station.receive(f);
+    expect(csms.sent).toEqual(up);
+  });
+});
+
 describe('the shared authorization cache (LC02, C12)', () => {
   it('stores the idTokenInfo of Authorize and TransactionEvent replies while AuthorizationCache is on', async () => {
     bridge();
@@ -426,5 +472,40 @@ describe('zone state reads (plan Phase 5)', () => {
       '[3,"s-1",{"transactionId":7,"idTagInfo":{"status":"Accepted"}}]',
     ]);
     expect(seen).toEqual(['StartTransaction', 'StartTransaction:7']);
+  });
+
+  it('U2 in Proxy mode still reads station calls and the 1.6 start reply, and forwards the bytes unchanged', () => {
+    functions = ['Proxy'];
+    const pair: MemberPair = {
+      stationId: 'CS01',
+      protocol: 'ocpp1.6',
+      station: station as unknown as WebSocket,
+      csms: csms as unknown as WebSocket,
+      early: [],
+    };
+    const seen: string[] = [];
+    createBridgeSession(pair, {
+      functions: () => functions,
+      store,
+      scheduler,
+      logger: memoryLogger().logger,
+      messageTimeoutS: () => 30,
+      observe: {
+        call: (_id, action) => seen.push(action),
+        result: (_id, action, _req, response) =>
+          seen.push(`${action}:${String(response['transactionId'])}`),
+      },
+    });
+    const start =
+      '[2, "s-1", "StartTransaction", {"connectorId":1,"idTag":"A","meterStart":0,"timestamp":"2026-12-15T00:00:00Z"}]';
+    const status =
+      '[2,"s-2","StatusNotification",{"connectorId":1,"errorCode":"NoError","status":"Charging"}]';
+    station.receive(start);
+    station.receive(status);
+    expect(csms.sent).toEqual([start, status]);
+    const reply = '[3,"s-1",{"transactionId":7,"idTagInfo":{"status":"Accepted"}}]';
+    csms.receive(reply);
+    expect(station.sent).toEqual([reply]);
+    expect(seen).toEqual(['StartTransaction', 'StatusNotification', 'StartTransaction:7']);
   });
 });

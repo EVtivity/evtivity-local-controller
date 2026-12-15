@@ -82,6 +82,23 @@ export const bootstrapSchema = z.strictObject({
   keys: keyStore,
   /** Port of the loopback-only health endpoint (`GET /healthz`, plan Task 2.8). */
   healthPort: z.int().min(1).max(65535).default(8081),
+  /**
+   * Published firmware files (L03, plan Task 6.1); default `firmware` next to the store file.
+   */
+  firmwareDir: z.string().min(1).optional(),
+  /**
+   * The LC's own updates (plan Task 6.2, F2): the spool folder shared with the host updater and
+   * the image repository updates must name (F5). Without it every UpdateFirmware is Rejected.
+   */
+  updates: z
+    .strictObject({
+      spoolDir: z.string().min(1),
+      imageRepository: z
+        .string()
+        .regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)+$/, 'must be an image repository')
+        .default('ghcr.io/evtivity/evtivity-local-controller'),
+    })
+    .optional(),
 });
 
 export type Bootstrap = z.infer<typeof bootstrapSchema>;
@@ -147,6 +164,17 @@ export async function loadBootstrap(path: string): Promise<Bootstrap> {
         : { clientCaFile: toAbsolute(parsed.data.stationTls.clientCaFile) }),
     },
     storeFile: toAbsolute(parsed.data.storeFile),
+    firmwareDir: toAbsolute(
+      parsed.data.firmwareDir ?? resolve(dirname(toAbsolute(parsed.data.storeFile)), 'firmware'),
+    ),
+    ...(parsed.data.updates === undefined
+      ? {}
+      : {
+          updates: {
+            ...parsed.data.updates,
+            spoolDir: toAbsolute(parsed.data.updates.spoolDir),
+          },
+        }),
     keys:
       parsed.data.keys.provider === 'file'
         ? {

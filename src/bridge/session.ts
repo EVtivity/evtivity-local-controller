@@ -298,6 +298,8 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
   };
   const proxy = (): boolean => deps.functions().includes('Proxy');
   /** The zone state reads only: an error there is logged and never stops the relay. */
+  /** 1.6 StartTransaction calls relayed in Proxy mode, until the CSMS's reply (U2). */
+  const proxyStarts = new Map<string, Record<string, unknown>>();
   const observeSafely = (read: () => void): void => {
     try {
       read();
@@ -501,6 +503,25 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     if (isBinary) return;
     const data = asBuffer(raw);
     if (proxy()) {
+      // Relay mode forwards the bytes unchanged (LC03.FR.020); the LC still reads a call for the
+      // members' charging state (safety spec 10.7, U2) and keeps its latest status (LC.120).
+      const call = parseFrame(data.toString('utf8'));
+      if (call !== null && isCall(call)) {
+        const [, callId, action, payload] = call;
+        observeSafely(() => deps.observe?.call(stationId, action, payload));
+        // A 1.6 session gets its transactionId in the CSMS's reply, read in `fromCsms`.
+        if (action === 'StartTransaction') {
+          if (proxyStarts.size >= 64) proxyStarts.clear();
+          proxyStarts.set(callId, payload);
+        }
+        const key = offline === undefined ? null : statusKey(protocol, action, payload);
+        const rawStatus = key === null ? null : rawCallPayload(data.toString('utf8'));
+        if (key !== null && rawStatus !== null) {
+          keepStatus(action, rawStatus, key, true).catch((err: unknown) => {
+            deps.logger.warn({ err, stationId }, 'latest status not kept');
+          });
+        }
+      }
       csms?.send(data, { binary: false });
       return;
     }
@@ -551,6 +572,18 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     if (isBinary) return;
     const data = asBuffer(raw);
     if (proxy()) {
+      if (proxyStarts.size > 0) {
+        const reply = parseFrame(data.toString('utf8'));
+        const request = reply === null ? undefined : proxyStarts.get(reply[1]);
+        if (reply !== null && request !== undefined) {
+          proxyStarts.delete(reply[1]);
+          if (isCallResult(reply)) {
+            observeSafely(() =>
+              deps.observe?.result(stationId, 'StartTransaction', request, reply[2]),
+            );
+          }
+        }
+      }
       toStation(data);
       return;
     }

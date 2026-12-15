@@ -38,6 +38,8 @@ export async function startTestController(o: {
   /** The bootstrap station port; a free one when unset. */
   stationPort?: number;
   healthPort?: number;
+  /** The update spool shared with a host updater (bootstrap `updates.spoolDir`). */
+  updatesDir?: string;
 }): Promise<TestController> {
   const dir = o.reuse?.dir ?? mkdtempSync(join(tmpdir(), 'lc-ctl-'));
   const port = o.stationPort ?? (await freePort());
@@ -57,6 +59,14 @@ export async function startTestController(o: {
     stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
     storeFile: join(dir, 'lc.db'),
     healthPort: o.healthPort ?? 0,
+    ...(o.updatesDir === undefined
+      ? {}
+      : {
+          updates: {
+            spoolDir: o.updatesDir,
+            imageRepository: 'ghcr.io/evtivity/evtivity-local-controller',
+          },
+        }),
     keys: {
       provider: 'file',
       passphraseFile: join(dir, 'passphrase'),

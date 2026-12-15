@@ -14,11 +14,17 @@ import { LocalAuthorizer } from './auth/index.js';
 import { CredentialsCache } from './credentials-cache/index.js';
 import { CLOSE_GRACE_MS, OwnConnection, type CsmsAuth } from './csms-link/index.js';
 import { DeviceModel } from './device-model/index.js';
+import { chargingMembers } from './firmware/charging.js';
+import { IdleReset } from './firmware/idle-reset.js';
+import { FirmwarePublisher } from './firmware/publish.js';
+import { fileSpool } from './firmware/spool.js';
+import { DEFAULT_IMAGE_REPOSITORY, FirmwareUpdate } from './firmware/update.js';
 import type { Bootstrap } from './lib/bootstrap.js';
 import { CsmsClock } from './lib/csms-clock.js';
 import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
 import { systemScheduler, type Scheduler } from './lib/scheduler.js';
+import { dirname, join } from 'node:path';
 import { createLoadBalancer, type LoadBalancer } from './load-balancer/index.js';
 import { CutOffProcedure } from './ocpp16/index.js';
 import { HeldMessages, OfflineQueue, RETRY_HELD_MESSAGES_ID } from './offline-queue/index.js';
@@ -206,7 +212,12 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const ownLinkUp = (): boolean => own.isOpen();
   // Local power sharing (plan Phase 5): the live member state and the zone cycle.
   const zone: { balancer?: LoadBalancer } = {};
-  const zoneState = new ZoneState(() => zone.balancer?.trigger());
+  // A session start or end also wakes a scheduled OnIdle reset and a waiting install (U2).
+  const firmwareWake: { poke?: () => void } = {};
+  const zoneState = new ZoneState((_stationId, event) => {
+    zone.balancer?.trigger();
+    if (event === 'session') firmwareWake.poke?.();
+  });
   const protocols = new Map<string, string>();
   const balancer = createLoadBalancer({
     store,
@@ -424,6 +435,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       void securityEvents.flush();
       heldMessages.report();
       requestLcCertificate();
+      firmwareUpdate.poke();
+      void publisher.flush();
     },
   });
   late.bootFlow = bootFlow;
@@ -461,6 +474,55 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     return { status: 'Accepted' };
   };
 
+  // U2 of the safety spec 10.7: the one decision whether members charge.
+  const charging = (): Promise<string[]> =>
+    chargingMembers({
+      members: () => memberList.list(),
+      sessions: (id) => zoneState.sessions(id),
+      statuses: (id) => store.listStatus(id),
+    });
+  const idleReset = new IdleReset({
+    charging,
+    reset: (type) => {
+      o.onStop(`reset ${type}`);
+    },
+    scheduler,
+    logger,
+  });
+  const firmwareUpdate = new FirmwareUpdate({
+    spool: bootstrap.updates === undefined ? null : fileSpool(bootstrap.updates.spoolDir),
+    imageRepository: bootstrap.updates?.imageRepository ?? DEFAULT_IMAGE_REPOSITORY,
+    store: deviceModel,
+    link: own,
+    canSend: () => bootFlow.state() === 'accepted',
+    charging,
+    securityEvent: (type, techInfo) => {
+      securityEvents.report(type, techInfo);
+      if (bootFlow.state() === 'accepted') void securityEvents.flush();
+    },
+    now: () => clock.now(),
+    scheduler,
+    logger,
+  });
+  const ports: { station?: number } = {};
+  const publisher = new FirmwarePublisher({
+    dir: bootstrap.firmwareDir ?? join(dirname(bootstrap.storeFile), 'firmware'),
+    store: deviceModel,
+    link: own,
+    canSend: () => bootFlow.state() === 'accepted',
+    publicBase: () => {
+      const lcUrl = deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap);
+      return `https://${new URL(lcUrl).host.replace(/:\d+$/, '')}:${String(ports.station ?? bootstrap.stationListen.port)}`;
+    },
+    scheduler,
+    logger,
+  });
+  firmwareWake.poke = () => {
+    idleReset.poke();
+    firmwareUpdate.poke();
+  };
+  await publisher.start();
+
   const ownHandlers = createOwnHandlers({
     deviceModel,
     bootFlow,
@@ -468,8 +530,15 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     scheduler,
     clock,
     logger,
-    onReset: (type) => {
-      o.onStop(`reset ${type}`);
+    onReset: (type) => idleReset.onReset(type),
+    firmware: {
+      onUpdateFirmware: async (req) => firmwareUpdate.onUpdateFirmware(req),
+      sendLastStatus: () => firmwareUpdate.sendLastStatus(),
+    },
+    publisher: {
+      onPublish: async (req) => publisher.onPublish(req),
+      onUnpublish: async (checksum) => publisher.onUnpublish(checksum),
+      sendLastStatus: () => publisher.sendLastStatus(),
     },
     onDataTransfer,
     onCertificateSigned: (req) => lcCertificate.onCertificateSigned(req),
@@ -515,6 +584,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
           : null,
       credentialsLifetimeMs: () =>
         deviceModel.integer('LocalController', 'CredentialsCacheLifeTime') * 1000,
+      onRequest: (req, res) => publisher.serve(req, res),
       logger,
     });
   const configuredPort = deviceModel.integer('LocalController', 'OcppLcTlsPort');
@@ -546,6 +616,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   } catch (err) {
     stopped = true;
     bootFlow.stop();
+    publisher.close();
     own.disconnect('station port failed');
     await store.close();
     throw err;
@@ -555,7 +626,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     ownBoot: bootFlow.state(),
     stationServer: stationListening,
   }));
+  ports.station = stationPort;
   balancer.start();
+  firmwareUpdate.start();
   logger.info({ stationPort, members: memberList.list().length }, 'local controller running');
 
   return {
@@ -572,6 +645,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       bootFlow.stop();
       balancer.close();
       cutOff.stop();
+      idleReset.close();
+      firmwareUpdate.close();
+      publisher.close();
       own.disconnect('stopping');
       members.closeAll('local controller stopping');
       // Pairs end before the store closes, so their last states are written (CLOSE_GRACE_MS).

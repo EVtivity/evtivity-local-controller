@@ -1,7 +1,7 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import type { IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer, type Server } from 'node:https';
 import type { AddressInfo, Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
@@ -78,6 +78,11 @@ export interface StationServerOptions {
   verifyCachedPassword?: (stationId: string, password: string) => Promise<number | null>;
   /** `CredentialsCacheLifeTime` in ms. */
   credentialsLifetimeMs?: () => number;
+  /**
+   * Plain HTTPS requests on the station port (the published firmware files, L03); answers true
+   * when it handled the request. Anything it leaves gets 404.
+   */
+  onRequest?: (req: IncomingMessage, res: ServerResponse) => boolean;
 }
 
 const STATUS_TEXT: Record<number, string> = {
@@ -197,7 +202,8 @@ export class StationServer {
       rejectUnauthorized: false,
       minVersion: 'TLSv1.2',
     });
-    this.#server.on('request', (_req, res) => {
+    this.#server.on('request', (req, res) => {
+      if (options.onRequest?.(req, res) === true) return;
       res.writeHead(404).end();
     });
     this.#wss = new WebSocketServer({

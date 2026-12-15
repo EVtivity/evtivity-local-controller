@@ -1,0 +1,12 @@
+# Backstop: runs the updater every 30 seconds, so a request written while a run was going is
+# never missed and an install window interrupted by a host reboot is finished or rolled back.
+[Unit]
+Description=EVtivity Local Controller updater backstop
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+Unit=evtivity-lc-updater.service
+
+[Install]
+WantedBy=timers.target

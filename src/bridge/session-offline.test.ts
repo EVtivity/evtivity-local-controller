@@ -657,3 +657,17 @@ describe('drain after the CSMS returns (plan 12, LC.150 to LC.230)', () => {
     expect(csms.frames().at(-1)).toEqual([2, 'h1', 'Heartbeat', {}]);
   });
 });
+
+describe('Proxy mode keeps the latest status (safety spec 10.7, U2)', () => {
+  it('stores a relayed StatusNotification as sent, so the charging check reads it after a restart', async () => {
+    functions = ['Proxy'];
+    session({ online: true });
+    const raw =
+      '{"timestamp":"2026-12-15T11:00:00Z","connectorStatus":"Occupied","evseId":1,"connectorId":1}';
+    station.receive(`[2,"p1","StatusNotification",${raw}]`);
+    await flush();
+    expect(csms.frames().at(-1)).toEqual([2, 'p1', 'StatusNotification', JSON.parse(raw)]);
+    const rows = await statuses.listStatus('CS01');
+    expect(rows.map((r) => [r.payload, r.sent])).toEqual([[raw, true]]);
+  });
+});

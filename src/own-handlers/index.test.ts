@@ -7,6 +7,7 @@ import { CONTEXT, MemoryConfigStore, memoryLogger, settle } from '../testing/fak
 import { CsmsClock } from '../lib/csms-clock.js';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { DeviceModel } from '../device-model/index.js';
+import { IdleReset } from '../firmware/idle-reset.js';
 import { OwnBootFlow, REPORT_CHUNK, createOwnHandlers, type OwnLink } from './index.js';
 
 let scheduler: ManualScheduler;
@@ -19,6 +20,8 @@ let handlers: ReturnType<typeof createOwnHandlers>;
 let bootStatus: 'Pending' | 'Accepted';
 let list: { version: number; entries: Map<string, string>; cacheCleared: number };
 let certificate: { dnsName: boolean; forced: number };
+let charging: string[];
+let firmwareCalls: { kind: string; payload: unknown }[];
 
 beforeEach(async () => {
   scheduler = new ManualScheduler(Date.parse('2026-12-12T10:00:00.000Z'));
@@ -28,6 +31,8 @@ beforeEach(async () => {
   bootStatus = 'Pending';
   list = { version: 0, entries: new Map(), cacheCleared: 0 };
   certificate = { dnsName: true, forced: 0 };
+  charging = [];
+  firmwareCalls = [];
   const link: OwnLink = {
     call(action, payload) {
       calls.push({ action, payload });
@@ -52,6 +57,12 @@ beforeEach(async () => {
     chargingStation: { model: 'm', vendorName: 'v', firmwareVersion: 'f' },
     logger,
   });
+  const idleReset = new IdleReset({
+    charging: () => Promise.resolve([...charging]),
+    reset: (type) => resets.push(type),
+    scheduler,
+    logger,
+  });
   handlers = createOwnHandlers({
     deviceModel: model,
     bootFlow: flow,
@@ -59,7 +70,31 @@ beforeEach(async () => {
     scheduler,
     clock,
     logger,
-    onReset: (t) => resets.push(t),
+    onReset: (t) => idleReset.onReset(t),
+    firmware: {
+      onUpdateFirmware: (req) => {
+        firmwareCalls.push({ kind: 'update', payload: req });
+        return Promise.resolve({ status: 'Accepted' });
+      },
+      sendLastStatus: () => {
+        firmwareCalls.push({ kind: 'firmwareStatus', payload: null });
+        return Promise.resolve();
+      },
+    },
+    publisher: {
+      onPublish: (req) => {
+        firmwareCalls.push({ kind: 'publish', payload: req });
+        return Promise.resolve({ status: 'Accepted' });
+      },
+      onUnpublish: (checksum) => {
+        firmwareCalls.push({ kind: 'unpublish', payload: checksum });
+        return Promise.resolve({ status: 'Unpublished' });
+      },
+      sendLastStatus: () => {
+        firmwareCalls.push({ kind: 'publishStatus', payload: null });
+        return Promise.resolve();
+      },
+    },
     onDataTransfer: () => Promise.resolve({ status: 'UnknownVendorId' }),
     budget: {
       set: (request) => {
@@ -228,6 +263,79 @@ describe('own connection handlers (plan 7.3)', () => {
     expect(resets).toEqual([]);
     scheduler.advance(0);
     expect(resets).toEqual(['OnIdle']);
+  });
+
+  it('U2 Reset OnIdle while a member charges answers Scheduled and restarts only after the last session ended', async () => {
+    charging = ['CS01'];
+    expect(await handlers.handle('Reset', { type: 'OnIdle' })).toEqual({
+      payload: { status: 'Scheduled' },
+    });
+    scheduler.advance(60_000);
+    await settle();
+    scheduler.advance(0);
+    expect(resets).toEqual([]);
+    charging = [];
+    scheduler.advance(5_000);
+    await settle();
+    scheduler.advance(0);
+    expect(resets).toEqual(['OnIdle']);
+  });
+
+  it('U2 Reset Immediate is the operator force: it restarts while a member charges', async () => {
+    charging = ['CS01'];
+    expect(await handlers.handle('Reset', { type: 'Immediate' })).toEqual({
+      payload: { status: 'Accepted' },
+    });
+    scheduler.advance(0);
+    expect(resets).toEqual(['Immediate']);
+  });
+
+  it('U2 a scheduled OnIdle reset is replaced by a later Immediate one, which restarts once', async () => {
+    charging = ['CS01'];
+    await handlers.handle('Reset', { type: 'OnIdle' });
+    await handlers.handle('Reset', { type: 'Immediate' });
+    scheduler.advance(0);
+    charging = [];
+    scheduler.advance(30_000);
+    await settle();
+    scheduler.advance(0);
+    expect(resets).toEqual(['Immediate']);
+  });
+
+  it('routes UpdateFirmware, PublishFirmware and UnpublishFirmware and triggers both firmware statuses', async () => {
+    const fw = {
+      requestId: 4,
+      firmware: { location: 'x', retrieveDateTime: '2026-12-12T10:00:00.000Z' },
+    };
+    expect(await handlers.handle('UpdateFirmware', fw)).toEqual({
+      payload: { status: 'Accepted' },
+    });
+    expect(
+      await handlers.handle('PublishFirmware', {
+        location: 'https://files.example/fw.bin',
+        checksum: '0'.repeat(32),
+        requestId: 5,
+      }),
+    ).toEqual({ payload: { status: 'Accepted' } });
+    expect(await handlers.handle('UnpublishFirmware', { checksum: '0'.repeat(32) })).toEqual({
+      payload: { status: 'Unpublished' },
+    });
+    expect(
+      await handlers.handle('TriggerMessage', { requestedMessage: 'FirmwareStatusNotification' }),
+    ).toEqual({ payload: { status: 'Accepted' } });
+    expect(
+      await handlers.handle('TriggerMessage', {
+        requestedMessage: 'PublishFirmwareStatusNotification',
+      }),
+    ).toEqual({ payload: { status: 'Accepted' } });
+    scheduler.advance(0);
+    expect(firmwareCalls.map((c) => c.kind)).toEqual([
+      'update',
+      'publish',
+      'unpublish',
+      'firmwareStatus',
+      'publishStatus',
+    ]);
   });
 
   it('TriggerMessage BootNotification runs a Triggered boot, refused once the boot was accepted (F06.FR.17)', async () => {

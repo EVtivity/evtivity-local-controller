@@ -1,42 +1,228 @@
 #!/usr/bin/env bash
-# Tests of the updater: the service refuses to run (exit 78) until plan task 6.2, and the
-# `health` rollback check reads the container runtime's health status (F6).
+# Tests of the updater (plan Task 6.2, safety spec 10.7: U1 signed images only, U3 rollback):
+# a full install, a bad signature, a digest mismatch, an interrupted pull, a new image that never
+# becomes healthy (rollback), a resumed window, a location outside the pinned repository, and the
+# `health` check. The container runtime, cosign, systemctl, date and sleep are fakes on PATH: no
+# real container and no real waiting (the fake clock moves 60 s per read).
 set -uo pipefail
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 updater="$dir/evtivity-lc-updater.sh"
 fail=0
+passes=0
 check() {
   local want="$1" got="$2" what="$3"
   if [ "$want" != "$got" ]; then
-    echo "FAIL $what: got $got, expected $want"
+    echo "FAIL $what: got [$got], expected [$want]"
     fail=1
+  else
+    passes=$((passes + 1))
   fi
 }
 
-bash "$updater" >/dev/null 2>&1
-check 78 $? "the service exit code"
-
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-# A fake runtime: answers `inspect` with the status in $FAKE_STATUS, or fails for "missing".
-cat > "$work/fake-runtime" <<'FAKE'
+mkdir -p "$work/bin"
+REPO="ghcr.io/evtivity/evtivity-local-controller"
+OLD="$REPO@sha256:$(printf '1%.0s' {1..64})"
+NEW="$REPO@sha256:$(printf 'a%.0s' {1..64})"
+
+# Fake runtime: pull (fails while $work/case/pull_fail exists), image inspect (prints the pulled
+# digest, or $work/case/digest), inspect of the container (its image is the image file's; healthy
+# when that image is listed in $work/case/healthy).
+cat > "$work/bin/fake-runtime" <<'FAKE'
+#!/usr/bin/env bash
+c="$FAKE_CASE"
+case "$1" in
+  pull) echo pull >> "$c/pulls"; [ -f "$c/pull_fail" ] && exit 1; exit 0 ;;
+  image)
+    if [ -f "$c/digest" ]; then cat "$c/digest"; else echo "${!#}"; fi
+    exit 0 ;;
+  inspect)
+    image=$(sed -n 's/^LC_IMAGE=//p' "$LC_IMAGE_FILE")
+    case "$3" in
+      '{{.Config.Image}}') echo "$image" ;;
+      '{{.State.Health.Status}}')
+        if [ -f "$c/healthy" ] && grep -qxF "$image" "$c/healthy"; then echo healthy; else echo starting; fi ;;
+      *) exit 9 ;;
+    esac ;;
+  *) exit 9 ;;
+esac
+FAKE
+cat > "$work/bin/cosign" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_CASE/cosign"
+[ -f "$FAKE_CASE/cosign_fail" ] && exit 1
+exit 0
+FAKE
+cat > "$work/bin/systemctl" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_CASE/systemctl"
+FAKE
+cat > "$work/bin/date" <<'FAKE'
+#!/usr/bin/env bash
+t=$(cat "$FAKE_CASE/clock" 2>/dev/null || echo 1000)
+echo $((t + 60)) > "$FAKE_CASE/clock"
+echo "$t"
+FAKE
+cat > "$work/bin/sleep" <<'FAKE'
+#!/usr/bin/env bash
+echo "$1" >> "$FAKE_CASE/sleeps"
+FAKE
+chmod +x "$work/bin/"*
+
+# A fresh case: spool, image file with the old image.
+new_case() {
+  case_dir="$work/$1"
+  mkdir -p "$case_dir/spool"
+  printf 'LC_IMAGE=%s\n' "$OLD" > "$case_dir/image.env"
+}
+run() {
+  FAKE_CASE="$case_dir" PATH="$work/bin:$PATH" LC_CONTAINER_RUNTIME=fake-runtime \
+    LC_SPOOL_DIR="$case_dir/spool" LC_IMAGE_FILE="$case_dir/image.env" \
+    bash "$updater" run > "$case_dir/out" 2>&1
+}
+request() {
+  printf '%s\n' "$1" > "$case_dir/spool/request.json"
+}
+allow() {
+  printf '{"requestId":%s}\n' "$1" > "$case_dir/spool/install.json"
+}
+statuses() {
+  jq -r '[.status, (.reasonCode // empty)] | join(":")' "$case_dir/spool/status.jsonl" | paste -sd, -
+}
+image() {
+  sed -n 's/^LC_IMAGE=//p' "$case_dir/image.env"
+}
+count() {
+  if [ -f "$case_dir/$1" ]; then wc -l < "$case_dir/$1" | tr -d ' '; else echo 0; fi
+}
+
+# 1. A full update: verified, waits for the LC's permission, installs, Installed when healthy.
+new_case full
+request "{\"requestId\":7,\"location\":\"$NEW\"}"
+run
+check 0 $? "full: first run exit"
+check "Downloading,Downloaded,SignatureVerified" "$(statuses)" "full: verified"
+check "$OLD" "$(image)" "full: no install before the LC allows it (U2)"
+check 0 "$(count systemctl)" "full: no restart before the LC allows it"
+grep -qF -- '--certificate-identity-regexp ^https://github\.com/EVtivity/evtivity-local-controller/\.github/workflows/tag\.yml@refs/tags/v[0-9]' "$case_dir/cosign"
+check 0 $? "full: cosign pins the signer identity"
+grep -qF -- "--certificate-oidc-issuer https://token.actions.githubusercontent.com $NEW" "$case_dir/cosign"
+check 0 $? "full: cosign pins the issuer and the digest"
+echo "$NEW" > "$case_dir/healthy"
+allow 7
+run
+check "Downloading,Downloaded,SignatureVerified,Installing,InstallRebooting,Installed" "$(statuses)" "full: installed"
+check "$NEW" "$(image)" "full: the new image runs"
+check "$OLD" "$(cat "$case_dir/image.env.previous")" "full: the previous image is kept"
+check "restart evtivity-lc.service" "$(cat "$case_dir/systemctl")" "full: one restart"
+run
+check 1 "$(count systemctl)" "full: a later run changes nothing"
+
+# 2. U1 a bad signature: InvalidSignature, never installed even with the permission.
+new_case badsig
+touch "$case_dir/cosign_fail"
+request "{\"requestId\":8,\"location\":\"$NEW\"}"
+allow 8
+run
+check "Downloading,Downloaded,InvalidSignature" "$(statuses)" "badsig: statuses"
+check "$OLD" "$(image)" "badsig: running image untouched"
+check 0 "$(count systemctl)" "badsig: no restart"
+
+# 3. U1 a digest mismatch: DownloadFailed, no signature check, nothing installed.
+new_case digest
+echo "$REPO@sha256:$(printf 'b%.0s' {1..64})" > "$case_dir/digest"
+request "{\"requestId\":9,\"location\":\"$NEW\"}"
+allow 9
+run
+check "Downloading,DownloadFailed:DigestMismatch" "$(statuses)" "digest: statuses"
+check 0 "$(count cosign)" "digest: no signature check"
+check "$OLD" "$(image)" "digest: running image untouched"
+
+# 4. U3 an interrupted pull: retried as asked, then DownloadFailed; the running image untouched.
+new_case pull
+touch "$case_dir/pull_fail"
+request "{\"requestId\":10,\"location\":\"$NEW\",\"retries\":1,\"retryInterval\":30}"
+run
+check "Downloading,Downloading,DownloadFailed:PullFailed" "$(statuses)" "pull: statuses"
+check 2 "$(count pulls)" "pull: two attempts"
+check 30 "$(cat "$case_dir/sleeps")" "pull: waits the retry interval"
+check "$OLD" "$(image)" "pull: running image untouched"
+
+# 5. U3 the new image never becomes healthy: rolled back after the window.
+new_case rollback
+request "{\"requestId\":11,\"location\":\"$NEW\"}"
+run
+allow 11
+run
+check "Downloading,Downloaded,SignatureVerified,Installing,InstallRebooting,InstallVerificationFailed:RolledBack" "$(statuses)" "rollback: statuses"
+check "$OLD" "$(image)" "rollback: the previous image runs again"
+check 2 "$(count systemctl)" "rollback: restarted twice (install, rollback)"
+
+# 6. U3 the updater stopped during the window: the next run resumes it from the stored start.
+new_case resume
+request "{\"requestId\":12,\"location\":\"$NEW\"}"
+printf 'LC_IMAGE=%s\n' "$NEW" > "$case_dir/image.env"
+jq -nc --arg prev "$OLD" '{requestId: 12, phase: "installing", startedAt: 1000, previous: $prev}' \
+  > "$case_dir/spool/state.json"
+echo 1000 > "$case_dir/clock"
+echo "$NEW" > "$case_dir/healthy"
+run
+check "Installed" "$(statuses)" "resume: a healthy new image within the window is Installed"
+new_case resume-late
+request "{\"requestId\":13,\"location\":\"$NEW\"}"
+printf 'LC_IMAGE=%s\n' "$NEW" > "$case_dir/image.env"
+jq -nc --arg prev "$OLD" '{requestId: 13, phase: "installing", startedAt: 1000, previous: $prev}' \
+  > "$case_dir/spool/state.json"
+echo 5000 > "$case_dir/clock"
+echo "$NEW" > "$case_dir/healthy"
+run
+check "InstallVerificationFailed:RolledBack" "$(statuses)" "resume: past the window rolls back"
+check "$OLD" "$(image)" "resume: the previous image runs again"
+
+# 7. U1 a location outside the pinned repository: refused before any pull.
+n=0
+for location in "ghcr.io/evil/evtivity-local-controller@sha256:$(printf 'a%.0s' {1..64})" \
+  "$REPO:latest" "$REPO@sha256:$(printf 'a%.0s' {1..63})"; do
+  n=$((n + 1))
+  new_case "location-$n"
+  request "{\"requestId\":14,\"location\":\"$location\"}"
+  allow 14
+  run
+  check "DownloadFailed:Location" "$(statuses)" "location: $location refused"
+  check 0 "$(count pulls)" "location: no pull for $location"
+done
+
+# 8. L01.FR.24 a newer request replaces a verified one; only the newer one installs.
+new_case cancel
+request "{\"requestId\":15,\"location\":\"$NEW\"}"
+run
+request "{\"requestId\":16,\"location\":\"$NEW\"}"
+allow 15
+run
+check 0 "$(count systemctl)" "cancel: the permission of the replaced request installs nothing"
+check "Downloading,Downloaded,SignatureVerified" "$(statuses)" "cancel: the newer request is verified"
+
+# 9. The health check (F6) and the usage.
+cat > "$work/bin/health-runtime" <<'FAKE'
 #!/usr/bin/env bash
 [ "$1" = "inspect" ] || exit 9
 [ "${!#}" = "missing" ] && exit 1
 echo "$FAKE_STATUS"
 FAKE
-chmod +x "$work/fake-runtime"
-
-out=$(LC_CONTAINER_RUNTIME="$work/fake-runtime" FAKE_STATUS=healthy bash "$updater" health lc 2>/dev/null)
-check "0 healthy" "$? $out" "a healthy container"
-out=$(LC_CONTAINER_RUNTIME="$work/fake-runtime" FAKE_STATUS=starting bash "$updater" health lc 2>/dev/null)
-check "1 starting" "$? $out" "a starting container"
-out=$(LC_CONTAINER_RUNTIME="$work/fake-runtime" FAKE_STATUS=unhealthy bash "$updater" health lc 2>/dev/null)
-check "1 unhealthy" "$? $out" "an unhealthy container"
-out=$(LC_CONTAINER_RUNTIME="$work/fake-runtime" bash "$updater" health missing 2>/dev/null)
-check "1 unknown" "$? $out" "a missing container"
+chmod +x "$work/bin/health-runtime"
+out=$(LC_CONTAINER_RUNTIME="$work/bin/health-runtime" FAKE_STATUS=healthy bash "$updater" health lc 2>/dev/null)
+check "0 healthy" "$? $out" "health: a healthy container"
+out=$(LC_CONTAINER_RUNTIME="$work/bin/health-runtime" FAKE_STATUS=starting bash "$updater" health lc 2>/dev/null)
+check "1 starting" "$? $out" "health: a starting container"
+out=$(LC_CONTAINER_RUNTIME="$work/bin/health-runtime" bash "$updater" health missing 2>/dev/null)
+check "1 unknown" "$? $out" "health: a missing container"
 bash "$updater" health >/dev/null 2>&1
 check 2 $? "health without a container"
+bash "$updater" >/dev/null 2>&1
+check 2 $? "no subcommand"
 
-[ "$fail" = 0 ] && echo "PASS updater refuses to run and reads container health"
+if [ "$fail" = 0 ]; then
+  echo "evtivity-lc-updater.test.sh: $passes passed, 0 failed"
+fi
 exit "$fail"

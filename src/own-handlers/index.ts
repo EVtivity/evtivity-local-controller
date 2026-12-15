@@ -9,11 +9,14 @@ import {
   type DataTransferRequest,
   type GetBaseReportRequest,
   type GetVariablesRequest,
+  type PublishFirmwareRequest,
   type ResetRequest,
   type SendLocalListRequest,
   type SetChargingProfileRequest,
   type SetVariablesRequest,
   type TriggerMessageRequest,
+  type UnpublishFirmwareRequest,
+  type UpdateFirmwareRequest,
 } from '@evtivity/ocpp-protocol';
 import type { CsmsClock } from '../lib/csms-clock.js';
 import type { Logger } from '../lib/logger.js';
@@ -40,8 +43,22 @@ export interface OwnHandlersOptions {
   scheduler: Scheduler;
   clock: CsmsClock;
   logger: Logger;
-  /** Restarts the LC after a Reset reply went out (the container runtime starts it again). */
-  onReset: (type: string) => void;
+  /**
+   * A Reset of the LC (B11, B12) under U2 of the safety spec 10.7: `Accepted` restarts after the
+   * reply, `Scheduled` once no member charges (`IdleReset`).
+   */
+  onReset: (type: string) => Promise<'Accepted' | 'Scheduled'>;
+  /** The LC's own firmware update (plan Task 6.2, L01). */
+  firmware: {
+    onUpdateFirmware(req: UpdateFirmwareRequest): Promise<Record<string, unknown>>;
+    sendLastStatus(): Promise<void>;
+  };
+  /** Firmware files published for the members (plan Task 6.1, L03, L04). */
+  publisher: {
+    onPublish(req: PublishFirmwareRequest): Promise<Record<string, unknown>>;
+    onUnpublish(checksum: string): Promise<Record<string, unknown>>;
+    sendLastStatus(): Promise<void>;
+  };
   /** Answers a DataTransfer on the own connection (vendor `com.evtivity.lc`, plan 7.6). */
   onDataTransfer: (request: DataTransferRequest) => Promise<{
     status: 'Accepted' | 'Rejected' | 'UnknownMessageId' | 'UnknownVendorId';
@@ -100,6 +117,9 @@ export const HANDLED_ACTIONS = [
   'ClearCache',
   'SetChargingProfile',
   'ClearChargingProfile',
+  'UpdateFirmware',
+  'PublishFirmware',
+  'UnpublishFirmware',
 ] as const;
 
 type Registry = Record<
@@ -154,14 +174,20 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
       o.scheduler.after(0, () => void sendReport(req.requestId, req.reportBase));
       return Promise.resolve({ payload: { status: 'Accepted' } });
     },
-    Reset: (req: ResetRequest) => {
+    Reset: async (req: ResetRequest) => {
       // The LC has no EVSEs (LC.011): a reset of one is refused.
-      if (req.evseId !== undefined) return Promise.resolve({ payload: { status: 'Rejected' } });
-      o.scheduler.after(0, () => {
-        o.onReset(req.type);
-      });
-      return Promise.resolve({ payload: { status: 'Accepted' } });
+      if (req.evseId !== undefined) return { payload: { status: 'Rejected' } };
+      return { payload: { status: await o.onReset(req.type) } };
     },
+    UpdateFirmware: async (req: UpdateFirmwareRequest) => ({
+      payload: await o.firmware.onUpdateFirmware(req),
+    }),
+    PublishFirmware: async (req: PublishFirmwareRequest) => ({
+      payload: await o.publisher.onPublish(req),
+    }),
+    UnpublishFirmware: async (req: UnpublishFirmwareRequest) => ({
+      payload: await o.publisher.onUnpublish(req.checksum),
+    }),
     DataTransfer: async (req: DataTransferRequest) => ({ payload: await o.onDataTransfer(req) }),
     CertificateSigned: async (req: CertificateSignedRequest) => {
       const result = await o.onCertificateSigned(req);
@@ -256,6 +282,20 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
         o.scheduler.after(0, () => {
           o.lcCertificate.forceRequest().catch((err: unknown) => {
             o.logger.warn({ err }, 'triggered LC certificate request failed');
+          });
+        });
+        return Promise.resolve({ payload: { status: 'Accepted' } });
+      }
+      if (
+        req.requestedMessage === 'FirmwareStatusNotification' ||
+        req.requestedMessage === 'PublishFirmwareStatusNotification'
+      ) {
+        // L01.FR.25, .26 and L03.FR.10, .11: the last status sent, Idle after the final one.
+        const source =
+          req.requestedMessage === 'FirmwareStatusNotification' ? o.firmware : o.publisher;
+        o.scheduler.after(0, () => {
+          source.sendLastStatus().catch((err: unknown) => {
+            o.logger.warn({ err, requested: req.requestedMessage }, 'triggered status not sent');
           });
         });
         return Promise.resolve({ payload: { status: 'Accepted' } });
