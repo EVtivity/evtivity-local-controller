@@ -482,7 +482,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const charging = (): Promise<string[]> =>
     chargingMembers({
       members: () => memberList.list(),
-      sessions: (id) => zoneState.sessions(id),
+      sessions: (id) => zoneState.chargingSessions(id, scheduler.now()),
       statuses: (id) => store.listStatus(id),
       connected: (id) => members.session(id) !== undefined,
     });

@@ -77,4 +77,64 @@ describe('zone configuration (plan 7.6)', () => {
       expect(parseZoneConfig(bad)).toBeNull();
     }
   });
+
+  it('I10 accepts every field the CSMS sends and refuses an unknown one or a tree deeper than MAX_ZONE_DEPTH', () => {
+    const full = {
+      ...station('a'),
+      configuredMinPowerKw: 1,
+      hasDcEvse: false,
+      hasAcEvse: true,
+      profileIdReported: true,
+      ocpp2x: true,
+      ocppProtocol: 'ocpp2.1',
+      maxStackLevel: 9,
+      supportedRateUnits: ['A', 'W'],
+      provenRateUnits: ['A'],
+      circuitVoltageV: 230,
+      circuitPhases: 3,
+      circuitCapacityKw: 22,
+      usesUnits: true,
+      supplyPhases: 3,
+      supplyPanelPhase: null,
+      singlePhaseOnThreePhase: false,
+      stationEvses: [
+        { evseNumber: 1, unitId: 'u1', kind: 'ac', typedKind: 'ac', ratingA: 32, ratingKw: 22 },
+      ],
+      unitEvses: [{ evseNumber: 1, unitId: 'u1', kind: 'ac', ratingA: 32, ratingKw: 22 }],
+      unitBudgets: [
+        {
+          unitId: 'u1',
+          unitName: 'Box 1',
+          kind: 'ac',
+          maxCurrentA: 32,
+          phases: 3,
+          maxPowerKw: null,
+          continuousLoad: { percent: 80, source: 'country' },
+        },
+      ],
+    };
+    const circuit = (over: Record<string, unknown>, stations: unknown[] = [full]) =>
+      node({ type: 'circuit', id: 'c', stations, ...over });
+    const root = (child: unknown, over: Record<string, unknown> = {}) =>
+      node({
+        transformerKind: 'service',
+        continuousLoad: { percent: 100, source: 'set' },
+        ownVoltageV: null,
+        children: [child],
+        ...over,
+      });
+    expect(parseZoneConfig(config(root(circuit({}))))).not.toBeNull();
+    expect(parseZoneConfig(config(root(circuit({}), { supplyCreditKw: 50 })))).toBeNull();
+    expect(parseZoneConfig(config(root(circuit({}, [{ ...full, futureField: 1 }]))))).toBeNull();
+    expect(
+      parseZoneConfig(
+        config(
+          root(circuit({}, [{ ...full, stationEvses: [{ ...full.stationEvses[0], extra: 1 }] }])),
+        ),
+      ),
+    ).toBeNull();
+    let deep: Record<string, unknown> = circuit({});
+    for (let i = 0; i < 16; i++) deep = node({ id: `p${String(i)}`, children: [deep] });
+    expect(parseZoneConfig(config(deep))).toBeNull();
+  });
 });

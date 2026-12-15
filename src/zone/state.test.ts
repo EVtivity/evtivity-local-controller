@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
-import { ZoneState, type ZoneEvent } from './state.js';
+import { PENDING_START_TIMEOUT_MS, ZoneState, type ZoneEvent } from './state.js';
 
 const power = (value: number | string, unit?: string) => [
   {
@@ -138,5 +138,18 @@ describe('readings the LC cannot trust (review 2026-12-15, LCD-58)', () => {
     const state = new ZoneState();
     state.observeCall('CS1', 'MeterValues', { evseId: 1, meterValue: sv({}) }, 1);
     expect(state.readings('CS1').size).toBe(0);
+  });
+});
+
+describe('a 1.6 start without its transactionId (I11)', () => {
+  it('stops counting for the U2 checks after PENDING_START_TIMEOUT_MS; the cycle keeps it', () => {
+    const state = new ZoneState();
+    state.observeCall('CS1', 'StartTransaction', { connectorId: 1 }, 1000);
+    expect(state.chargingSessions('CS1', 1000 + PENDING_START_TIMEOUT_MS)).toHaveLength(1);
+    expect(state.chargingSessions('CS1', 1001 + PENDING_START_TIMEOUT_MS)).toHaveLength(0);
+    expect(state.sessions('CS1')).toHaveLength(1);
+    // A session with its id keeps counting whatever its age.
+    state.observeReply('CS1', 'StartTransaction', { connectorId: 1 }, { transactionId: 7 });
+    expect(state.chargingSessions('CS1', 10 * PENDING_START_TIMEOUT_MS)).toHaveLength(1);
   });
 });

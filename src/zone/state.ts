@@ -72,6 +72,13 @@ export function powerKw(meterValue: unknown): number | 'invalid' | null {
  * relayed or answered locally. Nothing here is persisted: after a restart a member counts by its
  * records until its next messages (unknown sessions count at the rating through the records, R7).
  */
+/**
+ * A 1.6 session whose StartTransaction got no transactionId from the CSMS within this time stops
+ * counting as charging for the U2 checks (OnIdle resets, self installs; I11): StopTransaction
+ * cannot end it without an id. The zone cycle keeps counting it (fail closed for I1).
+ */
+export const PENDING_START_TIMEOUT_MS = 10 * 60_000;
+
 export class ZoneState {
   readonly #online = new Set<string>();
   readonly #sessions = new Map<string, Map<number, ZoneSession>>();
@@ -103,6 +110,18 @@ export class ZoneState {
 
   sessions(stationId: string): ZoneSession[] {
     return [...(this.#sessions.get(stationId)?.values() ?? [])];
+  }
+
+  /**
+   * The sessions the U2 checks count: every session but a 1.6 start still without its
+   * transactionId after PENDING_START_TIMEOUT_MS (I11). The stored status still decides then.
+   */
+  chargingSessions(stationId: string, nowMs: number): ZoneSession[] {
+    return this.sessions(stationId).filter(
+      (s) =>
+        !s.transactionId.startsWith('pending:') ||
+        nowMs - s.startedAtMs <= PENDING_START_TIMEOUT_MS,
+    );
   }
 
   readings(stationId: string): Map<number, ZoneReading> {
