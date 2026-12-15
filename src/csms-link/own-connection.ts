@@ -115,7 +115,10 @@ export class OwnConnection implements OwnLink {
     });
     this.#connecting = false;
     if (!result.ok) {
-      this.#o.logger.warn({ reason: result.reason }, 'own CSMS connection failed');
+      this.#o.logger.warn(
+        { reason: result.reason, ...('status' in result ? { status: result.status } : {}) },
+        'own CSMS connection failed',
+      );
       this.#scheduleRetry();
       return;
     }

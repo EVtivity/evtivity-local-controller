@@ -17,6 +17,8 @@ npm run lint          # eslint . (typescript-eslint on @typescript/typescript6)
 npm run format:check  # prettier --check
 npm test              # vitest run (unit tests, source guards, the requirement list check)
 npm run test:integration -- test/integration/<file>.test.ts  # one integration file
+npm run test:integration -- test/integration/csms.test.ts  # against the real CSMS: CSMS_DIR, migrated CSMS integration database
+npx tsx test/mutation/offline.ts      # mutation check of the Phase 4 safety tests
 npm run test:load     # store load test (Task 2.9), run in the image: docker build --target loadtest
 npm run test:scripts  # shell tests of scripts/ and the updater skeleton
 npm run check:node-image  # base image rule
