@@ -101,9 +101,11 @@ beforeEach(async () => {
         budgets.push(request);
         return Promise.resolve('Accepted');
       },
-      clear: () => {
-        budgets.push('clear');
-        return Promise.resolve('Accepted');
+      clear: (request) => {
+        budgets.push({ clear: request });
+        return Promise.resolve(
+          request['chargingProfileId'] === 1_000_000_000 ? 'Accepted' : 'Unknown',
+        );
       },
     },
     onCertificateSigned: () => Promise.resolve({ status: 'Rejected', reason: 'no open request' }),
@@ -413,7 +415,7 @@ describe('the zone budget on the own connection (plan 8.4, safety spec 10.6)', (
   const profile = {
     evseId: 0,
     chargingProfile: {
-      id: 100,
+      id: 1_000_000_000,
       stackLevel: 1,
       chargingProfilePurpose: 'ChargingStationMaxProfile',
       chargingProfileKind: 'Absolute',
@@ -440,15 +442,17 @@ describe('the zone budget on the own connection (plan 8.4, safety spec 10.6)', (
     expect(budgets).toEqual([]);
   });
 
-  it('clears the budget on a ClearChargingProfile by id or of its purpose, not of another', async () => {
-    expect(await handlers.handle('ClearChargingProfile', { chargingProfileId: 100 })).toEqual({
+  it('hands every validated ClearChargingProfile to the budget and answers its status', async () => {
+    const byId = { chargingProfileId: 1_000_000_000 };
+    const byPurpose = {
+      chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' },
+    };
+    expect(await handlers.handle('ClearChargingProfile', byId)).toEqual({
       payload: { status: 'Accepted' },
     });
-    expect(
-      await handlers.handle('ClearChargingProfile', {
-        chargingProfileCriteria: { chargingProfilePurpose: 'TxDefaultProfile' },
-      }),
-    ).toEqual({ payload: { status: 'Unknown' } });
-    expect(budgets).toEqual(['clear']);
+    expect(await handlers.handle('ClearChargingProfile', byPurpose)).toEqual({
+      payload: { status: 'Unknown' },
+    });
+    expect(budgets).toEqual([{ clear: byId }, { clear: byPurpose }]);
   });
 });

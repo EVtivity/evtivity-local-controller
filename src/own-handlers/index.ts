@@ -74,11 +74,12 @@ export interface OwnHandlersOptions {
   lcCertificate: Pick<LcCertificate, 'canRequest' | 'forceRequest'>;
   /**
    * The zone budget (plan 8.4, safety spec 10.6): SetChargingProfile on evse 0 with a
-   * ChargingStationMaxProfile, answered only after the budget is stored (I12).
+   * ChargingStationMaxProfile, answered only after the budget is stored (I12). The budget decides
+   * which profile and which clear it takes (I14): only the CSMS load management profile.
    */
   budget: {
     set(request: Record<string, unknown>): Promise<'Accepted' | 'Rejected'>;
-    clear(): Promise<'Accepted' | 'Unknown'>;
+    clear(request: Record<string, unknown>): Promise<'Accepted' | 'Unknown'>;
   };
 }
 
@@ -249,15 +250,11 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
         status: await o.budget.set(req as unknown as Record<string, unknown>),
       },
     }),
-    // The CSMS clears the budget it set (its load management profile); the zone root's capacity
-    // then bounds the zone. A clear of another purpose names no budget: Unknown.
-    ClearChargingProfile: async (req: ClearChargingProfileRequest) => {
-      const purpose = req.chargingProfileCriteria?.chargingProfilePurpose;
-      if (purpose !== undefined && purpose !== 'ChargingStationMaxProfile') {
-        return { payload: { status: 'Unknown' } };
-      }
-      return { payload: { status: await o.budget.clear() } };
-    },
+    // The CSMS clears the budget it set by its profile id; the zone root's capacity then bounds
+    // the zone. Every other clear (another id, or by criteria alone) is Unknown (I14).
+    ClearChargingProfile: async (req: ClearChargingProfileRequest) => ({
+      payload: { status: await o.budget.clear(req as unknown as Record<string, unknown>) },
+    }),
     TriggerMessage: (req: TriggerMessageRequest) => {
       if (req.evse !== undefined) return Promise.resolve({ payload: { status: 'Rejected' } });
       if (req.requestedMessage === 'BootNotification') {

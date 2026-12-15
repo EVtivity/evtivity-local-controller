@@ -5,9 +5,11 @@ import { DEFAULT_TARIFF_LOAD_PRIORITY } from '@evtivity/load-rules/load-allocati
 import type {
   EvseSessionInfo,
   HierarchyNode,
+  PhaseLoad,
   StationPowerInfo,
 } from '@evtivity/load-rules/load-management-model';
 import {
+  fixedPhaseLoad,
   nodeCapacityKw,
   ownFixedKw,
   withCutOffReserve,
@@ -71,6 +73,19 @@ export function rootKw(root: HierarchyNode): number {
 }
 
 /**
+ * The per-phase capacity of a three-phase zone root under a budget (plan 10.6, review H1): the
+ * CSMS counts a budget in A per phase as a third on each phase, and the rules subtract the safety
+ * margin's third and each phase's own share of the fixed loads (`fixedPhaseLoad`) from the
+ * per-phase capacity. One capacity holds every phase, so it adds the lowest phase share: no phase
+ * then leaves its members more than budget/3.
+ */
+export function budgetPerPhaseKw(root: HierarchyNode, budgetKw: number): number {
+  const fixed: PhaseLoad = { L1: 0, L2: 0, L3: 0 };
+  fixedPhaseLoad(root, new Map(), fixed);
+  return budgetKw / 3 + root.safetyMarginKw / 3 + Math.min(fixed.L1, fixed.L2, fixed.L3);
+}
+
+/**
  * The tree one cycle allocates (plan 10.6): the configured tree with each member's live state,
  * the members the CSMS link loss holds in a cut-off reserve (`withCutOffReserve`, F39), and the
  * root bounded so its members together get at most `budgetKw` (I11). The zone's fixed loads stay
@@ -100,11 +115,10 @@ export function liveZoneTree(
   const tree = live(root);
   const fixedKw = subtreeFixedKw(root);
   const bound = budgetKw + root.safetyMarginKw + fixedKw;
-  // A three-phase budget in A holds each phase to a third (the CSMS counts it so); every fixed
-  // load counts in full on each phase, the safe side.
+  const budgetPhaseKw = budgetPerPhaseKw(root, budgetKw);
   const perPhase =
     root.phases === 3
-      ? Math.min(root.perPhaseCapacityKw ?? Number.POSITIVE_INFINITY, budgetKw / 3 + fixedKw)
+      ? Math.min(root.perPhaseCapacityKw ?? Number.POSITIVE_INFINITY, budgetPhaseKw)
       : root.perPhaseCapacityKw;
   return [
     {

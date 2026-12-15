@@ -550,7 +550,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     lcCertificate,
     budget: {
       set: (request) => balancer.onBudget(request),
-      clear: () => balancer.onBudgetClear(),
+      clear: (request) => balancer.onBudgetClear(request),
     },
     authData: {
       listVersion: async () => Number((await store.getConfig('LocalAuthListCtrlr.Version')) ?? '0'),

@@ -22,7 +22,9 @@ import {
 import { cutsBeforeRaises, stationProfileWatts } from '@evtivity/load-rules/load-management-rules';
 import {
   buildLoadManagementProfile,
+  LOAD_MANAGEMENT_PROFILE_ID,
   LOAD_MANAGEMENT_REFRESH_MS,
+  LOAD_MANAGEMENT_STACK_LEVEL,
   profileLimitKw,
 } from '@evtivity/load-rules/load-management-profiles';
 import { EPSILON_KW, LOAD_MANAGEMENT_CYCLE_MS } from '@evtivity/load-rules/load-management-model';
@@ -54,10 +56,16 @@ export interface LoadBalancer {
   zoneBudgetKw(): number;
   /** DataTransfer `ZoneConfig` on the own connection (plan 7.6). */
   onZoneConfig(data: unknown): Promise<'Accepted' | 'Rejected'>;
-  /** The CSMS budget: `SetChargingProfile` on the own connection, evse 0, `ChargingStationMaxProfile`. */
+  /**
+   * The CSMS budget: `SetChargingProfile` on the own connection, evse 0, the load management
+   * `ChargingStationMaxProfile` (its id and stack level, no validTo); every other one is Rejected.
+   */
   onBudget(request: Record<string, unknown>): Promise<'Accepted' | 'Rejected'>;
-  /** `ClearChargingProfile` on the own connection: the budget is gone, the root capacity bounds. */
-  onBudgetClear(): Promise<'Accepted' | 'Unknown'>;
+  /**
+   * `ClearChargingProfile` on the own connection: only a clear by the budget profile id removes
+   * the budget (the root capacity then bounds); every other clear is Unknown.
+   */
+  onBudgetClear(request: Record<string, unknown>): Promise<'Accepted' | 'Unknown'>;
   /** A cycle soon (a session started or ended, a member booted or connected). */
   trigger(): void;
   /** Resolves once the running cycle, if any, ended. */
@@ -95,6 +103,20 @@ interface StationCommand extends LimitSendCommand {
 
 export const MODULE = 'load-balancer';
 export const TASK = '5.2';
+
+/**
+ * The budget profile (plan 10.6, I14): the profile the CSMS cycle sends the controller, with the
+ * fixed load management id and stack level (the CSMS gives the controller no credit profile, so
+ * a profile with validTo is never the budget).
+ */
+function isBudgetProfile(profile: Record<string, unknown>): boolean {
+  return (
+    profile['id'] === LOAD_MANAGEMENT_PROFILE_ID &&
+    profile['stackLevel'] === LOAD_MANAGEMENT_STACK_LEVEL &&
+    profile['chargingProfilePurpose'] === 'ChargingStationMaxProfile' &&
+    profile['validTo'] === undefined
+  );
+}
 
 export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   const records = new ZoneRecords(o.store);
@@ -400,7 +422,9 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       if (!o.active() || config == null || request['evseId'] !== 0 || profile == null) {
         return 'Rejected';
       }
-      if (profile['chargingProfilePurpose'] !== 'ChargingStationMaxProfile') return 'Rejected';
+      // I14 (review M1): only the CSMS load management profile is the budget; any other profile
+      // (another id or stack level, a credit with validTo, another purpose) is refused.
+      if (!isBudgetProfile(profile)) return 'Rejected';
       const root = config.root;
       const schedule = (
         profile['chargingSchedule'] as { chargingRateUnit?: unknown }[] | undefined
@@ -416,7 +440,10 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       soon();
       return 'Accepted';
     },
-    async onBudgetClear() {
+    async onBudgetClear(request) {
+      // I14 (review M1): only a clear that names the budget profile id removes the budget; a clear
+      // by purpose, stack level or evse alone, or of another id, leaves it in place.
+      if (request['chargingProfileId'] !== LOAD_MANAGEMENT_PROFILE_ID) return 'Unknown';
       if (budget.storedKw() == null) return 'Unknown';
       await budget.set(null, o.scheduler.now());
       soon();

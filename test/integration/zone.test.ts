@@ -126,7 +126,8 @@ function budget(amps: number): Record<string, unknown> {
   return {
     evseId: 0,
     chargingProfile: {
-      id: 100,
+      // The CSMS load management profile id (LOAD_MANAGEMENT_PROFILE_ID): the only budget (I14).
+      id: 1_000_000_000,
       stackLevel: 1,
       chargingProfilePurpose: 'ChargingStationMaxProfile',
       chargingProfileKind: 'Absolute',

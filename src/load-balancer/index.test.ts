@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { profileLimitKw } from '@evtivity/load-rules/load-management-profiles';
+import {
+  buildLoadManagementProfile,
+  LOAD_MANAGEMENT_PROFILE_ID,
+  profileLimitKw,
+} from '@evtivity/load-rules/load-management-profiles';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger } from '../testing/fakes.js';
 import { ZoneState } from '../zone/state.js';
@@ -109,7 +113,7 @@ function budgetRequest(amps: number): Record<string, unknown> {
   return {
     evseId: 0,
     chargingProfile: {
-      id: 100,
+      id: LOAD_MANAGEMENT_PROFILE_ID,
       stackLevel: 1,
       chargingProfilePurpose: 'ChargingStationMaxProfile',
       chargingProfileKind: 'Absolute',
@@ -123,6 +127,9 @@ function budgetRequest(amps: number): Record<string, unknown> {
     },
   };
 }
+
+/** The CSMS's clear of the budget: by the load management profile id. */
+const clearById = { chargingProfileId: LOAD_MANAGEMENT_PROFILE_ID };
 
 type Reply = 'Accepted' | 'Rejected' | 'none';
 
@@ -297,9 +304,146 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
     store.failWrites = false;
     expect(await lb.onBudget(budgetRequest(10))).toBe('Accepted');
     expect(lb.zoneBudgetKw()).toBeCloseTo(6.9, 6);
-    expect(await lb.onBudgetClear()).toBe('Accepted');
+    expect(await lb.onBudgetClear(clearById)).toBe('Accepted');
     expect(lb.zoneBudgetKw()).toBe(50);
-    expect(await lb.onBudgetClear()).toBe('Unknown');
+    expect(await lb.onBudgetClear(clearById)).toBe('Unknown');
+  });
+
+  it('I14: the CSMS budget profile is accepted, and a clear by its id removes it', async () => {
+    await lb.onZoneConfig(zoneConfig());
+    // The exact profile the CSMS cycle sends the controller (its pseudo station's rate).
+    const csmsBudget = buildLoadManagementProfile(20 * 230 * 3, new Date(scheduler.now()), {
+      rateUnit: 'A',
+      voltageV: 230,
+      phases: 3,
+      profileId: LOAD_MANAGEMENT_PROFILE_ID,
+    });
+    expect(await lb.onBudget(csmsBudget)).toBe('Accepted');
+    expect(lb.zoneBudgetKw()).toBeCloseTo(13.8, 6);
+    expect(await lb.onBudgetClear(clearById)).toBe('Accepted');
+    expect(lb.zoneBudgetKw()).toBe(50);
+    expect(JSON.parse(store.budget.value ?? '{}')).toMatchObject({ kw: null });
+  });
+
+  it('I14: a generic limit and any other clear sent to the controller are refused, the budget unchanged', async () => {
+    await lb.onZoneConfig(zoneConfig());
+    expect(await lb.onBudget(budgetRequest(20))).toBe('Accepted');
+    const stored = store.budget.value;
+    const generic = (profile: Record<string, unknown>): Record<string, unknown> => ({
+      evseId: 0,
+      chargingProfile: {
+        id: 7,
+        stackLevel: 0,
+        chargingProfilePurpose: 'ChargingStationMaxProfile',
+        chargingProfileKind: 'Absolute',
+        chargingSchedule: [
+          {
+            id: 1,
+            chargingRateUnit: 'W',
+            chargingSchedulePeriod: [{ startPeriod: 0, limit: 100_000 }],
+          },
+        ],
+        ...profile,
+      },
+    });
+    const validTo = new Date(scheduler.now() + 60_000).toISOString();
+    const refused = [
+      generic({}),
+      generic({ id: LOAD_MANAGEMENT_PROFILE_ID }),
+      generic({ stackLevel: 1 }),
+      generic({ id: LOAD_MANAGEMENT_PROFILE_ID + 1, stackLevel: 2, validTo }),
+      generic({ id: LOAD_MANAGEMENT_PROFILE_ID, stackLevel: 1, validTo }),
+    ];
+    for (const request of refused) expect(await lb.onBudget(request)).toBe('Rejected');
+    const clears = [
+      {},
+      { chargingProfileId: 7 },
+      { chargingProfileId: LOAD_MANAGEMENT_PROFILE_ID + 1 },
+      { chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' } },
+      { chargingProfileCriteria: { evseId: 0, stackLevel: 1 } },
+    ];
+    for (const request of clears) expect(await lb.onBudgetClear(request)).toBe('Unknown');
+    expect(store.budget.value).toBe(stored);
+    expect(lb.zoneBudgetKw()).toBeCloseTo(13.8, 6);
+  });
+
+  it('I13: the zone budget is the lower of the stored budget and the root capacity', async () => {
+    await lb.onZoneConfig(zoneConfig());
+    // 200 A on 230 V three-phase is 138 kW, above the 50 kW root.
+    expect(await lb.onBudget(budgetRequest(200))).toBe('Accepted');
+    expect(lb.zoneBudgetKw()).toBe(50);
+    await run();
+    expect(statuses.at(-1)).toMatchObject({ budgetKw: 50 });
+    expect(await lb.onBudget(budgetRequest(20))).toBe('Accepted');
+    await run();
+    expect(statuses.at(-1)?.['budgetKw']).toBeCloseTo(13.8, 6);
+  });
+
+  it('L14: an unreadable budget record counts as a budget of 0, never as no budget', async () => {
+    for (const value of ['not json', 'null', '{}', '{"kw":-1}', '{"kw":"30"}']) {
+      lb.close();
+      store = new MemoryZoneStore();
+      store.budget = { version: 1, value };
+      state = new ZoneState();
+      state.connected('CS1');
+      state.connected('CS2');
+      scheduler = new ManualScheduler(1_000_000);
+      config = undefined;
+      sent = [];
+      statuses = [];
+      lb = build();
+      await lb.init();
+      await lb.onZoneConfig(zoneConfig());
+      expect(lb.zoneBudgetKw()).toBe(0);
+      startSession('CS1', `T-${value}`);
+      await run();
+      await run(10_000);
+      expect(heldTotal()).toBe(0);
+      expect(statuses.at(-1)).toMatchObject({ budgetKw: 0 });
+    }
+  });
+
+  it('H1: each phase leaves the members at most budget/3 beside its own share of the fixed loads', async () => {
+    // A 100 kW three-phase zone root with 30 kW of fixed load spread over its phases, and three
+    // single-phase 7.4 kW stations on L1. A 30 kW budget (43.5 A per phase) is 10 kW per phase.
+    const singlePhase = (n: number): Record<string, unknown> => ({
+      ...station(n),
+      maxPowerKw: 7.4,
+      circuitPhases: 1,
+      circuitCapacityKw: 22.2,
+      stationEvses: [
+        { evseNumber: 1, unitId: null, kind: 'ac', typedKind: 'ac', ratingA: 32, ratingKw: 7.4 },
+      ],
+    });
+    const zone = zoneConfig();
+    const root = zone['root'] as Record<string, unknown>;
+    root['maxContinuousKw'] = 100;
+    root['unmanagedLoadKw'] = 30;
+    const circuit = (root['children'] as Record<string, unknown>[])[0] as Record<string, unknown>;
+    circuit['phases'] = 1;
+    circuit['phaseConnections'] = 'L1';
+    circuit['maxContinuousKw'] = 22.2;
+    circuit['stations'] = [singlePhase(1), singlePhase(2), singlePhase(3)];
+    expect(await lb.onZoneConfig(zone)).toBe('Accepted');
+    expect(await lb.onBudget(budgetRequest(30_000 / (230 * 3)))).toBe('Accepted');
+    state.connected('CS3');
+    startSession('CS1', 'T1');
+    startSession('CS2', 'T2');
+    startSession('CS3', 'T3');
+    const onL1 = (): number => {
+      const latest = new Map<string, number>();
+      for (const s of sent) {
+        const profile = s.payload['chargingProfile'];
+        latest.set(
+          s.stationId,
+          profileLimitKw(profile, { rateUnit: 'A', voltageV: 230, phases: 1 }) ?? Number.NaN,
+        );
+      }
+      return [...latest.values()].reduce((a, b) => a + b, 0);
+    };
+    for (let i = 0; i < 3; i++) await run(10_000);
+    expect(onL1()).toBeLessThanOrEqual(10 + 1e-6);
+    expect(onL1()).toBeGreaterThan(9);
   });
 
   it('refuses a budget that is not a ChargingStationMaxProfile on evse 0', async () => {

@@ -12,7 +12,10 @@
 
 import { describe, expect, it } from 'vitest';
 import { EPSILON_KW } from '@evtivity/load-rules/load-management-model';
-import { profileLimitKw } from '@evtivity/load-rules/load-management-profiles';
+import {
+  LOAD_MANAGEMENT_PROFILE_ID,
+  profileLimitKw,
+} from '@evtivity/load-rules/load-management-profiles';
 import { createLoadBalancer, type LoadBalancer } from '../../src/load-balancer/index.js';
 import { ManualScheduler } from '../../src/lib/scheduler.js';
 import { memoryLogger } from '../../src/testing/fakes.js';
@@ -121,7 +124,7 @@ function budgetRequest(amps: number): Record<string, unknown> {
   return {
     evseId: 0,
     chargingProfile: {
-      id: 100,
+      id: LOAD_MANAGEMENT_PROFILE_ID,
       stackLevel: 1,
       chargingProfilePurpose: 'ChargingStationMaxProfile',
       chargingProfileKind: 'Absolute',

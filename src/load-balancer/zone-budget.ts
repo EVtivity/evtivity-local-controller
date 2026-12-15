@@ -13,16 +13,23 @@ interface BudgetRecord {
   receivedAtMs: number;
 }
 
+/** What an unreadable budget record counts as (L14, P9): a budget of 0, never no budget. */
+const UNREADABLE: BudgetRecord = { kw: 0, receivedAtMs: 0 };
+
 function parseBudget(value: string | null): BudgetRecord | null {
   if (value == null) return null;
   try {
-    const parsed = JSON.parse(value) as Partial<BudgetRecord>;
+    const parsed = JSON.parse(value) as Partial<BudgetRecord> | null;
+    if (parsed == null || typeof parsed !== 'object') return UNREADABLE;
     const kw = parsed.kw;
-    if (kw !== null && (typeof kw !== 'number' || !Number.isFinite(kw) || kw < 0)) return null;
-    return { kw: kw ?? null, receivedAtMs: parsed.receivedAtMs ?? 0 };
+    if (kw === undefined) return UNREADABLE;
+    if (kw !== null && (typeof kw !== 'number' || !Number.isFinite(kw) || kw < 0)) {
+      return UNREADABLE;
+    }
+    return { kw, receivedAtMs: parsed.receivedAtMs ?? 0 };
   } catch {
-    // fail-open: an unreadable budget is no budget; the zone root's capacity bounds the zone.
-    return null;
+    // fail-closed (I1, LCD-71): the zone holds its members at 0 until the CSMS sends a budget.
+    return UNREADABLE;
   }
 }
 
