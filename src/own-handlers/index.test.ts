@@ -12,6 +12,7 @@ import { OwnBootFlow, REPORT_CHUNK, createOwnHandlers, type OwnLink } from './in
 let scheduler: ManualScheduler;
 let calls: { action: string; payload: Record<string, unknown> }[];
 let resets: string[];
+let budgets: unknown[];
 let model: DeviceModel;
 let flow: OwnBootFlow;
 let handlers: ReturnType<typeof createOwnHandlers>;
@@ -23,6 +24,7 @@ beforeEach(async () => {
   scheduler = new ManualScheduler(Date.parse('2026-12-12T10:00:00.000Z'));
   calls = [];
   resets = [];
+  budgets = [];
   bootStatus = 'Pending';
   list = { version: 0, entries: new Map(), cacheCleared: 0 };
   certificate = { dnsName: true, forced: 0 };
@@ -59,6 +61,16 @@ beforeEach(async () => {
     logger,
     onReset: (t) => resets.push(t),
     onDataTransfer: () => Promise.resolve({ status: 'UnknownVendorId' }),
+    budget: {
+      set: (request) => {
+        budgets.push(request);
+        return Promise.resolve('Accepted');
+      },
+      clear: () => {
+        budgets.push('clear');
+        return Promise.resolve('Accepted');
+      },
+    },
     onCertificateSigned: () => Promise.resolve({ status: 'Rejected', reason: 'no open request' }),
     lcCertificate: {
       canRequest: () => certificate.dnsName,
@@ -286,5 +298,49 @@ describe('own connection handlers (plan 7.3)', () => {
     });
     scheduler.advance(0);
     expect(certificate.forced).toBe(0);
+  });
+});
+
+describe('the zone budget on the own connection (plan 8.4, safety spec 10.6)', () => {
+  const profile = {
+    evseId: 0,
+    chargingProfile: {
+      id: 100,
+      stackLevel: 1,
+      chargingProfilePurpose: 'ChargingStationMaxProfile',
+      chargingProfileKind: 'Absolute',
+      chargingSchedule: [
+        {
+          id: 1,
+          chargingRateUnit: 'A',
+          startSchedule: '2026-12-15T00:00:00Z',
+          chargingSchedulePeriod: [{ startPeriod: 0, limit: 40 }],
+        },
+      ],
+    },
+  };
+
+  it('hands a validated SetChargingProfile to the budget and answers its status', async () => {
+    const result = await handlers.handle('SetChargingProfile', profile);
+    expect(result).toEqual({ payload: { status: 'Accepted' } });
+    expect(budgets).toEqual([profile]);
+  });
+
+  it('refuses an invalid SetChargingProfile before the budget sees it', async () => {
+    const result = await handlers.handle('SetChargingProfile', { evseId: 0 });
+    expect(result).toMatchObject({ error: { code: 'FormatViolation' } });
+    expect(budgets).toEqual([]);
+  });
+
+  it('clears the budget on a ClearChargingProfile by id or of its purpose, not of another', async () => {
+    expect(await handlers.handle('ClearChargingProfile', { chargingProfileId: 100 })).toEqual({
+      payload: { status: 'Accepted' },
+    });
+    expect(
+      await handlers.handle('ClearChargingProfile', {
+        chargingProfileCriteria: { chargingProfilePurpose: 'TxDefaultProfile' },
+      }),
+    ).toEqual({ payload: { status: 'Unknown' } });
+    expect(budgets).toEqual(['clear']);
   });
 });

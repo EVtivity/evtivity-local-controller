@@ -5,11 +5,13 @@ import {
   ActionRegistry,
   OcppErrorCode,
   type CertificateSignedRequest,
+  type ClearChargingProfileRequest,
   type DataTransferRequest,
   type GetBaseReportRequest,
   type GetVariablesRequest,
   type ResetRequest,
   type SendLocalListRequest,
+  type SetChargingProfileRequest,
   type SetVariablesRequest,
   type TriggerMessageRequest,
 } from '@evtivity/ocpp-protocol';
@@ -53,6 +55,14 @@ export interface OwnHandlersOptions {
   authData: LocalAuthData;
   /** The LCCertificate requests, for the CSMS's trigger (docs/decisions.md LCD-53). */
   lcCertificate: Pick<LcCertificate, 'canRequest' | 'forceRequest'>;
+  /**
+   * The zone budget (plan 8.4, safety spec 10.6): SetChargingProfile on evse 0 with a
+   * ChargingStationMaxProfile, answered only after the budget is stored (I12).
+   */
+  budget: {
+    set(request: Record<string, unknown>): Promise<'Accepted' | 'Rejected'>;
+    clear(): Promise<'Accepted' | 'Unknown'>;
+  };
 }
 
 /** True for the customData of a TriggerMessage that asks for the LCCertificate (LCD-53). */
@@ -88,6 +98,8 @@ export const HANDLED_ACTIONS = [
   'SendLocalList',
   'GetLocalListVersion',
   'ClearCache',
+  'SetChargingProfile',
+  'ClearChargingProfile',
 ] as const;
 
 type Registry = Record<
@@ -205,6 +217,20 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
         o.logger.error({ err }, 'authorization cache not cleared');
         return { payload: { status: 'Rejected' } };
       }
+    },
+    SetChargingProfile: async (req: SetChargingProfileRequest) => ({
+      payload: {
+        status: await o.budget.set(req as unknown as Record<string, unknown>),
+      },
+    }),
+    // The CSMS clears the budget it set (its load management profile); the zone root's capacity
+    // then bounds the zone. A clear of another purpose names no budget: Unknown.
+    ClearChargingProfile: async (req: ClearChargingProfileRequest) => {
+      const purpose = req.chargingProfileCriteria?.chargingProfilePurpose;
+      if (purpose !== undefined && purpose !== 'ChargingStationMaxProfile') {
+        return { payload: { status: 'Unknown' } };
+      }
+      return { payload: { status: await o.budget.clear() } };
     },
     TriggerMessage: (req: TriggerMessageRequest) => {
       if (req.evse !== undefined) return Promise.resolve({ payload: { status: 'Rejected' } });

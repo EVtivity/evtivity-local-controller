@@ -91,3 +91,36 @@ describe('1.6 cut-off procedure (plan 7.8)', () => {
     expect(cutOff.refusesReconnect('CS16')).toBe(false);
   });
 });
+
+describe('cut-off reserve release (plan 7.8, F12)', () => {
+  it('ends the reserve when the station is back or leaves before its limit holds, not when closed', async () => {
+    const scheduler = new ManualScheduler();
+    const released: string[] = [];
+    let state: CutOffLimitState = 'pending';
+    const cutOff = new CutOffProcedure({
+      limits: { putInForce: () => Promise.resolve(state), release: (id) => released.push(id) },
+      linkUp: () => false,
+      scheduler,
+      logger: memoryLogger().logger,
+    });
+    let closed = 0;
+    cutOff.memberLost('A', () => {
+      closed++;
+      cutOff.forget('A');
+    });
+    await settle();
+    state = 'in_force';
+    scheduler.advance(CUT_OFF_RECHECK_MS);
+    await settle();
+    expect(closed).toBe(1);
+    // Closed by the procedure: the reserve stays while the station is away.
+    expect(released).toEqual([]);
+    expect(cutOff.memberBack('A')).toBe(true);
+    expect(released).toEqual(['A']);
+    state = 'pending';
+    cutOff.memberLost('B', () => undefined);
+    await settle();
+    cutOff.forget('B');
+    expect(released).toEqual(['A', 'B']);
+  });
+});

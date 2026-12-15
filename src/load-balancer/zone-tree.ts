@@ -1,0 +1,116 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import { DEFAULT_TARIFF_LOAD_PRIORITY } from '@evtivity/load-rules/load-allocation';
+import type {
+  EvseSessionInfo,
+  HierarchyNode,
+  StationPowerInfo,
+} from '@evtivity/load-rules/load-management-model';
+import {
+  nodeCapacityKw,
+  ownFixedKw,
+  withCutOffReserve,
+} from '@evtivity/load-rules/load-management-rules';
+import type { ZoneState } from '../zone/state.js';
+
+/** The rating an EVSE without one in the configuration counts at, A per phase (22 kW Type 2). */
+const UNRATED_A = 32;
+
+function liveStation(station: StationPowerInfo, state: ZoneState): StationPowerInfo {
+  const readings = state.readings(station.stationId);
+  const evses = new Map((station.stationEvses ?? []).map((e) => [e.evseNumber, e]));
+  const sessions: EvseSessionInfo[] = state.sessions(station.stationId).map((s) => {
+    const evse = evses.get(s.evseNumber);
+    const reading = readings.get(s.evseNumber);
+    return {
+      sessionId: `${station.stationId}:${s.transactionId}`,
+      transactionId: s.transactionId,
+      evseDbId: `${station.id}:${String(s.evseNumber)}`,
+      evseNumber: s.evseNumber,
+      unitId: evse?.unitId ?? null,
+      kind: evse?.kind ?? 'ac',
+      ratingKw: evse?.ratingKw ?? null,
+      ratingA: evse?.ratingA ?? UNRATED_A,
+      tariffId: null,
+      tariffMaxCurrentA: null,
+      // F57: the LC has no tariff data, so every session ranks at the default tariff priority.
+      tariffLoadPriority: DEFAULT_TARIFF_LOAD_PRIORITY,
+      phases: null,
+      startedAt: new Date(s.startedAtMs),
+      drawKw: reading?.kw ?? null,
+      drawAtMs: reading?.atMs ?? null,
+    };
+  });
+  const evseDrawKw: Record<string, number> = {};
+  let drawKw = 0;
+  for (const [evse, reading] of readings) {
+    evseDrawKw[`${station.id}:${String(evse)}`] = reading.kw;
+    drawKw += reading.kw;
+  }
+  return {
+    ...station,
+    currentDrawKw: drawKw,
+    phasePowerKw: null,
+    isOnline: state.isOnline(station.stationId),
+    hasActiveSession: sessions.length > 0,
+    departureTime: null,
+    sessions,
+    evseDrawKw,
+    drawMeasured: readings.size > 0,
+  };
+}
+
+function subtreeFixedKw(node: HierarchyNode): number {
+  return node.children.reduce((sum, child) => sum + subtreeFixedKw(child), ownFixedKw(node));
+}
+
+/** The zone root's own capacity for its stations and fixed loads, kW (no budget). */
+export function rootKw(root: HierarchyNode): number {
+  return Math.max(0, nodeCapacityKw(root));
+}
+
+/**
+ * The tree one cycle allocates (plan 10.6): the configured tree with each member's live state,
+ * the members the CSMS link loss holds in a cut-off reserve (`withCutOffReserve`, F39), and the
+ * root bounded so its members together get at most `budgetKw` (I11). The zone's fixed loads stay
+ * counted beside the budget, as the CSMS counts them outside it.
+ */
+export function liveZoneTree(
+  root: HierarchyNode,
+  state: ZoneState,
+  budgetKw: number,
+  reserve: ReadonlySet<string>,
+  nowMs: number,
+): HierarchyNode[] {
+  const live = (node: HierarchyNode): HierarchyNode => {
+    const stations = withCutOffReserve(
+      node.stations.map((s) => liveStation(s, state)),
+      reserve,
+      nowMs,
+    );
+    return {
+      ...node,
+      currentDrawKw: 0,
+      phaseLoad: null,
+      stations,
+      children: node.children.map(live),
+    };
+  };
+  const tree = live(root);
+  const fixedKw = subtreeFixedKw(root);
+  const bound = budgetKw + root.safetyMarginKw + fixedKw;
+  // A three-phase budget in A holds each phase to a third (the CSMS counts it so); every fixed
+  // load counts in full on each phase, the safe side.
+  const perPhase =
+    root.phases === 3
+      ? Math.min(root.perPhaseCapacityKw ?? Number.POSITIVE_INFINITY, budgetKw / 3 + fixedKw)
+      : root.perPhaseCapacityKw;
+  return [
+    {
+      ...tree,
+      maxContinuousKw: Math.min(tree.maxContinuousKw, bound),
+      perPhaseCapacityKw: perPhase,
+    },
+  ];
+}

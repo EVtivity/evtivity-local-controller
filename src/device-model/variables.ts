@@ -34,10 +34,10 @@ export type LcFunction = (typeof LC_FUNCTIONS)[number];
 
 /**
  * The functions this build supports (the `valuesList` of `LocalController.Functions`).
- * `LocalLoadBalancing` joins with the zone cycle (plan Phase 5); until a build does power sharing,
- * it is not offered and SetVariables refuses it (docs/decisions.md LCD-39).
+ * `LocalLoadBalancing` runs the zone cycle of plan Phase 5 (docs/decisions.md LCD-54).
  */
 export const SUPPORTED_FUNCTIONS: readonly LcFunction[] = [
+  'LocalLoadBalancing',
   'AuthorizationCache',
   'LocalAuthorizationList',
   'Proxy',

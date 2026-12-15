@@ -19,7 +19,8 @@ import { CsmsClock } from './lib/csms-clock.js';
 import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
 import { systemScheduler, type Scheduler } from './lib/scheduler.js';
-import { CutOffProcedure, NO_LOCAL_LIMITS } from './ocpp16/index.js';
+import { createLoadBalancer, type LoadBalancer } from './load-balancer/index.js';
+import { CutOffProcedure } from './ocpp16/index.js';
 import { HeldMessages, OfflineQueue, RETRY_HELD_MESSAGES_ID } from './offline-queue/index.js';
 import {
   LcCertificate,
@@ -29,6 +30,8 @@ import {
 } from './own-handlers/index.js';
 import { StationServer } from './station-server/index.js';
 import { openStore, type Store } from './store/index.js';
+import { ZONE_CONFIG_MESSAGE_ID, ZONE_STATUS_MESSAGE_ID } from './zone/config.js';
+import { ZoneState } from './zone/state.js';
 
 /** How often the LC checks whether its server certificate needs renewal (D12). */
 export const LC_CERTIFICATE_CHECK_MS = 6 * 60 * 60 * 1000;
@@ -201,8 +204,45 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     cacheLifetimeS: () => deviceModel.integer('AuthCacheCtrlr', 'LifeTime'),
   });
   const ownLinkUp = (): boolean => own.isOpen();
+  // Local power sharing (plan Phase 5): the live member state and the zone cycle.
+  const zone: { balancer?: LoadBalancer } = {};
+  const zoneState = new ZoneState(() => zone.balancer?.trigger());
+  const protocols = new Map<string, string>();
+  const balancer = createLoadBalancer({
+    store,
+    state: zoneState,
+    config: {
+      read: () => deviceModel.internal('lc:zoneConfig'),
+      write: (json, hash) =>
+        deviceModel.setInternal({ 'lc:zoneConfig': json, 'lc:zoneConfigHash': hash }),
+    },
+    active: () => deviceModel.hasFunction('LocalLoadBalancing'),
+    call: (stationId, action, payload) => {
+      const session = members.session(stationId);
+      return session === undefined
+        ? Promise.reject(new Error('the station is not connected'))
+        : session.callStation(action, payload);
+    },
+    protocolOf: (stationId) => protocols.get(stationId),
+    scheduler,
+    logger,
+    reportStatus: (status) => {
+      if (bootFlow.state() !== 'accepted') return;
+      own
+        .call('DataTransfer', {
+          vendorId: LC_VENDOR_ID,
+          messageId: ZONE_STATUS_MESSAGE_ID,
+          data: status,
+        })
+        .catch((err: unknown) => {
+          logger.warn({ err }, 'zone status not sent; sent again after the next cycle');
+        });
+    },
+  });
+  zone.balancer = balancer;
+  await balancer.init();
   const cutOff = new CutOffProcedure({
-    limits: NO_LOCAL_LIMITS,
+    limits: balancer.cutOffLimits,
     linkUp: ownLinkUp,
     scheduler,
     logger,
@@ -237,40 +277,59 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       storeFull: () => storeFull,
     },
     cutOff,
-    createSession:
-      o.createSession ??
-      ((pair) =>
-        createBridgeSession(pair, {
-          functions: () => deviceModel.functions(),
-          store,
-          scheduler,
-          logger,
-          messageTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
-          offline: {
-            queue: offlineQueue,
-            statuses: store,
-            auth: authorizer,
-            clock,
-            heartbeatIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'HeartbeatInterval'),
-            offlineThresholdS: () => deviceModel.integer('OCPPCommCtrlr', 'OfflineThreshold'),
-            localBootResponse: () =>
-              deviceModel.value('LocalController', 'LocalBootNotificationResponse') ?? 'Pending',
-            messageAttempts: () =>
-              deviceModel.integer('OCPPCommCtrlr', 'MessageAttempts', 'TransactionEvent'),
-            messageAttemptIntervalS: () =>
-              deviceModel.integer('OCPPCommCtrlr', 'MessageAttemptInterval', 'TransactionEvent'),
-            storeFull: () => storeFull,
-            securityEvent: (type, techInfo) => {
-              securityEvents.report(type, techInfo);
-              if (bootFlow.state() === 'accepted') void securityEvents.flush();
-            },
-            heldChanged: () => {
-              heldMessages.report();
-            },
-          },
-          onBootRefused: dropCredentials,
-        })),
+    createSession: (pair) => {
+      protocols.set(pair.stationId, pair.protocol);
+      zoneState.connected(pair.stationId);
+      const session = (o.createSession ?? bridgeSession)(pair);
+      return {
+        ...session,
+        stop: () => {
+          zoneState.disconnected(pair.stationId);
+          session.stop();
+        },
+      };
+    },
   });
+  function bridgeSession(pair: Parameters<SessionFactory>[0]): ReturnType<SessionFactory> {
+    return createBridgeSession(pair, {
+      functions: () => deviceModel.functions(),
+      store,
+      scheduler,
+      logger,
+      messageTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
+      offline: {
+        queue: offlineQueue,
+        statuses: store,
+        auth: authorizer,
+        clock,
+        heartbeatIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'HeartbeatInterval'),
+        offlineThresholdS: () => deviceModel.integer('OCPPCommCtrlr', 'OfflineThreshold'),
+        localBootResponse: () =>
+          deviceModel.value('LocalController', 'LocalBootNotificationResponse') ?? 'Pending',
+        messageAttempts: () =>
+          deviceModel.integer('OCPPCommCtrlr', 'MessageAttempts', 'TransactionEvent'),
+        messageAttemptIntervalS: () =>
+          deviceModel.integer('OCPPCommCtrlr', 'MessageAttemptInterval', 'TransactionEvent'),
+        storeFull: () => storeFull,
+        securityEvent: (type, techInfo) => {
+          securityEvents.report(type, techInfo);
+          if (bootFlow.state() === 'accepted') void securityEvents.flush();
+        },
+        heldChanged: () => {
+          heldMessages.report();
+        },
+      },
+      onBootRefused: dropCredentials,
+      observe: {
+        call: (stationId, action, payload) => {
+          zoneState.observeCall(stationId, action, payload, scheduler.now());
+        },
+        result: (stationId, action, request, response) => {
+          zoneState.observeReply(stationId, action, request, response);
+        },
+      },
+    });
+  }
 
   const ownAuth: CsmsAuth =
     bootstrap.security.profile === 2
@@ -386,6 +445,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   }> => {
     if (req.vendorId !== LC_VENDOR_ID) return { status: 'UnknownVendorId' };
     if (req.messageId === RETRY_HELD_MESSAGES_ID) return heldMessages.retry(req.data);
+    if (req.messageId === ZONE_CONFIG_MESSAGE_ID) {
+      return { status: await balancer.onZoneConfig(req.data) };
+    }
     if (req.messageId !== 'MemberList') return { status: 'UnknownMessageId' };
     const list = parseMemberList(req.data);
     if (list === null) return { status: 'Rejected' };
@@ -412,6 +474,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     onDataTransfer,
     onCertificateSigned: (req) => lcCertificate.onCertificateSigned(req),
     lcCertificate,
+    budget: {
+      set: (request) => balancer.onBudget(request),
+      clear: () => balancer.onBudgetClear(),
+    },
     authData: {
       listVersion: async () => Number((await store.getConfig('LocalAuthListCtrlr.Version')) ?? '0'),
       writeList: (mode, version, entries) => store.writeLocalList(mode, version, entries),
@@ -489,6 +555,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     ownBoot: bootFlow.state(),
     stationServer: stationListening,
   }));
+  balancer.start();
   logger.info({ stationPort, members: memberList.list().length }, 'local controller running');
 
   return {
@@ -503,6 +570,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     async stop() {
       stopped = true;
       bootFlow.stop();
+      balancer.close();
       cutOff.stop();
       own.disconnect('stopping');
       members.closeAll('local controller stopping');

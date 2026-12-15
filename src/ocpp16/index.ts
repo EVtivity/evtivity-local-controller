@@ -15,6 +15,8 @@ export type CutOffLimitState = 'in_force' | 'not_needed' | 'pending';
  */
 export interface CutOffLimits {
   putInForce(stationId: string): Promise<CutOffLimitState>;
+  /** The station is back with the CSMS, or left before its limit held: its reserve ends. */
+  release?(stationId: string): void;
 }
 
 /**
@@ -94,11 +96,13 @@ export class CutOffProcedure {
    */
   memberBack(stationId: string): boolean {
     this.#cancel(stationId);
+    this.#o.limits.release?.(stationId);
     return this.#cut.delete(stationId);
   }
 
   /** The station left (its socket closed) before its limit was in force. */
   forget(stationId: string): void {
+    if (this.#waiting.has(stationId)) this.#o.limits.release?.(stationId);
     this.#cancel(stationId);
   }
 

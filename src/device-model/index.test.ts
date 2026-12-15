@@ -46,7 +46,7 @@ describe('the LC device model reports (plan 7.5)', () => {
       .find((e) => e.component.name === 'LocalController' && e.variable.name === 'Functions');
     expect(entry?.variableCharacteristics).toMatchObject({
       dataType: 'MemberList',
-      valuesList: 'AuthorizationCache,LocalAuthorizationList,Proxy',
+      valuesList: 'LocalLoadBalancing,AuthorizationCache,LocalAuthorizationList,Proxy',
     });
     expect(entry?.variableAttribute[0]).toMatchObject({ value: 'Proxy', mutability: 'ReadWrite' });
   });
@@ -99,10 +99,13 @@ describe('functions and the controller variables (LC01, LC02, LC03)', () => {
     expect(later.hasFunction('LocalLoadBalancing')).toBe(true);
   });
 
-  it('refuses LocalLoadBalancing until the zone cycle exists (docs/decisions.md LCD-39)', async () => {
+  it('offers LocalLoadBalancing with the zone cycle, never beside Proxy (docs/decisions.md LCD-54)', async () => {
+    const [refused] = await set('LocalController', 'Functions', 'LocalLoadBalancing,Proxy');
+    expect(refused?.attributeStatus).toBe('Rejected');
     const [result] = await set('LocalController', 'Functions', 'LocalLoadBalancing');
-    expect(result?.attributeStatus).toBe('Rejected');
-    expect(model.functions()).toEqual(['Proxy']);
+    expect(result?.attributeStatus).toBe('Accepted');
+    expect(model.functions()).toEqual(['LocalLoadBalancing']);
+    expect(get('SmartChargingCtrlr', 'Enabled')).toBe('true');
   });
 
   it('LC02.FR.010 reports AuthCacheCtrlr.Available as true', () => {

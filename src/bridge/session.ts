@@ -88,6 +88,19 @@ export interface BridgeDeps {
   offline?: OfflineServices;
   /** The CSMS refused the BootNotification the LC sent for the station (LC.098). */
   onBootRefused?: (stationId: string) => void;
+  /**
+   * Reads the member's messages for the zone state (plan 10.2 inputs): every CALL the station
+   * sends, relayed or answered locally, and the CSMS's result to a relayed one. Reading only.
+   */
+  observe?: {
+    call(stationId: string, action: string, payload: Record<string, unknown>): void;
+    result(
+      stationId: string,
+      action: string,
+      request: Record<string, unknown>,
+      response: Record<string, unknown>,
+    ): void;
+  };
 }
 
 /** How a pair handles station calls now (plan 12, table 7.4). */
@@ -509,6 +522,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     }
     if (message !== null && isCall(message)) {
       const [, id, action, payload] = message;
+      deps.observe?.call(stationId, action, payload);
       const local =
         offline !== undefined &&
         (mode === 'offline' || (mode === 'draining' && waitsBehindDrain(action, payload)));
@@ -541,6 +555,9 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       const request = stationCalls.get(message[1]);
       stationCalls.delete(message[1]);
       request?.timer.cancel();
+      if (request !== undefined && isCallResult(message)) {
+        deps.observe?.result(stationId, request.action, request.payload, message[2]);
+      }
       if (
         request?.cache === true &&
         isCallResult(message) &&
