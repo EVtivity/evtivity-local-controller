@@ -35,6 +35,12 @@ export type AdmitDecision =
   | {
       accept: true;
       protocol: OcppSubprotocol;
+      /**
+       * The CSMS accepted the credentials, or they matched the credentials cache (LC.080, LC.081).
+       * False for a station admitted only because AcceptConnectionWithoutAuthentication is on
+       * (LC.061): its password is never trusted.
+       */
+      verified: boolean;
       onOpen: (socket: WebSocket) => void;
       /** The station left while the CSMS side was opening. */
       onAbandon: () => void;
@@ -345,7 +351,7 @@ export class StationServer {
         !decision.accept && decision.replaced === true,
         !trusted,
       );
-      if (decision.accept) this.#trust.remember(stationId, password);
+      if (decision.accept && decision.verified) this.#trust.remember(stationId, password);
       else if (refused) this.#trust.forget(stationId);
     }
     if (!decision.accept) {

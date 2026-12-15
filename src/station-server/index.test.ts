@@ -104,6 +104,7 @@ describe('the station TLS server', () => {
         return Promise.resolve({
           accept: true,
           protocol: request.protocols[0] ?? 'ocpp2.1',
+          verified: true,
           onOpen: () => undefined,
           onAbandon: () => undefined,
         });
@@ -370,6 +371,53 @@ describe('the station TLS server', () => {
       expect(admitted).toHaveLength(3);
     });
 
+    it('never trusts a password admitted only without authentication (LC.061)', async () => {
+      for (const verified of [false, true]) {
+        let unverifiedOpen = true;
+        port = await freePort();
+        server = new StationServer({
+          host: '127.0.0.1',
+          port,
+          path: '/ocpp',
+          tls: { cert: pki.lcServerCert, key: pki.lcServerKey, clientCa: pki.caCert },
+          isMember: () => true,
+          admit: (request) =>
+            Promise.resolve(
+              unverifiedOpen && request.credentials.basic?.password === 'guess'
+                ? {
+                    accept: true as const,
+                    protocol: request.protocols[0] ?? 'ocpp2.1',
+                    verified,
+                    onOpen: () => undefined,
+                    onAbandon: () => undefined,
+                  }
+                : { accept: false as const, status: 401 as const, reason: 'wrong' },
+            ),
+          logger: memoryLogger().logger,
+          clock: new ManualClock(0),
+        });
+        await server.start();
+        const guess = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'guess' });
+        if (guess.ok) guess.socket.terminate();
+        unverifiedOpen = false;
+        // Refusals for other members lock the address out (5 per address) and leave CS01's entry.
+        for (let i = 2; i <= 6; i++) {
+          const bad = await connectStation({
+            port,
+            id: `CS0${String(i)}`,
+            ca: pki.caCert,
+            password: 'bad',
+          });
+          expect(bad).toMatchObject({ status: 401 });
+        }
+        // Locked out: only a trusted password passes the limits, and an unverified one is not.
+        const again = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'guess' });
+        expect(again).toMatchObject({ status: verified ? 401 : 429 });
+        await server.stop();
+        server = undefined;
+      }
+    });
+
     it('drops the trust of a password the CSMS refuses later (rotated at the CSMS)', async () => {
       let csmsAccepts = true;
       port = await freePort();
@@ -386,6 +434,7 @@ describe('the station TLS server', () => {
               ? {
                   accept: true as const,
                   protocol: request.protocols[0] ?? 'ocpp2.1',
+                  verified: true,
                   onOpen: () => undefined,
                   onAbandon: () => undefined,
                 }

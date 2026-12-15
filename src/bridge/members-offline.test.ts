@@ -79,7 +79,14 @@ function members(limits: CutOffLimits = NO_LOCAL_LIMITS): MemberConnections {
     },
     offline: {
       owed: () => Promise.resolve(false),
-      verifyCached: (id, password) => Promise.resolve(cached.has(`${id}:${password}`)),
+      checkCached: (id, password) =>
+        Promise.resolve(
+          cached.has(`${id}:${password}`)
+            ? 'match'
+            : [...cached].some((c) => c.startsWith(`${id}:`))
+              ? 'mismatch'
+              : 'none',
+        ),
       acceptWithoutAuth: () => acceptWithoutAuth,
       proxy: () => proxy,
       storeFull: () => storeFull,
@@ -157,8 +164,32 @@ describe('offline admission (LC.060 to LC.092)', () => {
 
   it('LC.060 refuses a station with no cached credentials while AcceptConnectionWithoutAuthentication is false', async () => {
     const m = members();
-    cached.add('CS01:other');
     expect(await m.admit(basicRequest())).toMatchObject({ accept: false, status: 503 });
+  });
+
+  it('refuses a password that is not the cached one with 401, so the password limits count it, also with AcceptConnectionWithoutAuthentication', async () => {
+    cached.add('CS01:other');
+    acceptWithoutAuth = true;
+    const m = members();
+    expect(await m.admit(basicRequest())).toMatchObject({
+      accept: false,
+      status: 401,
+      replaced: false,
+    });
+    expect(states.get('CS01')).toBe('closed');
+    // A guess that replaced a live pair is marked, as a CSMS refusal is (LCD-28).
+    cached.add('CS01:secret');
+    open(await m.admit(basicRequest()));
+    cached.delete('CS01:secret');
+    expect(await m.admit(basicRequest())).toMatchObject({ status: 401, replaced: true });
+  });
+
+  it('marks a cache-verified admission verified and one without authentication not (trust, LC.061)', async () => {
+    cached.add('CS01:secret');
+    expect(await members().admit(basicRequest())).toMatchObject({ accept: true, verified: true });
+    cached.clear();
+    acceptWithoutAuth = true;
+    expect(await members().admit(basicRequest())).toMatchObject({ accept: true, verified: false });
   });
 
   it('LC.061 admits an unknown station unverified only when AcceptConnectionWithoutAuthentication is true', async () => {
@@ -214,7 +245,7 @@ function membersOptionsWithClient(): ConstructorParameters<typeof MemberConnecti
     lcClient: { cert: 'c', key: 'k' },
     offline: {
       owed: () => Promise.resolve(false),
-      verifyCached: () => Promise.resolve(false),
+      checkCached: () => Promise.resolve('none'),
       acceptWithoutAuth: () => false,
       proxy: () => false,
       storeFull: () => false,

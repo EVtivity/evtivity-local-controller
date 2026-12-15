@@ -33,8 +33,11 @@ export type SessionFactory = (pair: MemberPair) => BridgeSession;
 export interface OfflineAdmission {
   /** True when the station has queued messages or unsent statuses to deliver first (LC.200). */
   owed(stationId: string): Promise<boolean>;
-  /** The password matches the credentials cache (LC.080). */
-  verifyCached(stationId: string, password: string): Promise<boolean>;
+  /**
+   * The presented password against the credentials cache (LC.080): `match`, `mismatch` (an entry
+   * exists and the password is another), or `none` (no entry).
+   */
+  checkCached(stationId: string, password: string): Promise<'match' | 'mismatch' | 'none'>;
   /** `LocalController.AcceptConnectionWithoutAuthentication` (LC.061, default false). */
   acceptWithoutAuth(): boolean;
   /** `Proxy` is the active function: no offline mode (LC.100, LC03). */
@@ -260,8 +263,14 @@ export class MemberConnections implements MemberLinkGate {
         'CSMS did not open the member connection',
       );
       if (unreachable(result)) {
-        const local = await this.#admitOffline(request, auth, pending);
-        if (local !== null) return local;
+        const local = await this.#admitOffline(request, auth, pending, replaced);
+        if (local !== null) {
+          if (!local.accept) {
+            this.#pending.delete(stationId);
+            this.#o.states.move(stationId, 'closed');
+          }
+          return local;
+        }
       }
       this.#pending.delete(stationId);
       this.#o.states.move(stationId, 'closed');
@@ -319,6 +328,7 @@ export class MemberConnections implements MemberLinkGate {
     return {
       accept: true,
       protocol: result.protocol,
+      verified: true,
       onAbandon: () => {
         // Runs once: the station left, or its websocket handshake failed (L7).
         if (settled) return;
@@ -370,11 +380,14 @@ export class MemberConnections implements MemberLinkGate {
    * or a valid certificate is admitted verified; any other only with
    * `AcceptConnectionWithoutAuthentication`, unverified (Pending, SecurityError). Never a 1.6
    * station (it uses its own offline mode, 7.8), never in Proxy mode, never with the store full.
+   * A password that differs from the cached one is refused with 401, so the station server's
+   * password limits count it as they count a CSMS refusal (LCD-50); null means 503 (LC.060).
    */
   async #admitOffline(
     request: AdmitRequest,
     auth: CsmsAuth,
     pending: Pending,
+    replaced: boolean,
   ): Promise<AdmitDecision | null> {
     const offline = this.#o.offline;
     const protocol = request.protocols[0];
@@ -384,7 +397,13 @@ export class MemberConnections implements MemberLinkGate {
     const basic = request.credentials.basic;
     let verified = request.credentials.certificate !== undefined; // LC.081
     if (!verified && basic !== undefined) {
-      verified = await offline.verifyCached(stationId, basic.password).catch(() => false); // LC.080
+      const cached = await offline
+        .checkCached(stationId, basic.password)
+        .catch(() => 'none' as const);
+      if (cached === 'mismatch') {
+        return { accept: false, status: 401, reason: 'not the cached password', replaced };
+      }
+      verified = cached === 'match'; // LC.080
     }
     if (!verified && !offline.acceptWithoutAuth()) return null; // LC.060
     if (this.#stale(stationId, pending) !== null) return null;
@@ -393,6 +412,7 @@ export class MemberConnections implements MemberLinkGate {
     return {
       accept: true,
       protocol,
+      verified,
       onAbandon: () => {
         if (settled) return;
         settled = true;

@@ -227,7 +227,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       owed: async (stationId) =>
         (await offlineQueue.head(stationId)) !== undefined ||
         (await store.listStatus(stationId, true)).length > 0,
-      verifyCached: (stationId, password) => credentials.verify(stationId, password),
+      checkCached: async (stationId, password) => {
+        if ((await store.getCredential(stationId)) === null) return 'none';
+        return (await credentials.verify(stationId, password)) ? 'match' : 'mismatch';
+      },
       acceptWithoutAuth: () =>
         deviceModel.value('LocalController', 'AcceptConnectionWithoutAuthentication') === 'true',
       proxy: () => deviceModel.hasFunction('Proxy'),
