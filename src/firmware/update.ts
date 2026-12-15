@@ -24,6 +24,14 @@ export const FORCE_VENDOR_ID = 'com.evtivity.lc';
 /** How often an open update checks the spool and the members (plan safety spec 10.7). */
 export const UPDATE_TICK_MS = 2_000;
 
+/**
+ * The longest an allowed install may go without a final status from the updater (L7): the
+ * updater's rollback window (10 min) plus a margin. Past it the LC reports InstallationFailed and
+ * accepts updates again, so a lost status sequence (a host reboot mid-run, a missing updater)
+ * never blocks updates forever.
+ */
+export const INSTALL_DEADLINE_MS = 30 * 60_000;
+
 /** Statuses that end an update (nothing follows them). */
 const FINAL = new Set([
   'Installed',
@@ -52,6 +60,8 @@ interface UpdateRecord {
   forwarded: number;
   /** The LC's own waiting status (DownloadScheduled or InstallScheduled) once sent. */
   waitingSent: string | null;
+  /** When the install was allowed (phase `install`), for INSTALL_DEADLINE_MS (L7). */
+  installStartedAt?: number;
 }
 
 export interface FirmwareUpdateOptions {
@@ -178,7 +188,7 @@ export class FirmwareUpdate {
     if (current !== null && current.phase !== 'done') {
       // L01.FR.24 cancel before installing; L01.FR.27 refuse once installing started, unless the
       // updater already ended it (its final status is written, not yet forwarded).
-      if (current.phase === 'install') {
+      if (current.phase === 'install' && !this.#installOverdue(current, this.#o.now())) {
         const written = await this.#o.spool.readStatuses(current.requestId);
         if (!written.some((entry) => FINAL.has(entry.status))) {
           return { status: 'Rejected', statusInfo: { reasonCode: 'Installing' } };
@@ -213,14 +223,37 @@ export class FirmwareUpdate {
 
   /** TriggerMessage FirmwareStatusNotification (L01.FR.25, .26). */
   async sendLastStatus(): Promise<void> {
-    const text = this.#o.store.internal(LAST_KEY);
-    const last =
-      text === undefined ? null : (JSON.parse(text) as { status: string; requestId: number });
+    const last = this.#lastStatus();
     const payload =
       last === null || last.status === 'Installed'
         ? { status: 'Idle' }
         : { status: last.status, requestId: last.requestId };
     await this.#o.link.call('FirmwareStatusNotification', payload);
+  }
+
+  /** The last status sent, or null when none was stored or it is unreadable (Idle, I6). */
+  #lastStatus(): { status: string; requestId: number } | null {
+    const text = this.#o.store.internal(LAST_KEY);
+    if (text === undefined) return null;
+    try {
+      const value = JSON.parse(text) as { status?: unknown; requestId?: unknown };
+      if (typeof value.status === 'string' && Number.isInteger(value.requestId)) {
+        return { status: value.status, requestId: value.requestId as number };
+      }
+    } catch {
+      // Unreadable: reported as Idle below.
+    }
+    this.#o.logger.error('stored firmware status unreadable; reported as Idle');
+    return null;
+  }
+
+  /** An allowed install with no final status past INSTALL_DEADLINE_MS (L7). */
+  #installOverdue(record: UpdateRecord, now: number): boolean {
+    return (
+      record.phase === 'install' &&
+      record.installStartedAt !== undefined &&
+      now - record.installStartedAt > INSTALL_DEADLINE_MS
+    );
   }
 
   #schedule(ms: number): void {
@@ -289,7 +322,21 @@ export class FirmwareUpdate {
     // Forward the updater's steps in order, once each (across restarts: `forwarded` is stored).
     const statuses = await spool.readStatuses(record.requestId);
     let next = { ...record };
-    for (const entry of statuses.slice(record.forwarded)) {
+    if (next.phase === 'install' && next.installStartedAt === undefined) {
+      // A record from before the deadline existed: the deadline counts from now.
+      next = { ...next, installStartedAt: now };
+      await this.#save(next);
+    }
+    if (statuses.length < next.forwarded) {
+      // The updater started its status file again (a host reboot mid-run): a new sequence, which
+      // is forwarded from its start, so its final status still reaches the CSMS (L7).
+      this.#o.logger.warn(
+        { requestId: next.requestId, lines: statuses.length, forwarded: next.forwarded },
+        'updater status sequence restarted; forwarded from its start',
+      );
+      next = { ...next, forwarded: 0 };
+    }
+    for (const entry of statuses.slice(next.forwarded)) {
       if (!(await this.#send(next.requestId, entry.status, entry.reasonCode))) break;
       this.#securityEventFor(entry);
       next = { ...next, forwarded: next.forwarded + 1 };
@@ -298,6 +345,17 @@ export class FirmwareUpdate {
       }
       if (FINAL.has(entry.status)) next = { ...next, phase: 'done' };
       await this.#save(next);
+    }
+    if (this.#installOverdue(next, now)) {
+      // L7: no final status within the deadline; the update ends as failed and new ones are taken.
+      if (await this.#send(next.requestId, 'InstallationFailed', 'NoUpdaterStatus')) {
+        this.#o.logger.error(
+          { requestId: next.requestId },
+          'no final status from the updater within the install deadline; InstallationFailed',
+        );
+        await this.#save({ ...next, phase: 'done' });
+      }
+      return;
     }
     if (next.phase !== 'verified') return;
 
@@ -313,7 +371,7 @@ export class FirmwareUpdate {
       return;
     }
     // Recorded before the permission is written: a restart never writes it twice.
-    await this.#save({ ...next, phase: 'install' });
+    await this.#save({ ...next, phase: 'install', installStartedAt: now });
     await spool.writeInstall(next.requestId);
     this.#o.logger.info(
       { requestId: next.requestId, force: next.force },

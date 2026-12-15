@@ -11,7 +11,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { waitFor } from '../testing/csms-stub.js';
 import { memoryLogger, settle } from '../testing/fakes.js';
-import { FirmwarePublisher, MAX_PUBLISHED } from './publish.js';
+import {
+  FirmwarePublisher,
+  MAX_PUBLISHED,
+  MAX_SERVING_PER_FILE,
+  STORE_RESERVE_BYTES,
+} from './publish.js';
 
 const FILE = Buffer.from('station firmware image v2\n'.repeat(1000));
 const MD5 = createHash('md5').update(FILE).digest('hex');
@@ -25,9 +30,12 @@ let respond: () => Response;
 let accepted: boolean;
 let servers: Server[];
 let publishers: FirmwarePublisher[];
+/** Free bytes the publisher sees on the store volume (L9). */
+let free: number;
 
-function create(): FirmwarePublisher {
+function create(over: { maxServingPerFile?: number } = {}): FirmwarePublisher {
   const p = new FirmwarePublisher({
+    ...over,
     dir,
     store: {
       internal: (k) => internal.get(k),
@@ -44,6 +52,7 @@ function create(): FirmwarePublisher {
     },
     canSend: () => accepted,
     publicBase: () => 'https://lc01.site.example:8443',
+    freeBytes: () => Promise.resolve(free),
     scheduler,
     logger: memoryLogger().logger,
     fetch: ((url: URL, init: RequestInit) => {
@@ -105,6 +114,7 @@ beforeEach(() => {
   accepted = true;
   servers = [];
   publishers = [];
+  free = 10 * STORE_RESERVE_BYTES;
 });
 
 afterEach(async () => {
@@ -266,6 +276,71 @@ describe('PublishFirmware (L03)', () => {
     await runUntil('Published');
     await p.sendLastStatus();
     expect(sent.at(-1)).toEqual({ status: 'Idle' });
+  });
+});
+
+describe('review fixes of published firmware', () => {
+  it('L9 refuses with PublishFailed when the file would take the store reserve, and publishes nothing', async () => {
+    const p = create();
+    await p.start();
+    free = STORE_RESERVE_BYTES + 10; // The file (FILE) is larger than 10 bytes.
+    respond = () => new Response(FILE, { headers: { 'content-length': String(FILE.length) } });
+    await p.onPublish(publishRequest());
+    await runUntil('PublishFailed');
+    expect(statuses()).not.toContain('Published');
+    expect(existsSync(join(dir, `${MD5}.bin`))).toBe(false);
+    expect(existsSync(join(dir, `${MD5}.part`))).toBe(false);
+    expect(await p.onUnpublish(MD5)).toEqual({ status: 'NoFirmware' });
+  });
+
+  it('I7 two publishes at once each evict their own idle file: neither publication is lost', async () => {
+    const p = create();
+    await p.start();
+    const bodies = Array.from({ length: MAX_PUBLISHED + 2 }, (_, i) =>
+      Buffer.from(`img ${String(i)}`),
+    );
+    const sums = bodies.map((b) => createHash('md5').update(b).digest('hex'));
+    for (let i = 0; i < MAX_PUBLISHED; i++) {
+      respond = () => new Response(bodies[i]);
+      await p.onPublish(publishRequest({ checksum: sums[i], requestId: i }));
+      await runUntil('Published', 0, i + 1);
+    }
+    let next = MAX_PUBLISHED;
+    respond = () => new Response(bodies[next++]);
+    const answers = await Promise.all([
+      p.onPublish(publishRequest({ checksum: sums[MAX_PUBLISHED], requestId: 50 })),
+      p.onPublish(publishRequest({ checksum: sums[MAX_PUBLISHED + 1], requestId: 51 })),
+    ]);
+    expect(answers.map((a) => a.status)).toEqual(['Accepted', 'Accepted']);
+    await runUntil('Published', 0, MAX_PUBLISHED + 2);
+    const published = sent.filter((s) => s['status'] === 'Published').map((s) => s['requestId']);
+    expect(published).toContain(50);
+    expect(published).toContain(51);
+  });
+
+  it('I6 answers Idle when the stored last status is unreadable', async () => {
+    internal.set('lc:publishStatusLast', '[1,2]');
+    const p = create();
+    await p.sendLastStatus();
+    expect(sent.at(-1)).toEqual({ status: 'Idle' });
+  });
+
+  it(`L8 bounds the member downloads of one file at once (${String(MAX_SERVING_PER_FILE)} by default); more get 503`, async () => {
+    const p = create({ maxServingPerFile: 1 });
+    await p.start();
+    // Large enough that a paused client keeps the response open (socket buffers fill).
+    const big = Buffer.alloc(16 * 1024 * 1024, 7);
+    const bigMd5 = createHash('md5').update(big).digest('hex');
+    respond = () => new Response(big);
+    await p.onPublish(publishRequest({ checksum: bigMd5 }));
+    await runUntil('Published');
+    const port = await serveOn(p);
+    const hold = await new Promise<import('node:http').IncomingMessage>((resolve) => {
+      get({ host: '127.0.0.1', port, path: `/firmware/${bigMd5}/x` }, resolve);
+    });
+    hold.pause();
+    expect((await download(port, `/firmware/${bigMd5}/x`)).status).toBe(503);
+    hold.destroy();
   });
 });
 

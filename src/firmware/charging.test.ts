@@ -19,6 +19,7 @@ describe('U2 chargingMembers (safety spec 10.7)', () => {
         members: () => ['CS01', 'CS02'],
         sessions: (id) => (id === 'CS01' ? [{}] : []),
         statuses: () => Promise.resolve([]),
+        connected: () => false,
       }),
     ).toEqual(['CS01']);
   });
@@ -39,6 +40,7 @@ describe('U2 chargingMembers (safety spec 10.7)', () => {
         members: () => Object.keys(stored),
         sessions: () => [],
         statuses: (id) => Promise.resolve(stored[id] ?? []),
+        connected: () => true,
       }),
     ).toEqual(['CS01', 'CS16', 'CS18']);
   });
@@ -52,6 +54,18 @@ describe('U2 chargingMembers (safety spec 10.7)', () => {
         members: () => ['CS01'],
         sessions: () => [],
         statuses: () => Promise.reject(new Error('store down')),
+        connected: () => true,
+      }),
+    ).toEqual(['CS01']);
+  });
+
+  it('L10 counts a connected member with no stored status as charging; a disconnected one as idle', async () => {
+    expect(
+      await chargingMembers({
+        members: () => ['CS01', 'CS02'],
+        sessions: () => [],
+        statuses: () => Promise.resolve([]),
+        connected: (id) => id === 'CS01',
       }),
     ).toEqual(['CS01']);
   });

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { rmSync } from 'node:fs';
+import { request as httpsRequest } from 'node:https';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ManualClock } from '../lib/clock.js';
 import { waitFor } from '../testing/csms-stub.js';
@@ -10,6 +11,7 @@ import { createTestPki, type TestPki } from '../testing/pki.js';
 import { connectStation, freePort } from '../testing/station.js';
 import {
   StationServer,
+  clientAuthUsage,
   parseBasic,
   sharedProtocols,
   stationIdFromUrl,
@@ -47,6 +49,14 @@ describe('station URL, subprotocol and credential parsing', () => {
     expect(sharedProtocols(undefined)).toEqual([]);
   });
 
+  it('L12 admits a client certificate only without an extended key usage or with clientAuth', () => {
+    expect(clientAuthUsage(undefined)).toBe(true);
+    expect(clientAuthUsage(['1.3.6.1.5.5.7.3.2'])).toBe(true);
+    expect(clientAuthUsage(['1.3.6.1.5.5.7.3.1', '2.5.29.37.0'])).toBe(true);
+    expect(clientAuthUsage(['1.3.6.1.5.5.7.3.1'])).toBe(false);
+    expect(clientAuthUsage([])).toBe(false);
+  });
+
   it('parses Basic credentials; the password may hold colons', () => {
     const header = `Basic ${Buffer.from('CS01:pa:ss').toString('base64')}`;
     expect(parseBasic(header)).toEqual({ header, username: 'CS01', password: 'pa:ss' });
@@ -81,6 +91,8 @@ describe('the station TLS server', () => {
       clock?: ManualClock;
       /** Accept only this password (else 401). */
       onlyPassword?: string;
+      /** No station client CA in the bootstrap (L12). */
+      noClientCa?: boolean;
     } = {},
   ): Promise<void> {
     port = await freePort();
@@ -88,7 +100,11 @@ describe('the station TLS server', () => {
       host: '127.0.0.1',
       port,
       path: '/ocpp',
-      tls: { cert: pki.lcServerCert, key: pki.lcServerKey, clientCa: pki.caCert },
+      tls: {
+        cert: pki.lcServerCert,
+        key: pki.lcServerKey,
+        ...(o.noClientCa === true ? {} : { clientCa: pki.caCert }),
+      },
       isMember: (id) => id.startsWith('CS'),
       admit: (request) => {
         admitted.push(request);
@@ -175,6 +191,14 @@ describe('the station TLS server', () => {
     expect(admitted[0]?.credentials.certificate?.commonName).toBe('CS01');
     expect(admitted[0]?.credentials.basic).toBeUndefined();
     if (result.ok) result.socket.close();
+  });
+
+  it('L12 asks for no client certificate without a station client CA: a certificate alone is refused (401)', async () => {
+    await start({ noClientCa: true });
+    expect(
+      await connectStation({ port, id: 'CS01', ca: pki.caCert, cert: pki.station('CS01') }),
+    ).toMatchObject({ ok: false, status: 401 });
+    expect(admitted).toHaveLength(0);
   });
 
   it('refuses a certificate from another CA or for another station, even with a password (401)', async () => {
@@ -325,6 +349,30 @@ describe('the station TLS server', () => {
       expect(admitted).toHaveLength(2);
       clock.advance(DEFAULT_ADDRESS_LIMITS.upgradeWindowMs);
       expect(await wrong('XX01')).toMatchObject({ status: 404 });
+    });
+
+    it('L8 counts plain HTTPS requests (published firmware) in the address window and refuses with 429', async () => {
+      await start({
+        clock: new ManualClock(0),
+        limits: { ...DEFAULT_ADDRESS_LIMITS, upgradesPerWindow: 2 },
+      });
+      const codes: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        codes.push(
+          await new Promise<number>((resolve, reject) => {
+            httpsRequest(
+              { host: '127.0.0.1', port, path: '/firmware/x', ca: pki.caCert },
+              (res) => {
+                res.resume();
+                resolve(res.statusCode ?? 0);
+              },
+            )
+              .on('error', reject)
+              .end();
+          }),
+        );
+      }
+      expect(codes).toEqual([404, 404, 429]);
     });
 
     it('runs no more than one cache verification per address for a locked-out device', async () => {

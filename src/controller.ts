@@ -52,7 +52,7 @@ export const LC_VENDOR_ID = 'com.evtivity.lc';
 export interface ControllerKeys {
   storeKey: Uint8Array;
   csmsCa: string;
-  stationTls: { cert: string; key: string; passphrase?: string; clientCa: string };
+  stationTls: { cert: string; key: string; passphrase?: string; clientCa?: string };
   /** The LC client certificate (profile 3 own connection and LC.082). */
   lcClient?: { cert: string; key: string; passphrase?: string };
 }
@@ -419,7 +419,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       : {
           cert: installedCertificate.cert,
           key: installedCertificate.key,
-          clientCa: keys.stationTls.clientCa,
+          ...(keys.stationTls.clientCa === undefined ? {} : { clientCa: keys.stationTls.clientCa }),
         };
 
   const bootFlow = new OwnBootFlow({
@@ -484,6 +484,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       members: () => memberList.list(),
       sessions: (id) => zoneState.sessions(id),
       statuses: (id) => store.listStatus(id),
+      connected: (id) => members.session(id) !== undefined,
     });
   const idleReset = new IdleReset({
     charging,

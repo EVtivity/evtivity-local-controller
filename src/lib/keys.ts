@@ -20,7 +20,12 @@ export const STORE_KEY_SALT = 'evtivity-lc-store-key-v1';
 export interface LoadedKeys {
   storeKey: Buffer;
   csmsCa: string;
-  stationTls: { cert: string; key: string; passphrase: string; clientCa: string };
+  /**
+   * `clientCa` is the station client CA of the bootstrap file. Without one the station port asks
+   * for no client certificate: members sign in with a password (L12). The CSMS root CA is never
+   * the default, since a public CSMS root would admit any public certificate named as a member.
+   */
+  stationTls: { cert: string; key: string; passphrase: string; clientCa?: string };
   lcClient?: { cert: string; key: string; passphrase: string };
 }
 
@@ -101,10 +106,9 @@ export async function loadKeys(bootstrap: Bootstrap): Promise<LoadedKeys> {
     cert: await readText(bootstrap.stationTls.certificateFile, 'station TLS certificate'),
     key: stationKey,
     passphrase,
-    clientCa:
-      bootstrap.stationTls.clientCaFile === undefined
-        ? csmsCa
-        : await readText(bootstrap.stationTls.clientCaFile, 'station client CA'),
+    ...(bootstrap.stationTls.clientCaFile === undefined
+      ? {}
+      : { clientCa: await readText(bootstrap.stationTls.clientCaFile, 'station client CA') }),
   };
   if (bootstrap.security.profile !== 3) return { storeKey, csmsCa, stationTls };
   const clientKey = await readText(bootstrap.security.clientKeyFile, 'LC client key');

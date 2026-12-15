@@ -45,9 +45,14 @@ export interface ChargingSources {
   sessions(stationId: string): readonly unknown[];
   /** The stored latest status rows of a station (LC.120). */
   statuses(stationId: string): Promise<{ action: string; payload: string }[]>;
+  /** True while the member is connected to the LC (its state is not known without a status). */
+  connected(stationId: string): boolean;
 }
 
-/** The members that charge now, by U2. A failed status read counts the member as charging. */
+/**
+ * The members that charge now, by U2. A failed status read counts the member as charging, and so
+ * does a connected member with no stored status: an unknown state counts as charging (L10).
+ */
 export async function chargingMembers(sources: ChargingSources): Promise<string[]> {
   const charging: string[] = [];
   for (const stationId of sources.members()) {
@@ -59,6 +64,10 @@ export async function chargingMembers(sources: ChargingSources): Promise<string[
     try {
       rows = await sources.statuses(stationId);
     } catch {
+      charging.push(stationId);
+      continue;
+    }
+    if (rows.length === 0 && sources.connected(stationId)) {
       charging.push(stationId);
       continue;
     }

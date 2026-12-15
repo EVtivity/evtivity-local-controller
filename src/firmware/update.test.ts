@@ -14,6 +14,7 @@ import { parseStatusLines } from './spool.js';
 import {
   DEFAULT_IMAGE_REPOSITORY,
   FirmwareUpdate,
+  INSTALL_DEADLINE_MS,
   UPDATE_TICK_MS,
   signerProblem,
 } from './update.js';
@@ -418,6 +419,52 @@ describe('self update through the spool (plan Task 6.2)', () => {
     spool.add(7, 'Installed');
     await tick(UPDATE_TICK_MS);
     await fw.sendLastStatus();
+    expect(sent.at(-1)?.payload).toEqual({ status: 'Idle' });
+  });
+});
+
+describe('review fixes of the self update', () => {
+  it('L7 reports InstallationFailed when an allowed install has no final status past the deadline, then takes updates again', async () => {
+    const fw = create();
+    await fw.onUpdateFirmware(request());
+    await tick();
+    spool.add(7, 'SignatureVerified');
+    await tick(UPDATE_TICK_MS);
+    expect(spool.installs).toEqual([7]);
+    await tick(INSTALL_DEADLINE_MS - UPDATE_TICK_MS);
+    expect(statuses()).not.toContain('InstallationFailed');
+    expect((await fw.onUpdateFirmware(request({ requestId: 8 }))).status).toBe('Rejected');
+    await elapse(UPDATE_TICK_MS * 3);
+    expect(statuses().at(-1)).toBe('InstallationFailed');
+    expect(sent.at(-1)?.payload).toEqual({
+      status: 'InstallationFailed',
+      requestId: 7,
+      statusInfo: { reasonCode: 'NoUpdaterStatus' },
+    });
+    expect(await fw.onUpdateFirmware(request({ requestId: 8 }))).toEqual({ status: 'Accepted' });
+  });
+
+  it('L7 forwards a restarted, shorter status sequence from its start, so its final status arrives', async () => {
+    const fw = create();
+    await fw.onUpdateFirmware(request());
+    await tick();
+    spool.add(7, 'Downloading', 'Downloaded', 'SignatureVerified');
+    await tick(UPDATE_TICK_MS);
+    expect(spool.installs).toEqual([7]);
+    // The host rebooted: the updater wrote a new, shorter file.
+    spool.lines = [];
+    spool.add(7, 'Installed');
+    await tick(UPDATE_TICK_MS);
+    expect(statuses().at(-1)).toBe('Installed');
+    expect(await fw.onUpdateFirmware(request({ requestId: 8 }))).toEqual({ status: 'Accepted' });
+  });
+
+  it('I6 answers Idle when the stored last status is unreadable', async () => {
+    internal.set('lc:firmwareStatusLast', '{not json');
+    await create().sendLastStatus();
+    expect(sent.at(-1)?.payload).toEqual({ status: 'Idle' });
+    internal.set('lc:firmwareStatusLast', '{"status":7}');
+    await create().sendLastStatus();
     expect(sent.at(-1)?.payload).toEqual({ status: 'Idle' });
   });
 });

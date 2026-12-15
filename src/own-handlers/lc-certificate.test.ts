@@ -12,6 +12,7 @@ import {
   LC_CERT_KEYS,
   LcCertificate,
   PENDING_RETRY_MS,
+  chainProblem,
   dnsNameOf,
   renewAt,
 } from './lc-certificate.js';
@@ -179,6 +180,43 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
       }),
     ).toMatchObject({ status: 'Rejected', reason: 'DNS name mismatch' });
     expect(applied).toHaveLength(0);
+  });
+
+  it('L13 refuses a chain whose signatures do not verify or whose leaf is not for serverAuth', async () => {
+    await manager.maybeRequest();
+    const csr = calls[0]?.[1]['csr'] as string;
+    const own = signCsr(csr);
+    const leaf = own.slice(0, own.indexOf(pki.caCert));
+    // The leaf followed by a CA that did not issue it (a CSMS misconfiguration).
+    const otherCa = execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-nodes',
+        '-keyout',
+        join(pki.dir, 'other-ca.key'),
+        '-subj',
+        '/CN=Other CA',
+        '-days',
+        '1',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    expect(chainProblem(leaf + otherCa)).toBe('chain broken');
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: leaf + otherCa,
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toMatchObject({ status: 'Rejected', reason: 'chain broken' });
+    expect(applied).toHaveLength(0);
+    expect(chainProblem(own)).toBeNull();
+    expect(chainProblem(pki.station('CS01').cert)).toBe('no serverAuth');
   });
 
   it('a triggered request goes at once while a request is open, and its key replaces the open one (LCD-53)', async () => {

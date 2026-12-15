@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { PublishFirmwareRequest } from '@evtivity/ocpp-protocol';
@@ -20,6 +20,17 @@ export const DEFAULT_RETRY_INTERVAL_S = 60;
 export const FIRMWARE_PATH = '/firmware/';
 /** A download stops after this long without finishing. */
 export const DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+/**
+ * Free space the store volume keeps when the LC publishes (L9): the store's writes (offline
+ * TransactionEvents, limit records) come first, so a download stops before it would take this.
+ */
+export const STORE_RESERVE_BYTES = 256 * 1024 * 1024;
+/** A download checks the free space again after each this many bytes written (L9). */
+export const SPACE_CHECK_BYTES = 64 * 1024 * 1024;
+/** Member downloads of one file at once; more get 503 and retry (L8). */
+export const MAX_SERVING_PER_FILE = 32;
+/** A member download socket idle this long is closed, so it cannot pin a file forever (L8). */
+export const SERVE_IDLE_MS = 60_000;
 
 const RECORD_KEY = 'lc:firmwarePublications';
 const LAST_KEY = 'lc:publishStatusLast';
@@ -54,6 +65,17 @@ export interface FirmwarePublisherOptions {
   logger: Logger;
   fetch?: typeof fetch;
   maxBytes?: number;
+  /** Free bytes of the volume of `dir` (L9); default `statfs`. */
+  freeBytes?: (dir: string) => Promise<number>;
+  /** Free space kept for the store (L9); default STORE_RESERVE_BYTES. */
+  reserveBytes?: number;
+  /** Member downloads of one file at once (L8); default MAX_SERVING_PER_FILE. */
+  maxServingPerFile?: number;
+}
+
+async function statfsFree(dir: string): Promise<number> {
+  const info = await statfs(dir);
+  return info.bavail * info.bsize;
 }
 
 /** A URL without its user and password, for logs. */
@@ -95,6 +117,8 @@ export class FirmwarePublisher {
   /** Statuses not delivered while the own boot was not Accepted; sent at the next `flush`. */
   #unsent: Record<string, unknown>[] = [];
   #closed = false;
+  /** PublishFirmware requests run one at a time, so an eviction never loses a publication (I7). */
+  #publishing: Promise<unknown> = Promise.resolve();
 
   constructor(o: FirmwarePublisherOptions) {
     this.#o = o;
@@ -168,7 +192,15 @@ export class FirmwarePublisher {
     return this.#closed;
   }
 
-  async onPublish(
+  onPublish(
+    req: PublishFirmwareRequest,
+  ): Promise<{ status: 'Accepted' | 'Rejected'; statusInfo?: { reasonCode: string } }> {
+    const run = this.#publishing.then(() => this.#publish(req));
+    this.#publishing = run.catch(() => undefined);
+    return run;
+  }
+
+  async #publish(
     req: PublishFirmwareRequest,
   ): Promise<{ status: 'Accepted' | 'Rejected'; statusInfo?: { reasonCode: string } }> {
     const checksum = req.checksum.toLowerCase();
@@ -244,15 +276,32 @@ export class FirmwarePublisher {
 
   /** TriggerMessage PublishFirmwareStatusNotification (L03.FR.10, .11). */
   async sendLastStatus(): Promise<void> {
-    const text = this.#o.store.internal(LAST_KEY);
-    const last =
-      text === undefined
-        ? null
-        : (JSON.parse(text) as Record<string, unknown> & { status: string });
+    const last = this.#lastStatus();
     await this.#o.link.call(
       'PublishFirmwareStatusNotification',
       last === null || last.status === 'Published' ? { status: 'Idle' } : last,
     );
+  }
+
+  /** The last status sent, or null when none was stored or it is unreadable (Idle, I6). */
+  #lastStatus(): (Record<string, unknown> & { status: string }) | null {
+    const text = this.#o.store.internal(LAST_KEY);
+    if (text === undefined) return null;
+    try {
+      const value: unknown = JSON.parse(text);
+      if (
+        typeof value === 'object' &&
+        value !== null &&
+        !Array.isArray(value) &&
+        typeof (value as { status?: unknown }).status === 'string'
+      ) {
+        return value as Record<string, unknown> & { status: string };
+      }
+    } catch {
+      // Unreadable: reported as Idle below.
+    }
+    this.#o.logger.error('stored publish status unreadable; reported as Idle');
+    return null;
   }
 
   /** Sends the statuses held while the own connection could not take them. */
@@ -294,7 +343,11 @@ export class FirmwarePublisher {
     const part = join(this.#o.dir, `${checksum}.part`);
     const controller = new AbortController();
     this.#downloads.set(checksum, controller);
-    let outcome: { kind: 'ok'; md5: string } | { kind: 'retry'; err: unknown } | { kind: 'fail' };
+    let outcome:
+      | { kind: 'ok'; md5: string }
+      | { kind: 'retry'; err: unknown }
+      | { kind: 'fail' }
+      | { kind: 'space' };
     try {
       outcome = await this.#fetchTo(p.source, part, controller.signal);
     } catch (err) {
@@ -304,6 +357,13 @@ export class FirmwarePublisher {
     }
     if (this.#isClosed()) return;
     const latest = this.#list().find((x) => x.checksum === checksum) ?? p;
+    if (outcome.kind === 'space') {
+      // L9: the store volume keeps its reserve; the file is not published.
+      await rm(part, { force: true });
+      await this.#update(checksum, () => null);
+      await this.#status(latest.requestId, 'PublishFailed');
+      return;
+    }
     if (outcome.kind !== 'ok') {
       await rm(part, { force: true });
       const attempts = latest.attempts + 1;
@@ -345,7 +405,12 @@ export class FirmwarePublisher {
     source: string,
     part: string,
     signal: AbortSignal,
-  ): Promise<{ kind: 'ok'; md5: string } | { kind: 'retry'; err: unknown } | { kind: 'fail' }> {
+  ): Promise<
+    | { kind: 'ok'; md5: string }
+    | { kind: 'retry'; err: unknown }
+    | { kind: 'fail' }
+    | { kind: 'space' }
+  > {
     const url = new URL(source);
     const headers: Record<string, string> = {};
     if (url.username !== '' || url.password !== '') {
@@ -364,6 +429,11 @@ export class FirmwarePublisher {
     if (!response.ok || response.body === null) {
       return { kind: 'retry', err: new Error(`HTTP ${String(response.status)}`) };
     }
+    const length = Number(response.headers.get('content-length') ?? 0);
+    if (!(await this.#roomFor(Number.isFinite(length) ? length : 0))) {
+      await response.body.cancel();
+      return { kind: 'space' };
+    }
     const hash = createHash('md5');
     const file = await open(part, 'w', 0o640);
     const reader = (response.body as ReadableStream<Uint8Array>).getReader();
@@ -380,12 +450,30 @@ export class FirmwarePublisher {
         }
         hash.update(chunk);
         await file.write(chunk);
+        if (
+          Math.floor(bytes / SPACE_CHECK_BYTES) >
+          Math.floor((bytes - chunk.byteLength) / SPACE_CHECK_BYTES)
+        ) {
+          if (!(await this.#roomFor(0))) {
+            await reader.cancel();
+            return { kind: 'space' };
+          }
+        }
       }
       await file.sync();
     } finally {
       await file.close();
     }
     return { kind: 'ok', md5: hash.digest('hex') };
+  }
+
+  /** True when `bytes` more still leave the store its reserve on the volume of `dir` (L9). */
+  async #roomFor(bytes: number): Promise<boolean> {
+    const free = await (this.#o.freeBytes ?? statfsFree)(this.#o.dir);
+    const reserve = this.#o.reserveBytes ?? STORE_RESERVE_BYTES;
+    if (free - bytes >= reserve) return true;
+    this.#o.logger.error({ free, bytes, reserve }, 'firmware file would fill the store volume');
+    return false;
   }
 
   /**
@@ -403,6 +491,15 @@ export class FirmwarePublisher {
       res.writeHead(p === undefined ? 404 : 405).end();
       return true;
     }
+    if ((this.#serving.get(checksum) ?? 0) >= (this.#o.maxServingPerFile ?? MAX_SERVING_PER_FILE)) {
+      // L8: a bounded number of member downloads per file; the member retries later.
+      res.writeHead(503, { 'retry-after': '60' }).end();
+      return true;
+    }
+    // L8: an idle download socket is closed, so a slow client cannot pin the file forever.
+    req.socket.setTimeout(SERVE_IDLE_MS, () => {
+      req.socket.destroy();
+    });
     const file = this.#filePath(checksum);
     this.#serving.set(checksum, (this.#serving.get(checksum) ?? 0) + 1);
     let released = false;

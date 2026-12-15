@@ -61,7 +61,22 @@ describe('the file key provider (D9, F1)', () => {
   it('loads the keys and derives a 256-bit store key bound to the key file and the identity', async () => {
     const keys = await loadKeys(bootstrap());
     expect(keys.storeKey).toHaveLength(32);
-    expect(keys.stationTls).toMatchObject({ passphrase: PASSPHRASE, clientCa: pki.caCert });
+    expect(keys.stationTls).toMatchObject({ passphrase: PASSPHRASE });
+    // L12: no station client CA unless the bootstrap names one; never the CSMS root by default.
+    expect(keys.stationTls.clientCa).toBeUndefined();
+    expect(
+      (
+        await loadKeys(
+          bootstrap({
+            stationTls: {
+              certificateFile: pki.files.lcServerCert,
+              keyFile: serverKey,
+              clientCaFile: pki.files.caCert,
+            },
+          }),
+        )
+      ).stationTls.clientCa,
+    ).toBe(pki.caCert);
     expect(keys.stationTls.key).toContain('ENCRYPTED PRIVATE KEY');
     expect(keys.lcClient).toBeUndefined();
     expect((await loadKeys(bootstrap())).storeKey.equals(keys.storeKey)).toBe(true);

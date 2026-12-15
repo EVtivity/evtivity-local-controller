@@ -60,7 +60,8 @@ export interface StationServerOptions {
   path: string;
   /** The LC station-side server certificate, its key (encrypted PKCS#8 with its passphrase, D9) and
    * the CA that signs station certificates. */
-  tls: { cert: string; key: string; passphrase?: string; clientCa: string };
+  /** Without `clientCa` the port asks for no client certificate: members use passwords (L12). */
+  tls: { cert: string; key: string; passphrase?: string; clientCa?: string };
   /** The member list of the zone configuration (F15). */
   isMember: (stationId: string) => boolean;
   /** Decides on one admitted upgrade: opens the CSMS side first (LC.050, LC.082). */
@@ -134,6 +135,17 @@ export function sharedProtocols(header: string | undefined): OcppSubprotocol[] {
   return SUBPROTOCOLS.filter((p) => offered.has(p));
 }
 
+/** OIDs of the extended key usages that allow a TLS client certificate (L12). */
+const CLIENT_AUTH_USAGES = ['1.3.6.1.5.5.7.3.2', '2.5.29.37.0'];
+
+/**
+ * True when a client certificate may sign in a station: no extended key usage (any use, RFC 5280
+ * 4.2.1.12), or one that lists clientAuth or anyExtendedKeyUsage (L12).
+ */
+export function clientAuthUsage(usages: readonly string[] | undefined): boolean {
+  return usages === undefined || usages.some((oid) => CLIENT_AUTH_USAGES.includes(oid));
+}
+
 /** Parses `Authorization: Basic`; null when absent or malformed. */
 export function parseBasic(
   header: string | undefined,
@@ -165,7 +177,7 @@ export class StationServer {
 
   readonly #o: StationServerOptions;
   readonly #server: Server;
-  readonly #clientCa: string;
+  readonly #clientCa: string | undefined;
   readonly #wss: WebSocketServer;
   readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
   readonly #limiter: AddressLimiter;
@@ -197,12 +209,18 @@ export class StationServer {
       cert: options.tls.cert,
       key: options.tls.key,
       ...(options.tls.passphrase === undefined ? {} : { passphrase: options.tls.passphrase }),
-      ca: options.tls.clientCa,
-      requestCert: true,
+      ...(options.tls.clientCa === undefined ? {} : { ca: options.tls.clientCa }),
+      requestCert: options.tls.clientCa !== undefined,
       rejectUnauthorized: false,
       minVersion: 'TLSv1.2',
     });
     this.#server.on('request', (req, res) => {
+      // Plain requests (published firmware) count in the address window as upgrades do (L8).
+      const wait = this.#limiter.upgrade(req.socket.remoteAddress ?? '');
+      if (wait !== null) {
+        res.writeHead(429, { 'retry-after': String(wait) }).end();
+        return;
+      }
       if (options.onRequest?.(req, res) === true) return;
       res.writeHead(404).end();
     });
@@ -225,7 +243,7 @@ export class StationServer {
     this.#server.setSecureContext({
       cert: tls.cert,
       key: tls.key,
-      ca: this.#clientCa,
+      ...(this.#clientCa === undefined ? {} : { ca: this.#clientCa }),
       minVersion: 'TLSv1.2',
     });
   }
@@ -291,7 +309,7 @@ export class StationServer {
     if (presented) {
       // A certificate that does not verify is refused, never ignored in favour of a password.
       const commonName = typeof peer.subject.CN === 'string' ? peer.subject.CN : undefined;
-      if (!tls.authorized || commonName !== stationId) {
+      if (!tls.authorized || commonName !== stationId || !clientAuthUsage(peer.ext_key_usage)) {
         this.#o.logger.warn(
           { stationId, error: String(tls.authorizationError) },
           'station certificate refused',

@@ -72,6 +72,37 @@ function leafOf(chain: string): string | null {
   return chain.slice(0, end + '-----END CERTIFICATE-----'.length);
 }
 
+/**
+ * Why a CertificateSigned chain cannot serve members, or null when it can (L13): every
+ * certificate parses, each is issued and signed by the next one, and the leaf allows serverAuth
+ * (no extended key usage, or one listing serverAuth or anyExtendedKeyUsage).
+ */
+export function chainProblem(chain: string): string | null {
+  const pems = chain.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
+  if (pems.length === 0) return 'no certificate';
+  let certs: X509Certificate[];
+  try {
+    certs = pems.map((pem) => new X509Certificate(pem));
+  } catch {
+    return 'does not parse';
+  }
+  for (let i = 0; i + 1 < certs.length; i++) {
+    const cert = certs[i];
+    const issuer = certs[i + 1];
+    if (cert === undefined || issuer === undefined) continue;
+    if (!cert.checkIssued(issuer) || !cert.verify(issuer.publicKey)) return 'chain broken';
+  }
+  const usages = certs[0]?.keyUsage;
+  if (
+    usages !== undefined &&
+    !usages.includes('1.3.6.1.5.5.7.3.1') &&
+    !usages.includes('2.5.29.37.0')
+  ) {
+    return 'no serverAuth';
+  }
+  return null;
+}
+
 /** The DNS names of a certificate; null when it names anything else (an IP, a URI, an email). */
 function dnsNames(cert: X509Certificate): string[] | null {
   const san = cert.subjectAltName;
@@ -218,6 +249,9 @@ export class LcCertificate {
     if (leaf.ca || notBefore > now || notAfter <= now) {
       return { status: 'Rejected', reason: 'not valid now' };
     }
+    // L13: a broken chain would replace the working certificate and fail every member handshake.
+    const problem = chainProblem(req.certificateChain);
+    if (problem !== null) return { status: 'Rejected', reason: problem };
     await this.#o.store.setInternal({
       [LC_CERT_KEYS.chain]: req.certificateChain,
       [LC_CERT_KEYS.key]: pendingPem,
