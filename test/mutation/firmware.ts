@@ -136,7 +136,7 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'F16 updater trusts any location (U1)',
     file: UPDATER,
-    from: '  if [ "$digest" = "$location" ] || ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then',
+    from: '  if ! valid_ref "$location"; then',
     to: '  if false; then',
     tests: [],
     command: SHELL,
@@ -160,12 +160,38 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'F19 updater installs an image that is not healthy (U3)',
     file: UPDATER,
-    from: '    if [ "$running" = "$location" ] && health "$container" >/dev/null; then',
-    to: '    if [ "$running" = "$location" ]; then',
+    from: '    if valid_ref "$image" && [ "$running" = "$image" ] && health "$container" >/dev/null; then',
+    to: '    if valid_ref "$image" && [ "$running" = "$image" ]; then',
+    tests: [],
+    command: SHELL,
+  },
+  {
+    name: 'F20 install reads the location from the spool again (U6)',
+    file: UPDATER,
+    from: '  image=$(state_field image)\n  previous=$(current_image)',
+    to: '  image=$(jq -r \'.location | strings\' "$spool/request.json")\n  previous=$(current_image)',
+    tests: [],
+    command: SHELL,
+  },
+  {
+    name: 'F21 updater state kept in the spool (U6)',
+    file: UPDATER,
+    from: 'state_dir="${LC_STATE_DIR:-/var/lib/evtivity-lc-updater}"',
+    to: 'state_dir="$spool"',
+    tests: [],
+    command: SHELL,
+  },
+  {
+    name: 'F22 symlinks in the spool followed (U6)',
+    file: UPDATER,
+    from: '  [ -L "$1" ] && refuse "$1 is a symlink"\n  return 0',
+    to: '  return 0',
     tests: [],
     command: SHELL,
   },
 ];
+// No mutation of the image check in write_image: install and the rollback check the same
+// reference first (valid_ref), so write_image's own check is a second layer no test can tell.
 
 const only = process.argv.slice(2);
 let failed = 0;

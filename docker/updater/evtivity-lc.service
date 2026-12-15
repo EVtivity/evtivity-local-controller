@@ -1,5 +1,5 @@
 # Example unit that runs the Local Controller container. The updater changes the image by writing
-# the LC_IMAGE line of /etc/evtivity-lc/image.env and restarting this unit (safety spec 10.7).
+# the LC_IMAGE line of /var/lib/evtivity-lc-updater/image.env and restarting this unit (safety spec 10.7).
 # Paths, ports and secrets are examples; see docs/operators/updates.md.
 [Unit]
 Description=EVtivity Local Controller
@@ -8,7 +8,7 @@ Wants=network-online.target
 Requires=docker.service
 
 [Service]
-EnvironmentFile=/etc/evtivity-lc/image.env
+EnvironmentFile=/var/lib/evtivity-lc-updater/image.env
 ExecStartPre=-/usr/bin/docker rm -f evtivity-lc
 ExecStart=/usr/bin/docker run --rm --name evtivity-lc \
   --read-only --tmpfs /tmp \

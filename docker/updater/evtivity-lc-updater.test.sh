@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Tests of the updater (plan Task 6.2, safety spec 10.7: U1 signed images only, U3 rollback):
-# a full install, a bad signature, a digest mismatch, an interrupted pull, a new image that never
-# becomes healthy (rollback), a resumed window, a location outside the pinned repository, and the
-# `health` check. The container runtime, cosign, systemctl, date and sleep are fakes on PATH: no
+# Tests of the updater (plan Task 6.2, safety spec 10.7: U1 signed images only, U3 rollback, U6
+# the spool is untrusted): a full install, a bad signature, a digest mismatch, an interrupted
+# pull, a new image that never becomes healthy (rollback), a resumed window, a location outside
+# the pinned repository, a location swapped after verification, a forged state in the spool,
+# symlinked spool files, and the `health` check. The container runtime, cosign, systemctl, date and sleep are fakes on PATH: no
 # real container and no real waiting (the fake clock moves 60 s per read).
 set -uo pipefail
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,12 +74,13 @@ chmod +x "$work/bin/"*
 # A fresh case: spool, image file with the old image.
 new_case() {
   case_dir="$work/$1"
-  mkdir -p "$case_dir/spool"
+  mkdir -p "$case_dir/spool" "$case_dir/state"
   printf 'LC_IMAGE=%s\n' "$OLD" > "$case_dir/image.env"
 }
 run() {
   FAKE_CASE="$case_dir" PATH="$work/bin:$PATH" LC_CONTAINER_RUNTIME=fake-runtime \
-    LC_SPOOL_DIR="$case_dir/spool" LC_IMAGE_FILE="$case_dir/image.env" \
+    LC_SPOOL_DIR="$case_dir/spool" LC_STATE_DIR="$case_dir/state" \
+    LC_IMAGE_FILE="$case_dir/image.env" \
     bash "$updater" run > "$case_dir/out" 2>&1
 }
 request() {
@@ -114,7 +116,8 @@ allow 7
 run
 check "Downloading,Downloaded,SignatureVerified,Installing,InstallRebooting,Installed" "$(statuses)" "full: installed"
 check "$NEW" "$(image)" "full: the new image runs"
-check "$OLD" "$(cat "$case_dir/image.env.previous")" "full: the previous image is kept"
+check "$OLD" "$(jq -r .previous "$case_dir/state/state.json")" "full: the rollback image is kept in the private state"
+check "" "$(ls "$case_dir/spool" | grep -v -e request.json -e install.json -e status.jsonl)" "full: the spool holds only the request and the status"
 check "restart evtivity-lc.service" "$(cat "$case_dir/systemctl")" "full: one restart"
 run
 check 1 "$(count systemctl)" "full: a later run changes nothing"
@@ -163,8 +166,9 @@ check 2 "$(count systemctl)" "rollback: restarted twice (install, rollback)"
 new_case resume
 request "{\"requestId\":12,\"location\":\"$NEW\"}"
 printf 'LC_IMAGE=%s\n' "$NEW" > "$case_dir/image.env"
-jq -nc --arg prev "$OLD" '{requestId: 12, phase: "installing", startedAt: 1000, previous: $prev}' \
-  > "$case_dir/spool/state.json"
+jq -nc --arg prev "$OLD" --arg image "$NEW" \
+  '{requestId: 12, phase: "installing", image: $image, startedAt: 1000, previous: $prev}' \
+  > "$case_dir/state/state.json"
 echo 1000 > "$case_dir/clock"
 echo "$NEW" > "$case_dir/healthy"
 run
@@ -172,8 +176,9 @@ check "Installed" "$(statuses)" "resume: a healthy new image within the window i
 new_case resume-late
 request "{\"requestId\":13,\"location\":\"$NEW\"}"
 printf 'LC_IMAGE=%s\n' "$NEW" > "$case_dir/image.env"
-jq -nc --arg prev "$OLD" '{requestId: 13, phase: "installing", startedAt: 1000, previous: $prev}' \
-  > "$case_dir/spool/state.json"
+jq -nc --arg prev "$OLD" --arg image "$NEW" \
+  '{requestId: 13, phase: "installing", image: $image, startedAt: 1000, previous: $prev}' \
+  > "$case_dir/state/state.json"
 echo 5000 > "$case_dir/clock"
 echo "$NEW" > "$case_dir/healthy"
 run
@@ -203,7 +208,75 @@ run
 check 0 "$(count systemctl)" "cancel: the permission of the replaced request installs nothing"
 check "Downloading,Downloaded,SignatureVerified" "$(statuses)" "cancel: the newer request is verified"
 
-# 9. The health check (F6) and the usage.
+# 9. U6 a location swapped in the spool after verification: the verified image is installed.
+new_case swap
+OTHER="$REPO@sha256:$(printf 'd%.0s' {1..64})"
+request "{\"requestId\":17,\"location\":\"$NEW\"}"
+run
+request "{\"requestId\":17,\"location\":\"$OTHER\"}"
+echo "$NEW" > "$case_dir/healthy"
+allow 17
+run
+check "$NEW" "$(image)" "swap: the verified image runs, not the swapped one"
+check 1 "$(count cosign)" "swap: one signature check, of the verified image"
+
+# 10. U6 a forged state in the spool is ignored: the request is verified from the start.
+new_case forged
+touch "$case_dir/cosign_fail"
+request "{\"requestId\":18,\"location\":\"$NEW\"}"
+jq -nc --arg image "$NEW" '{requestId: 18, phase: "verified", image: $image}' \
+  > "$case_dir/spool/state.json"
+allow 18
+run
+check "Downloading,Downloaded,InvalidSignature" "$(statuses)" "forged: verified from the start"
+check "$OLD" "$(image)" "forged: nothing installed"
+check 0 "$(count systemctl)" "forged: no restart"
+
+# 11. U6 a forged private state naming a foreign image is refused before the image file.
+new_case foreign
+request "{\"requestId\":19,\"location\":\"$NEW\"}"
+jq -nc --arg image "ghcr.io/evil/lc@sha256:$(printf 'a%.0s' {1..64})" \
+  '{requestId: 19, phase: "verified", image: $image}' > "$case_dir/state/state.json"
+allow 19
+run
+check "InstallationFailed:VerifiedImage" "$(statuses)" "foreign: refused"
+check "$OLD" "$(image)" "foreign: nothing installed"
+
+# 12. U6 symlinks in the spool are refused; the target is never written.
+new_case link-status
+request "{\"requestId\":20,\"location\":\"$NEW\"}"
+echo "keep" > "$case_dir/target"
+ln -s "$case_dir/target" "$case_dir/spool/status.jsonl"
+run
+check 1 $? "link-status: refused"
+check "keep" "$(cat "$case_dir/target")" "link-status: the link target is untouched"
+check 0 "$(count pulls)" "link-status: nothing pulled"
+new_case link-request
+echo "{\"requestId\":21,\"location\":\"$NEW\"}" > "$case_dir/elsewhere.json"
+ln -s "$case_dir/elsewhere.json" "$case_dir/spool/request.json"
+run
+check 1 $? "link-request: refused"
+check 0 "$(count pulls)" "link-request: nothing pulled"
+new_case link-install
+request "{\"requestId\":22,\"location\":\"$NEW\"}"
+run
+echo '{"requestId":22}' > "$case_dir/allow.json"
+ln -s "$case_dir/allow.json" "$case_dir/spool/install.json"
+run
+check 1 $? "link-install: refused"
+check "$OLD" "$(image)" "link-install: nothing installed"
+
+# 13. An install without a valid rollback image is refused (U3).
+new_case noprevious
+printf 'LC_IMAGE=%s\n' "$REPO:latest" > "$case_dir/image.env"
+request "{\"requestId\":23,\"location\":\"$NEW\"}"
+run
+allow 23
+run
+check "Downloading,Downloaded,SignatureVerified,InstallationFailed:PreviousImage" "$(statuses)" "noprevious: refused"
+check "$REPO:latest" "$(image)" "noprevious: the running image untouched"
+
+# 14. The health check (F6) and the usage.
 cat > "$work/bin/health-runtime" <<'FAKE'
 #!/usr/bin/env bash
 [ "$1" = "inspect" ] || exit 9

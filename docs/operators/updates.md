@@ -11,11 +11,14 @@ The CSMS sends `UpdateFirmware` on the controller's own connection. The location
 
 Install on the gateway:
 
-1. Copy `evtivity-lc-updater.sh` to `/usr/local/lib/evtivity-lc/`, and the `.service`, `.path` and `.timer` units to `/etc/systemd/system/`. The host needs `jq` and `cosign`.
-2. Run the controller with `evtivity-lc.service` (or an equivalent unit) that reads its image from `/etc/evtivity-lc/image.env` (`LC_IMAGE=<image>@sha256:<digest>`).
-3. Create `/var/lib/evtivity-lc/updates`, owned by the controller's user (uid 1000 in the image), mount it into the controller at the bootstrap `updates.spoolDir`, and set that field.
-4. Optional settings go in `/etc/evtivity-lc/updater.env` (`updater.env.example`).
-5. `systemctl enable --now evtivity-lc-updater.path evtivity-lc-updater.timer`.
+1. Copy `evtivity-lc-updater.sh` to `/usr/local/lib/evtivity-lc/`, the `.service`, `.path` and `.timer` units to `/etc/systemd/system/`, and `50-evtivity-lc-updater.rules` to `/etc/polkit-1/rules.d/`. The host needs `jq` and `cosign`.
+2. Create the system user `evtivity-lc-updater` and add it to the `docker` group (root-equivalent; with rootless Podman set `LC_CONTAINER_RUNTIME=podman` instead). The updater runs as that user, keeps its state and the image file in `/var/lib/evtivity-lc-updater` (mode 0700, created by systemd), and may restart only `evtivity-lc.service`.
+3. Run the controller with `evtivity-lc.service` (or an equivalent unit) that reads its image from `/var/lib/evtivity-lc-updater/image.env` (`LC_IMAGE=<repository>@sha256:<digest>`). Pin it by digest: the updater refuses to install when the running image is not a digest of the repository, because it could not roll back to it.
+4. Create `/var/lib/evtivity-lc/updates`, writable by the controller's user (uid 1000 in the image) and the updater user, mount it into the controller at the bootstrap `updates.spoolDir`, and set that field. Never mount `/var/lib/evtivity-lc-updater` into the controller.
+5. Optional settings go in `/etc/evtivity-lc/updater.env` (`updater.env.example`).
+6. `systemctl enable --now evtivity-lc-updater.path evtivity-lc-updater.timer`.
+
+The spool is untrusted: the updater refuses to run when a spool file is a symlink, installs only the image it verified (never a location rewritten later), and keeps its progress and the rollback image in its private folder.
 
 ## Resetting the Local Controller
 
