@@ -235,3 +235,118 @@ describe('what admission caches (LC.052, LC.055)', () => {
     expect(cached).toEqual([]);
   });
 });
+
+describe('admission rechecked after the CSMS handshake (L4)', () => {
+  class FakeWs extends EventEmitter {
+    readonly OPEN = 1;
+    readonly CLOSED = 3;
+    readyState = 1;
+    closes: number[] = [];
+    close(code: number): void {
+      this.closes.push(code);
+      this.readyState = 3;
+      this.emit('close', code);
+    }
+    terminate(): void {
+      this.readyState = 3;
+    }
+    send(): void {}
+    ping(): void {}
+  }
+
+  function controlled(member: () => boolean) {
+    const states = new ConnectionStates(
+      { setConnectionState: () => Promise.resolve() },
+      memoryLogger().logger,
+    );
+    let release: (r: CsmsConnectResult) => void = () => undefined;
+    const csms = new FakeWs();
+    const members = new MemberConnections({
+      csmsBaseUrl: 'wss://csms.test/ocpp',
+      csmsCa: 'ca',
+      scheduler: new ManualScheduler(),
+      logger: memoryLogger().logger,
+      states,
+      handshakeTimeoutS: () => 30,
+      pingIntervalS: () => 0,
+      isMember: member,
+      createSession: () => ({
+        stop: () => undefined,
+        callStation: () => Promise.reject(new Error('none')),
+      }),
+      connect: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+    const open = (): void => {
+      release({
+        ok: true,
+        socket: csms as unknown as WebSocket,
+        protocol: 'ocpp2.1',
+        compressed: true,
+      });
+    };
+    return { members, states, csms, open };
+  }
+
+  it('refuses the station (503) and closes the CSMS socket when LC.015 blocks during the handshake', async () => {
+    const { members, states, csms, open } = controlled(() => true);
+    const decision = members.admit(request);
+    members.setBlocked(true);
+    open();
+    expect(await decision).toMatchObject({ accept: false, status: 503 });
+    expect(csms.closes).toEqual([1000]);
+    expect(states.get('CS01')).toBe('closed');
+  });
+
+  it('refuses the station (404) when the member list dropped it during the handshake', async () => {
+    let member = true;
+    const { members, csms, open } = controlled(() => member);
+    const decision = members.admit(request);
+    member = false;
+    open();
+    expect(await decision).toMatchObject({ accept: false, status: 404 });
+    expect(csms.closes).toEqual([1000]);
+  });
+
+  it('closeAll aborts an admission still opening: its pair never opens', async () => {
+    const { members, csms, open } = controlled(() => true);
+    const decision = members.admit(request);
+    members.closeAll('stopping');
+    open();
+    expect(await decision).toMatchObject({ accept: false, status: 503 });
+    expect(csms.closes).toEqual([1000]);
+    expect(members.connected()).toEqual([]);
+  });
+
+  it('closes both sockets at onOpen when removed from the list between accept and upgrade', async () => {
+    let member = true;
+    const { members, states, csms, open } = controlled(() => member);
+    const decision = members.admit(request);
+    open();
+    const accepted = await decision;
+    if (!accepted.accept) throw new Error('not accepted');
+    expect(csms.closes).toEqual([]);
+    // The list changed without a disconnect call reaching this admission.
+    member = false;
+    const station = new FakeWs();
+    accepted.onOpen(station as unknown as WebSocket);
+    expect(station.closes).toEqual([1000]);
+    expect(csms.closes).toEqual([1000]);
+    expect(members.connected()).toEqual([]);
+    expect(states.get('CS01')).toBe('closed');
+  });
+
+  it('onAbandon after a failed handshake closes the CSMS socket once and frees the station id (L7)', async () => {
+    const { members, states, csms, open } = controlled(() => true);
+    const decision = members.admit(request);
+    open();
+    const accepted = await decision;
+    if (!accepted.accept) throw new Error('not accepted');
+    accepted.onAbandon();
+    accepted.onAbandon();
+    expect(csms.closes).toEqual([1000]);
+    expect(states.get('CS01')).toBe('closed');
+  });
+});

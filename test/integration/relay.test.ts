@@ -6,6 +6,7 @@
 // the member list DataTransfer and LC.015.
 
 import { rmSync } from 'node:fs';
+import { connect as tlsConnect } from 'node:tls';
 import { StoreCore } from '../../src/store/index.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CsmsStub, acceptingCsms, waitFor, waitForValue } from '../../src/testing/csms-stub.js';
@@ -206,6 +207,49 @@ describe('member connections through the LC (plan 7.2, 7.4)', () => {
     cs2.socket.send('[2,"after","Heartbeat",{}]');
     await waitFor(() => conn2.frames.some((f) => f.includes('"after"')), 'CS02 still relays');
     expect(lc?.controller.members.connected()).toEqual(['CS02']);
+  });
+
+  it('a websocket handshake that fails after admission frees the station id and closes its CSMS socket (L7)', async () => {
+    await start();
+    const before = stub.connections.filter((c) => c.identity === 'CS01').length;
+    const reply = await new Promise<string>((resolve, reject) => {
+      const socket = tlsConnect(
+        {
+          host: '127.0.0.1',
+          port: lc?.controller.stationPort ?? 0,
+          ca: pki.caCert,
+          servername: 'localhost',
+        },
+        () => {
+          socket.write(
+            [
+              'GET /ocpp/CS01 HTTP/1.1',
+              'Host: localhost',
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              'Sec-WebSocket-Key: not-a-valid-key',
+              'Sec-WebSocket-Version: 13',
+              'Sec-WebSocket-Protocol: ocpp2.1',
+              `Authorization: Basic ${Buffer.from(`CS01:${PASSWORD}`).toString('base64')}`,
+              '',
+              '',
+            ].join('\r\n'),
+          );
+        },
+      );
+      let text = '';
+      socket.on('data', (d: Buffer) => (text += d.toString()));
+      socket.on('close', () => {
+        resolve(text);
+      });
+      socket.on('error', reject);
+    });
+    expect(reply).toMatch(/^HTTP\/1\.1 400/);
+    const conn = stub.connections.filter((c) => c.identity === 'CS01')[before];
+    if (conn === undefined) throw new Error('the CSMS side never opened');
+    await waitFor(() => conn.socket.readyState === conn.socket.CLOSED, 'the CSMS socket to close');
+    const cs = await station('CS01');
+    expect(cs.ok).toBe(true);
   });
 
   it('a station that connects again replaces its old pair', async () => {

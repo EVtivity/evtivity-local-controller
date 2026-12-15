@@ -39,6 +39,8 @@ export interface MemberConnectionsOptions {
   lcClient?: { cert: string; key: string; passphrase?: string };
   /** The credentials cache of profile 2 members (Task 2.5). */
   credentials?: CredentialsCacheHooks;
+  /** The member list (F15), checked again once the CSMS accepted (L4); all admitted when unset. */
+  isMember?: (stationId: string) => boolean;
 }
 
 /** What member admission tells the credentials cache (LC.051, LC.052, LC.055). */
@@ -46,6 +48,12 @@ export interface CredentialsCacheHooks {
   newAttempt(): number;
   accepted(stationId: string, password: string, attempt: number): Promise<boolean>;
   rejected(stationId: string, attempt: number): Promise<void>;
+}
+
+/** An admission between its CSMS connect and the station's upgrade (L4). */
+interface Pending {
+  aborted: boolean;
+  csms: WebSocket | undefined;
 }
 
 interface Live {
@@ -69,6 +77,7 @@ export const CSMS_GONE_CLOSE = 1001;
 export class MemberConnections implements MemberLinkGate {
   readonly #o: MemberConnectionsOptions;
   readonly #live = new Map<string, Live>();
+  readonly #pending = new Map<string, Pending>();
   #blocked = false;
 
   constructor(options: MemberConnectionsOptions) {
@@ -83,14 +92,34 @@ export class MemberConnections implements MemberLinkGate {
     for (const live of [...this.#live.values()]) {
       if (live.pair !== undefined) closeSocket(live.pair.csms, this.#o.scheduler, 1000, reason);
     }
+    // Admissions still opening end too: their pair never opens (LC.015, L4).
+    for (const id of [...this.#pending.keys()]) this.#abort(id, reason);
   }
 
-  /** Closes both sockets of one member (it left the member list). */
+  /** Closes both sockets of one member (it left the member list), or aborts its admission. */
   disconnect(stationId: string, reason: string): void {
+    this.#abort(stationId, reason);
     const live = this.#live.get(stationId);
     if (live?.pair === undefined) return;
     closeSocket(live.pair.station, this.#o.scheduler, 1000, reason);
     closeSocket(live.pair.csms, this.#o.scheduler, 1000, reason);
+  }
+
+  #abort(stationId: string, reason: string): void {
+    const pending = this.#pending.get(stationId);
+    if (pending === undefined) return;
+    pending.aborted = true;
+    if (pending.csms !== undefined) closeSocket(pending.csms, this.#o.scheduler, 1000, reason);
+  }
+
+  /** Why an admission may no longer open its pair (LC.015, F15), or null when it may (L4). */
+  #stale(stationId: string, pending: Pending): { status: 404 | 503; reason: string } | null {
+    if (this.#blocked) return { status: 503, reason: 'CSMS connections blocked (LC.015)' };
+    if (pending.aborted) return { status: 503, reason: 'admission aborted' };
+    if (this.#o.isMember !== undefined && !this.#o.isMember(stationId)) {
+      return { status: 404, reason: 'no longer a member' };
+    }
+    return null;
   }
 
   /** The bridge of a connected member, for the LC's own calls to it (LC.040). */
@@ -143,6 +172,8 @@ export class MemberConnections implements MemberLinkGate {
     const basic = auth.kind === 'basic' ? request.credentials.basic : undefined;
     const attempt = basic === undefined ? undefined : this.#o.credentials?.newAttempt();
     const connect = this.#o.connect ?? connectCsms;
+    const pending: Pending = { aborted: false, csms: undefined };
+    this.#pending.set(stationId, pending);
     const result: CsmsConnectResult = await connect({
       baseUrl: this.#o.csmsBaseUrl,
       identity: stationId,
@@ -152,6 +183,7 @@ export class MemberConnections implements MemberLinkGate {
       handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
     });
     if (!result.ok) {
+      this.#pending.delete(stationId);
       this.#o.states.move(stationId, 'closed');
       if (result.reason === 'unauthorized' && attempt !== undefined) {
         // LC.051: refused credentials leave the cache too, and stay out (P5).
@@ -185,6 +217,15 @@ export class MemberConnections implements MemberLinkGate {
         'member CSMS websocket error; closing its connection pair',
       );
     });
+    pending.csms = csms;
+    // LC.015 or a member list change may have landed while the CSMS handshake ran (L4).
+    const staleAfterConnect = this.#stale(stationId, pending);
+    if (staleAfterConnect !== null) {
+      this.#pending.delete(stationId);
+      closeSocket(csms, this.#o.scheduler, 1000, staleAfterConnect.reason);
+      this.#o.states.move(stationId, 'closed');
+      return { accept: false, ...staleAfterConnect };
+    }
     if (basic !== undefined && attempt !== undefined) {
       // LC.052, LC.055: only what this station presented and the CSMS accepted is cached.
       this.#o.credentials?.accepted(stationId, basic.password, attempt).catch((err: unknown) => {
@@ -208,18 +249,42 @@ export class MemberConnections implements MemberLinkGate {
       csmsClosedEarly = true;
     };
     csms.once('close', onEarlyClose);
+    let settled = false;
     return {
       accept: true,
       protocol: result.protocol,
       onAbandon: () => {
+        // Runs once: the station left, or its websocket handshake failed (L7).
+        if (settled) return;
+        settled = true;
+        this.#pending.delete(stationId);
+        csms.off('message', buffer);
         closeSocket(csms, this.#o.scheduler, 1000, 'station left');
         this.#o.states.move(stationId, 'closed');
       },
       onOpen: (station) => {
+        if (settled) {
+          closeSocket(station, this.#o.scheduler, 1000, 'admission ended');
+          return;
+        }
+        settled = true;
+        this.#pending.delete(stationId);
         csms.off('message', buffer);
         csms.off('close', onEarlyClose);
-        if (csmsClosedEarly) {
-          closeSocket(station, this.#o.scheduler, CSMS_GONE_CLOSE, 'CSMS connection closed');
+        const staleAtOpen = this.#stale(stationId, pending);
+        if (csmsClosedEarly || staleAtOpen !== null) {
+          closeSocket(
+            station,
+            this.#o.scheduler,
+            staleAtOpen === null ? CSMS_GONE_CLOSE : 1000,
+            staleAtOpen?.reason ?? 'CSMS connection closed',
+          );
+          closeSocket(
+            csms,
+            this.#o.scheduler,
+            1000,
+            staleAtOpen?.reason ?? 'CSMS connection closed',
+          );
           this.#o.states.move(stationId, 'closed');
           return;
         }

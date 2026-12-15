@@ -275,9 +275,19 @@ export class StationServer {
       decision.onAbandon();
       return;
     }
-    const { onOpen } = decision;
+    const { onOpen, onAbandon } = decision;
     this.#chosen.set(req, decision.protocol);
+    // ws ends a handshake it cannot complete (a bad key, version or extension header) without
+    // calling back: the admission is abandoned then, so its CSMS socket closes and the station
+    // can connect again (L7).
+    let upgraded = false;
+    const onHandshakeGone = (): void => {
+      if (!upgraded) onAbandon();
+    };
+    socket.once('close', onHandshakeGone);
     this.#wss.handleUpgrade(req, socket, head, (ws) => {
+      upgraded = true;
+      socket.off('close', onHandshakeGone);
       socket.off('error', onRawError);
       // A protocol error on one station socket (invalid UTF-8, an unmasked or oversize frame)
       // closes that socket with its close code (ws does, 1007, 1002, 1009) and so its pair;
