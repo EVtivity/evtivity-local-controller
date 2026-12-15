@@ -433,8 +433,11 @@ describe('profile 2 credentials cache through real connections (LC.051, LC.052)'
 });
 
 describe('per-source-address limits through a real controller (H2, LCD-28)', () => {
-  it('keeps the literal replace (LC.051, LC.094) but stops one address after 3 refused passwords for a station, before the CSMS hears it', async () => {
+  it('keeps the literal replace (LC.051, LC.094), stops repeated guesses before the CSMS hears them, and lets real members back', async () => {
     await start();
+    const refusedOf = (id: string): number => stub.refused.filter((r) => r.identity === id).length;
+    const cs01Before = refusedOf('CS01');
+    const cs02Before = refusedOf('CS02');
     const real = await station('CS01');
     if (!real.ok) throw new Error('station did not connect');
     const realClosed = new Promise<number>((resolve) =>
@@ -442,8 +445,6 @@ describe('per-source-address limits through a real controller (H2, LCD-28)', () 
         resolve(code);
       }),
     );
-    const refusedBefore = stub.refused.filter((r) => r.identity === 'CS01').length;
-    const cs02Before = stub.refused.filter((r) => r.identity === 'CS02').length;
     for (let i = 0; i < 3; i++) {
       expect(await station('CS01', { password: `guess-${String(i)}` })).toMatchObject({
         ok: false,
@@ -452,19 +453,23 @@ describe('per-source-address limits through a real controller (H2, LCD-28)', () 
     }
     // The OCA text replaces the live pair and removes the cached credentials (owner decision).
     expect(await realClosed).toBe(1000);
-    expect(stub.refused.filter((r) => r.identity === 'CS01').length - refusedBefore).toBe(3);
-    // The fourth attempt from that address never reaches the CSMS's failure counter.
-    expect(await station('CS01', { password: 'guess-3' })).toMatchObject({
-      ok: false,
-      status: 429,
-    });
-    expect(stub.refused.filter((r) => r.identity === 'CS01').length - refusedBefore).toBe(3);
-    // The device locked out only itself for CS01: another member id is still checked.
-    expect(await station('CS02', { password: 'guess-4' })).toMatchObject({
-      ok: false,
-      status: 401,
-    });
-    expect(stub.refused.filter((r) => r.identity === 'CS02').length - cs02Before).toBe(1);
+    expect(refusedOf('CS01') - cs01Before).toBe(3);
+    // The fourth guess never reaches the CSMS's failure counter.
+    expect(await station('CS01', { password: 'guess-3' })).toMatchObject({ status: 429 });
+    expect(refusedOf('CS01') - cs01Before).toBe(3);
+    // The real CS01 holds a password the CSMS accepted before: it passes the spent budget.
+    const back = await station('CS01');
+    expect(back.ok).toBe(true);
+
+    // A second refused replacement of a live member locks the address out for every id.
+    const cs02 = await station('CS02');
+    expect(cs02.ok).toBe(true);
+    expect(await station('CS02', { password: 'guess-4' })).toMatchObject({ status: 401 });
+    expect(refusedOf('CS02') - cs02Before).toBe(1);
+    expect(await station('CS02', { password: 'guess-5' })).toMatchObject({ status: 429 });
+    expect(refusedOf('CS02') - cs02Before).toBe(1);
+    // The real CS02 still connects.
+    expect((await station('CS02')).ok).toBe(true);
   });
 });
 

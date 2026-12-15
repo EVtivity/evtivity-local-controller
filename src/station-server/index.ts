@@ -9,7 +9,12 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { MAX_PAYLOAD_BYTES, SUBPROTOCOLS, type OcppSubprotocol } from '../csms-link/connect.js';
 import { systemClock, type Clock } from '../lib/clock.js';
 import type { Logger } from '../lib/logger.js';
-import { AddressLimiter, DEFAULT_ADDRESS_LIMITS, type AddressLimits } from './rate-limit.js';
+import {
+  AddressLimiter,
+  DEFAULT_ADDRESS_LIMITS,
+  KnownGoodCredentials,
+  type AddressLimits,
+} from './rate-limit.js';
 
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
 export const STATION_ID = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
@@ -38,7 +43,13 @@ export type AdmitDecision =
       /** The station left while the CSMS side was opening. */
       onAbandon: () => void;
     }
-  | { accept: false; status: 400 | 401 | 404 | 409 | 503; reason: string };
+  | {
+      accept: false;
+      status: 400 | 401 | 404 | 409 | 503;
+      reason: string;
+      /** The attempt had replaced a live pair of the station first (LC.051 literal, H2). */
+      replaced?: boolean;
+    };
 
 export interface StationServerOptions {
   host: string;
@@ -137,6 +148,7 @@ export class StationServer {
   readonly #wss: WebSocketServer;
   readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
   readonly #limiter: AddressLimiter;
+  readonly #knownGood: KnownGoodCredentials;
 
   constructor(options: StationServerOptions) {
     this.#o = options;
@@ -144,6 +156,7 @@ export class StationServer {
       options.clock ?? systemClock,
       options.limits ?? DEFAULT_ADDRESS_LIMITS,
     );
+    this.#knownGood = new KnownGoodCredentials(options.clock ?? systemClock);
     this.#server = createServer({
       cert: options.tls.cert,
       key: options.tls.key,
@@ -253,9 +266,16 @@ export class StationServer {
     // Only a password the CSMS checks counts against the limits (a certificate station is
     // relayed with the LC certificate), and the check is reserved before the CSMS hears it, so
     // parallel attempts cannot pass the budget together (H2, LCD-28).
-    const passwordCheck = credentials.certificate === undefined;
-    if (passwordCheck) {
-      const checkWait = this.#limiter.beginCheck(address, stationId);
+    const password =
+      credentials.certificate === undefined ? credentials.basic?.password : undefined;
+    let trusted = false;
+    if (password !== undefined) {
+      let checkWait = this.#limiter.beginCheck(address, stationId);
+      if (checkWait !== null && this.#knownGood.matches(stationId, password)) {
+        // A password the CSMS accepted before passes limits an attacker's guesses spent.
+        trusted = true;
+        checkWait = this.#limiter.beginCheck(address, stationId, true);
+      }
       if (checkWait !== null) {
         this.#o.logger.warn(
           { address, stationId },
@@ -277,8 +297,16 @@ export class StationServer {
       this.#o.logger.error({ err, stationId }, 'station admission failed');
       decision = { accept: false, status: 503, reason: 'admission failed' };
     }
-    if (passwordCheck) {
-      this.#limiter.endCheck(address, stationId, !decision.accept && decision.status === 401);
+    if (password !== undefined) {
+      const refused = !decision.accept && decision.status === 401;
+      this.#limiter.endCheck(
+        address,
+        stationId,
+        refused,
+        !decision.accept && decision.replaced === true,
+      );
+      if (decision.accept) this.#knownGood.remember(stationId, password);
+      else if (refused && trusted) this.#knownGood.forget(stationId);
     }
     if (!decision.accept) {
       refuse(socket, decision.status);

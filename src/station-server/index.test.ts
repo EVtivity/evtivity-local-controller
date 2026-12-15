@@ -74,7 +74,13 @@ describe('the station TLS server', () => {
   });
 
   async function start(
-    o: { refuseWith?: 401 | 503; limits?: AddressLimits; clock?: ManualClock } = {},
+    o: {
+      refuseWith?: 401 | 503;
+      limits?: AddressLimits;
+      clock?: ManualClock;
+      /** Accept only this password (else 401). */
+      onlyPassword?: string;
+    } = {},
   ): Promise<void> {
     port = await freePort();
     server = new StationServer({
@@ -85,6 +91,12 @@ describe('the station TLS server', () => {
       isMember: (id) => id.startsWith('CS'),
       admit: (request) => {
         admitted.push(request);
+        if (
+          o.onlyPassword !== undefined &&
+          request.credentials.basic?.password !== o.onlyPassword
+        ) {
+          return Promise.resolve({ accept: false, status: 401, reason: 'test' });
+        }
         if (o.refuseWith !== undefined) {
           return Promise.resolve({ accept: false, status: o.refuseWith, reason: 'test' });
         }
@@ -192,20 +204,30 @@ describe('the station TLS server', () => {
   describe('per-source-address limits (H2, LCD-28)', () => {
     const wrong = (id = 'CS01') => connectStation({ port, id, ca: pki.caCert, password: 'guess' });
 
-    it('locks one address out for one station id after 3 refused passwords; other members stay open', async () => {
+    it('locks one address out for one station id after 3 refused passwords', async () => {
       const clock = new ManualClock(1_000_000);
       await start({ refuseWith: 401, clock });
       for (let i = 0; i < 3; i++) expect(await wrong()).toMatchObject({ ok: false, status: 401 });
       expect(admitted).toHaveLength(3);
       expect(await wrong()).toMatchObject({ ok: false, status: 429 });
       expect(admitted).toHaveLength(3);
-      // The same device cannot lock out another member: CS02 still reaches the CSMS.
-      expect(await wrong('CS02')).toMatchObject({ ok: false, status: 401 });
-      expect(admitted).toHaveLength(4);
       clock.advance(DEFAULT_ADDRESS_LIMITS.lockoutMs - 1);
       expect(await wrong()).toMatchObject({ ok: false, status: 429 });
       clock.advance(1);
       expect(await wrong()).toMatchObject({ ok: false, status: 401 });
+      expect(admitted).toHaveLength(4);
+    });
+
+    it('a member whose password the CSMS accepted before passes the limits a guessing device spent', async () => {
+      await start({ onlyPassword: 'real', clock: new ManualClock(0) });
+      const first = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'real' });
+      expect(first.ok).toBe(true);
+      if (first.ok) first.socket.terminate();
+      for (let i = 0; i < 3; i++) expect(await wrong()).toMatchObject({ status: 401 });
+      expect(await wrong()).toMatchObject({ status: 429 });
+      const again = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'real' });
+      expect(again.ok).toBe(true);
+      if (again.ok) again.socket.terminate();
       expect(admitted).toHaveLength(5);
     });
 
@@ -233,7 +255,7 @@ describe('the station TLS server', () => {
       const attempts = Array.from({ length: 8 }, () => wrong());
       const refused = await Promise.all(attempts.slice(3));
       expect(refused.map((r) => !r.ok && r.status)).toEqual([429, 429, 429, 429, 429]);
-      expect(admitted).toHaveLength(DEFAULT_ADDRESS_LIMITS.failuresPerStation);
+      expect(admitted).toHaveLength(DEFAULT_ADDRESS_LIMITS.failuresPerPair);
       for (const release of holds) release();
       expect((await Promise.all(attempts.slice(0, 3))).map((r) => !r.ok && r.status)).toEqual([
         401, 401, 401,

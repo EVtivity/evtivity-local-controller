@@ -1,52 +1,66 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIPv4, isIPv6 } from 'node:net';
 import type { Clock } from '../lib/clock.js';
 
 /**
- * Per-source-address limits on the station port (review H2, docs/decisions.md LCD-28). The LC
- * keeps the OCA's literal replace and refusal behavior (LC.051, LC.094, LCD-14); these limits make
- * one LAN device unable to repeat a replacement quickly or to spend the CSMS's password failure
- * budget, which every member shares through the LC's address (plan 8.5).
+ * Limits on station password checks at the station port (review H2, docs/decisions.md LCD-28).
+ * The LC keeps the OCA's literal replace and refusal behavior (LC.051, LC.094, LCD-14); these
+ * limits keep one LAN device from repeating a replacement quickly and keep the LC, whose single
+ * address every member shares at the CSMS (plan 8.5), below the CSMS's own failure budgets.
  */
 export interface AddressLimits {
-  /** Upgrades one address may start per window. */
+  /** Upgrades one source address (in full) may start per window. */
   upgradesPerWindow: number;
   upgradeWindowMs: number;
-  /**
-   * Password checks the CSMS refused (401) for one station id from one address per window
-   * before that pair is locked out. Checks still running count against it.
-   */
-  failuresPerStation: number;
-  /** The same across every station id from one address; the address is then locked out. */
+  /** Refused password checks per source address (IPv6 by `ipv6PrefixBits`) and station id. */
+  failuresPerPair: number;
+  /** Refused password checks per source address across station ids. */
   failuresPerAddress: number;
+  /** Refused checks that had replaced a live member pair, per source address. */
+  replacementsPerAddress: number;
+  /** Refused password checks per station id across every address (below the CSMS's 5). */
+  failuresPerStation: number;
+  /** Refused password checks of the whole controller (below the CSMS's 20 per address). */
+  failuresPerController: number;
   failureWindowMs: number;
-  /** How long a locked-out pair or address gets 429. */
+  /** How long a spent budget refuses checks with 429. */
   lockoutMs: number;
-  /** Entries tracked at once per kind (addresses, address and station pairs); oldest first out. */
+  /** How long an address that replaced live pairs with refused passwords is refused. */
+  replacementLockoutMs: number;
+  /** Entries tracked at once per kind; the least recently used goes first. */
   maxEntries: number;
-  /** IPv6 addresses count as one per this prefix length; 128 keys each address on its own. */
+  /**
+   * IPv6 source addresses count per this prefix length: 64 by default, as the CSMS counts, so a
+   * device cannot step around the limits with new addresses from its own /64 (privacy
+   * addresses). A longer prefix is an explicit opt-in for LANs that hand out one address each.
+   */
   ipv6PrefixBits: number;
 }
 
 /**
- * The CSMS locks a station id and address out after 5 wrong passwords in 60 s and an address
- * after 20 (CSMS `station-password-verifier.ts`, STATION_AUTH_FAILURE_LIMIT and
- * IP_AUTH_FAILURE_LIMIT). One LAN address here passes at most 3 refused checks per station id
- * and 10 in all to the CSMS per window and lockout, so it cannot use up either CSMS budget alone,
- * and its failures never lock out a member at another address. 10 upgrades a minute leaves room
- * for a station that reboots or loses its socket a few times.
+ * CSMS budgets (CSMS `packages/ocpp/src/server/middleware/station-password-verifier.ts`):
+ * STATION_AUTH_FAILURE_LIMIT = 5 wrong passwords per station id and address within
+ * STATION_AUTH_FAILURE_WINDOW_MS = 60 s, and IP_AUTH_FAILURE_LIMIT = 20 per address in the same
+ * window. Every member reaches the CSMS from the LC's one address, so the per station id budget
+ * here (3) stays below 5 and the controller budget (15) below 20, with checks still running
+ * counted, and a spent budget refuses for 5 minutes (longer than the CSMS window).
  */
 export const DEFAULT_ADDRESS_LIMITS: AddressLimits = {
   upgradesPerWindow: 10,
   upgradeWindowMs: 60_000,
+  failuresPerPair: 3,
+  failuresPerAddress: 5,
+  replacementsPerAddress: 2,
   failuresPerStation: 3,
-  failuresPerAddress: 10,
+  failuresPerController: 15,
   failureWindowMs: 60_000,
   lockoutMs: 300_000,
+  replacementLockoutMs: 120_000,
   maxEntries: 4096,
-  ipv6PrefixBits: 128,
+  ipv6PrefixBits: 64,
 };
 
 /** Expands an IPv6 address (zone id dropped) to its eight 16-bit groups. */
@@ -74,9 +88,9 @@ function ipv6Groups(address: string): number[] {
 
 /**
  * The key of an address: IPv4 (also IPv4-mapped IPv6) as is; IPv6 normalized and cut to
- * `prefixBits` (128 by default: every LAN address on its own).
+ * `prefixBits`.
  */
-export function addressKey(address: string, prefixBits = 128): string {
+export function addressKey(address: string, prefixBits: number): string {
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
   if (mapped?.[1] !== undefined) return mapped[1];
   if (!isIPv6(address)) return address;
@@ -95,11 +109,6 @@ interface Bucket {
   lockedUntil: number;
 }
 
-interface AddressEntry extends Bucket {
-  upgradeWindowStart: number;
-  upgrades: number;
-}
-
 const newBucket = (now: number): Bucket => ({
   windowStart: now,
   failures: 0,
@@ -107,83 +116,125 @@ const newBucket = (now: number): Bucket => ({
   lockedUntil: 0,
 });
 
+/** The buckets one password check of a station id from an address counts in. */
+interface CheckBuckets {
+  pair: Bucket;
+  address: Bucket;
+  replacements: Bucket;
+  station: Bucket;
+  controller: Bucket;
+}
+
 export class AddressLimiter {
   readonly #clock: Clock;
   readonly #limits: AddressLimits;
-  readonly #addresses = new Map<string, AddressEntry>();
-  readonly #pairs = new Map<string, Bucket>();
+  readonly #upgrades = new Map<string, { windowStart: number; count: number }>();
+  readonly #buckets = new Map<string, Bucket>();
+  readonly #controller: Bucket;
 
   constructor(clock: Clock, limits: AddressLimits = DEFAULT_ADDRESS_LIMITS) {
     this.#clock = clock;
     this.#limits = limits;
+    this.#controller = newBucket(clock.now());
   }
 
   /**
-   * Counts one upgrade from `address`. Returns null when it may go on, or the whole seconds it
-   * must wait (the `Retry-After` of a 429) while the address is locked out or over its rate.
+   * Counts one upgrade from `address` (keyed in full: upgrades alone open no CSMS connection and
+   * replace no pair). Returns null when it may go on, or the whole seconds to wait.
    */
   upgrade(address: string): number | null {
     const now = this.#clock.now();
-    const entry = this.#address(address, now);
-    if (entry.lockedUntil > now) return this.#seconds(entry.lockedUntil - now);
-    if (now - entry.upgradeWindowStart >= this.#limits.upgradeWindowMs) {
-      entry.upgradeWindowStart = now;
-      entry.upgrades = 0;
+    const key = addressKey(address, 128);
+    const entry = this.#touch(this.#upgrades, key, () => ({ windowStart: now, count: 0 }));
+    if (now - entry.windowStart >= this.#limits.upgradeWindowMs) {
+      entry.windowStart = now;
+      entry.count = 0;
     }
-    entry.upgrades++;
-    if (entry.upgrades > this.#limits.upgradesPerWindow) {
-      return this.#seconds(entry.upgradeWindowStart + this.#limits.upgradeWindowMs - now);
+    entry.count++;
+    if (entry.count > this.#limits.upgradesPerWindow) {
+      return this.#seconds(entry.windowStart + this.#limits.upgradeWindowMs - now);
     }
     return null;
   }
 
   /**
-   * Reserves one password check of `stationId` from `address` before the CSMS hears it. Checks
-   * still running count as failures until they end, so parallel attempts cannot pass the budget
-   * together. Returns null with the reservation made, or the seconds to wait.
+   * Reserves one password check of `stationId` from `address` before the CSMS hears it: checks
+   * still running count as failures in every bucket until they end, so parallel attempts cannot
+   * pass a budget together. A `trusted` check (a password the CSMS accepted for this station
+   * before, `KnownGoodCredentials`) skips the lockouts and budgets, as the CSMS lets a cached
+   * success through, so a locked-out device never keeps a real member off; it still reserves.
+   * Returns null with the reservation made, or the seconds to wait.
    */
-  beginCheck(address: string, stationId: string): number | null {
+  beginCheck(address: string, stationId: string, trusted = false): number | null {
     const now = this.#clock.now();
-    const entry = this.#address(address, now);
-    const pair = this.#pair(address, stationId, now);
-    for (const [bucket, limit] of [
-      [entry, this.#limits.failuresPerAddress],
-      [pair, this.#limits.failuresPerStation],
-    ] as const) {
-      this.#roll(bucket, now);
-      if (bucket.lockedUntil > now) return this.#seconds(bucket.lockedUntil - now);
-      if (bucket.failures + bucket.inFlight >= limit) {
-        return this.#seconds(bucket.windowStart + this.#limits.failureWindowMs - now);
+    const b = this.#checkBuckets(address, stationId, now);
+    if (!trusted) {
+      const budgets: [Bucket, number][] = [
+        [b.replacements, this.#limits.replacementsPerAddress],
+        [b.address, this.#limits.failuresPerAddress],
+        [b.pair, this.#limits.failuresPerPair],
+        [b.station, this.#limits.failuresPerStation],
+        [b.controller, this.#limits.failuresPerController],
+      ];
+      for (const [bucket, limit] of budgets) {
+        this.#roll(bucket, now);
+        if (bucket.lockedUntil > now) return this.#seconds(bucket.lockedUntil - now);
+        if (bucket.failures + bucket.inFlight >= limit) {
+          return this.#seconds(bucket.windowStart + this.#limits.failureWindowMs - now);
+        }
       }
     }
-    entry.inFlight++;
-    pair.inFlight++;
+    for (const bucket of [b.address, b.pair, b.station, b.controller]) bucket.inFlight++;
     return null;
   }
 
-  /** Ends a check `beginCheck` reserved; `refused` when the CSMS refused the password. */
-  endCheck(address: string, stationId: string, refused: boolean): void {
+  /**
+   * Ends a check `beginCheck` reserved. `refused`: the CSMS refused the password. `replaced`: the
+   * attempt had closed a live member pair first (the literal LC.051 replace).
+   */
+  endCheck(address: string, stationId: string, refused: boolean, replaced = false): void {
     const now = this.#clock.now();
-    const entry = this.#address(address, now);
-    const pair = this.#pair(address, stationId, now);
-    for (const [bucket, limit] of [
-      [entry, this.#limits.failuresPerAddress],
-      [pair, this.#limits.failuresPerStation],
-    ] as const) {
-      bucket.inFlight = Math.max(0, bucket.inFlight - 1);
-      if (!refused) continue;
+    const b = this.#checkBuckets(address, stationId, now);
+    const counted: [Bucket, number, number][] = [
+      [b.address, this.#limits.failuresPerAddress, this.#limits.lockoutMs],
+      [b.pair, this.#limits.failuresPerPair, this.#limits.lockoutMs],
+      [b.station, this.#limits.failuresPerStation, this.#limits.lockoutMs],
+      [b.controller, this.#limits.failuresPerController, this.#limits.lockoutMs],
+    ];
+    for (const [bucket] of counted) bucket.inFlight = Math.max(0, bucket.inFlight - 1);
+    if (!refused) return;
+    if (replaced) {
+      counted.push([
+        b.replacements,
+        this.#limits.replacementsPerAddress,
+        this.#limits.replacementLockoutMs,
+      ]);
+    }
+    for (const [bucket, limit, lockoutMs] of counted) {
       this.#roll(bucket, now);
       bucket.failures++;
       if (bucket.failures >= limit) {
-        bucket.lockedUntil = now + this.#limits.lockoutMs;
+        bucket.lockedUntil = now + lockoutMs;
         bucket.failures = 0;
       }
     }
   }
 
-  /** Entries tracked now, addresses and pairs (each bounded by `maxEntries`). */
-  size(): { addresses: number; pairs: number } {
-    return { addresses: this.#addresses.size, pairs: this.#pairs.size };
+  /** Entries tracked now (each kind bounded by `maxEntries`). */
+  size(): { upgrades: number; buckets: number } {
+    return { upgrades: this.#upgrades.size, buckets: this.#buckets.size };
+  }
+
+  #checkBuckets(address: string, stationId: string, now: number): CheckBuckets {
+    const key = addressKey(address, this.#limits.ipv6PrefixBits);
+    const bucket = (name: string): Bucket => this.#touch(this.#buckets, name, () => newBucket(now));
+    return {
+      pair: bucket(`pair|${key}|${stationId}`),
+      address: bucket(`address|${key}`),
+      replacements: bucket(`replace|${key}`),
+      station: bucket(`station|${stationId}`),
+      controller: this.#controller,
+    };
   }
 
   #seconds(ms: number): number {
@@ -197,23 +248,8 @@ export class AddressLimiter {
     }
   }
 
-  #address(address: string, now: number): AddressEntry {
-    const key = addressKey(address, this.#limits.ipv6PrefixBits);
-    return this.#touch(this.#addresses, key, () => ({
-      ...newBucket(now),
-      upgradeWindowStart: now,
-      upgrades: 0,
-    }));
-  }
-
-  #pair(address: string, stationId: string, now: number): Bucket {
-    const key = `${addressKey(address, this.#limits.ipv6PrefixBits)}|${stationId}`;
-    return this.#touch(this.#pairs, key, () => newBucket(now));
-  }
-
   #touch<T>(map: Map<string, T>, key: string, create: () => T): T {
-    const found = map.get(key);
-    const entry = found ?? create();
+    const entry = map.get(key) ?? create();
     // Map order is use order: the first key is the least recently used entry.
     map.delete(key);
     map.set(key, entry);
@@ -223,5 +259,54 @@ export class AddressLimiter {
       map.delete(oldest);
     }
     return entry;
+  }
+}
+
+/** How long a password the CSMS accepted counts as known good for the limits. */
+export const KNOWN_GOOD_TTL_MS = 24 * 60 * 60_000;
+
+/**
+ * Passwords the CSMS accepted recently, per station id, as an HMAC under a key that lives only in
+ * this process (memory only, never stored, so it is not the credentials cache of LC.053 and the
+ * literal LC.094 removal does not touch it). It lets a real member pass the limits that an
+ * attacker's refused guesses spent, as the CSMS lets a cached success pass its backoff.
+ */
+export class KnownGoodCredentials {
+  readonly #key = randomBytes(32);
+  readonly #clock: Clock;
+  readonly #entries = new Map<string, { digest: Buffer; until: number }>();
+  readonly #max: number;
+
+  constructor(clock: Clock, max = 4096) {
+    this.#clock = clock;
+    this.#max = max;
+  }
+
+  #digest(stationId: string, password: string): Buffer {
+    return createHmac('sha256', this.#key).update(stationId).update('\0').update(password).digest();
+  }
+
+  remember(stationId: string, password: string): void {
+    this.#entries.delete(stationId);
+    this.#entries.set(stationId, {
+      digest: this.#digest(stationId, password),
+      until: this.#clock.now() + KNOWN_GOOD_TTL_MS,
+    });
+    while (this.#entries.size > this.#max) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+    }
+  }
+
+  /** The CSMS refused a password trusted by this entry: it no longer is (no stale trust). */
+  forget(stationId: string): void {
+    this.#entries.delete(stationId);
+  }
+
+  matches(stationId: string, password: string): boolean {
+    const entry = this.#entries.get(stationId);
+    if (entry === undefined || entry.until <= this.#clock.now()) return false;
+    return timingSafeEqual(entry.digest, this.#digest(stationId, password));
   }
 }

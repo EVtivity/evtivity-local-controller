@@ -155,6 +155,7 @@ export class MemberConnections implements MemberLinkGate {
     if (state === 'pending_csms')
       return { accept: false, status: 409, reason: 'already connecting' };
     const existing = this.#live.get(stationId);
+    const replaced = existing?.pair !== undefined;
     if (existing !== undefined) {
       // A station that connects again replaces its old pair (it rebooted or lost the socket).
       if (existing.pair !== undefined) {
@@ -196,7 +197,7 @@ export class MemberConnections implements MemberLinkGate {
         'CSMS did not open the member connection',
       );
       if (result.reason === 'unauthorized') {
-        return { accept: false, status: 401, reason: 'CSMS refused the credentials' };
+        return { accept: false, status: 401, reason: 'CSMS refused the credentials', replaced };
       }
       if (result.reason === 'refused' && result.status === 404) {
         return { accept: false, status: 404, reason: 'unknown at the CSMS' };
