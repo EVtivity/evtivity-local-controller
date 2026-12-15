@@ -38,9 +38,21 @@ async function readText(file: string, what: string): Promise<string> {
  * the key text.
  */
 export function openEncryptedKey(pem: string, passphrase: string, what: string): KeyObject {
-  if (!pem.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----')) {
+  // Exactly one PEM block, of type ENCRYPTED PRIVATE KEY: OpenSSL loads the first block of a
+  // file, so an unencrypted key ahead of an encrypted one must not pass (L8).
+  const blocks = [...pem.matchAll(/-----BEGIN ([A-Z0-9 ]+)-----/g)].map((m) => m[1]);
+  if (blocks.length !== 1 || blocks[0] !== 'ENCRYPTED PRIVATE KEY') {
     throw new KeyStoreError(`the ${what} is not an encrypted PKCS#8 key (D9)`);
   }
+  // And it must not open without the passphrase: OpenSSL opens a plain PKCS#8 key relabelled as
+  // ENCRYPTED PRIVATE KEY.
+  let opensWithout = true;
+  try {
+    createPrivateKey({ key: pem, format: 'pem' });
+  } catch {
+    opensWithout = false;
+  }
+  if (opensWithout) throw new KeyStoreError(`the ${what} is not an encrypted PKCS#8 key (D9)`);
   try {
     return createPrivateKey({ key: pem, format: 'pem', passphrase });
   } catch {

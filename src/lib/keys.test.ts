@@ -1,7 +1,7 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -115,6 +115,28 @@ describe('the file key provider (D9, F1)', () => {
         }),
       ),
     ).rejects.toThrow(/station TLS key file is not an encrypted/);
+  });
+
+  it('refuses a key file with an unencrypted key ahead of an encrypted one, or two blocks (L8)', async () => {
+    const encrypted = readFileSync(storeKeyA, 'utf8');
+    const plain = readFileSync(pki.files.lcClientKey, 'utf8');
+    for (const [name, text] of [
+      ['plain-first', `${plain}\n${encrypted}`],
+      ['encrypted-first', `${encrypted}\n${plain}`],
+      ['two-encrypted', `${encrypted}\n${encrypted}`],
+    ] as const) {
+      const file = join(dir, `${name}.pem`);
+      writeFileSync(file, text);
+      await expect(loadKeys(bootstrap({ storeKeyFile: file })), name).rejects.toThrow(
+        /not an encrypted PKCS#8 key/,
+      );
+    }
+    // A plain key relabelled as encrypted opens without the passphrase: refused.
+    const relabelled = join(dir, 'relabelled.pem');
+    writeFileSync(relabelled, plain.replace(/PRIVATE KEY-----/g, 'ENCRYPTED PRIVATE KEY-----'));
+    await expect(loadKeys(bootstrap({ storeKeyFile: relabelled }))).rejects.toThrow(
+      /not an encrypted PKCS#8 key/,
+    );
   });
 
   it('refuses a station key that does not open with the passphrase', async () => {
