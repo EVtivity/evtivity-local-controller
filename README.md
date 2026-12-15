@@ -4,7 +4,7 @@ Private repository. Do not share its code, images or documents outside EVtivity 
 
 The EVtivity Local Controller is an OCPP Local Controller for EV charging sites. It runs as one container on a site gateway between the charging stations and the EVtivity CSMS. It relays OCPP 1.6, 2.0.1 and 2.1 traffic, keeps charging and local power sharing working while the CSMS is unreachable, and queues transaction data until the CSMS is back.
 
-Status: controller core (plan Phase 2) built: the encrypted store, the device model and own connection, the TLS station server, the relay with profile 2 and 3 members, and the container image. Offline operation, the CSMS side and local load balancing come in later phases; until then the modules for them are stubs.
+Status: controller core (plan Phase 2) built: the encrypted store, the device model and own connection, the TLS station server, the relay with profile 2 and 3 members, and the container image. Phase 3 adds the server certificate the CSMS signs (requested, installed and renewed by the controller). Offline operation and local load balancing come in later phases; until then the modules for them are stubs.
 
 ## Requirements
 

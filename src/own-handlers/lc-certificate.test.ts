@@ -1,0 +1,195 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { memoryLogger } from '../testing/fakes.js';
+import { createTestPki, type TestPki } from '../testing/pki.js';
+import {
+  LC_CERTIFICATE_CUSTOM_DATA,
+  LC_CERT_KEYS,
+  LcCertificate,
+  PENDING_RETRY_MS,
+  dnsNameOf,
+  renewAt,
+} from './lc-certificate.js';
+
+const DNS = 'lc01.site.test';
+const DAY = 24 * 60 * 60 * 1000;
+
+class MemoryStore {
+  readonly values = new Map<string, string>();
+  internal(key: `lc:${string}`): string | undefined {
+    return this.values.get(key);
+  }
+  setInternal(entries: Record<`lc:${string}`, string>): Promise<void> {
+    for (const [k, v] of Object.entries(entries)) this.values.set(k, v);
+    return Promise.resolve();
+  }
+}
+
+let pki: TestPki;
+beforeAll(() => {
+  pki = createTestPki();
+});
+
+/** Signs a CSR with the test CA (the operator's signing step), valid for `days`. */
+function signCsr(csr: string, days = 90, name = 'lc'): string {
+  const csrFile = join(pki.dir, `${name}.csr`);
+  const certFile = join(pki.dir, `${name}.signed.crt`);
+  writeFileSync(csrFile, csr);
+  execFileSync(
+    'openssl',
+    [
+      'x509',
+      '-req',
+      '-in',
+      csrFile,
+      '-CA',
+      join(pki.dir, 'ca.crt'),
+      '-CAkey',
+      join(pki.dir, 'ca.key'),
+      '-CAcreateserial',
+      '-days',
+      String(days),
+      '-copy_extensions',
+      'copy',
+      '-out',
+      certFile,
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+  return readFileSync(certFile, 'utf8') + pki.caCert;
+}
+
+/** A CSR the LC did not make (another key), for the given DNS name. */
+function foreignCsr(dns: string): string {
+  const keyFile = join(pki.dir, 'foreign.key');
+  execFileSync('openssl', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', keyFile]);
+  return execFileSync(
+    'openssl',
+    ['req', '-new', '-key', keyFile, '-subj', '/CN=LC01', '-addext', `subjectAltName=DNS:${dns}`],
+    { encoding: 'utf8' },
+  );
+}
+
+describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
+  let store: MemoryStore;
+  let calls: Array<[string, Record<string, unknown>]>;
+  let applied: Array<{ cert: string; key: string }>;
+  let now: number;
+  let lcUrl: string;
+  let manager: LcCertificate;
+
+  beforeEach(() => {
+    store = new MemoryStore();
+    calls = [];
+    applied = [];
+    now = Date.now();
+    lcUrl = `wss://${DNS}:8443/ocpp`;
+    manager = new LcCertificate({
+      store,
+      link: {
+        call: (action, payload) => {
+          calls.push([action, payload]);
+          return Promise.resolve({ status: 'Accepted' });
+        },
+      },
+      identity: 'LC01',
+      lcUrl: () => lcUrl,
+      now: () => now,
+      logger: memoryLogger().logger,
+      apply: (tls) => applied.push(tls),
+    });
+  });
+
+  it('requests a certificate for the DNS name of OcppLcUrl only, with the LCCertificate customData', async () => {
+    expect(await manager.maybeRequest()).toBe('requested');
+    const [action, payload] = calls[0] ?? [];
+    expect(action).toBe('SignCertificate');
+    expect(payload).not.toHaveProperty('certificateType');
+    expect(payload?.['customData']).toEqual(LC_CERTIFICATE_CUSTOM_DATA);
+    const csr = payload?.['csr'] as string;
+    // The CSR verifies with its own key and names only the DNS name.
+    const text = execFileSync('openssl', ['req', '-verify', '-noout', '-text'], {
+      input: csr,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    expect(text).toContain(`DNS:${DNS}`);
+    expect(text).not.toContain('IP Address');
+    expect(store.internal(LC_CERT_KEYS.pendingKey)).toContain('PRIVATE KEY');
+  });
+
+  it('waits a day before asking again while a request is open', async () => {
+    await manager.maybeRequest();
+    expect(await manager.maybeRequest()).toBe('waiting');
+    now += PENDING_RETRY_MS;
+    expect(await manager.maybeRequest()).toBe('requested');
+  });
+
+  it('installs the signed chain, serves it, and renews at two thirds of its life', async () => {
+    await manager.maybeRequest();
+    const chain = signCsr(calls[0]?.[1]['csr'] as string);
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: chain,
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toEqual({ status: 'Accepted' });
+    expect(applied).toHaveLength(1);
+    expect(applied[0]?.cert).toBe(chain);
+    const installed = manager.installed();
+    expect(installed?.cert).toBe(chain);
+    expect(store.internal(LC_CERT_KEYS.pendingKey)).toBe('');
+    expect(await manager.maybeRequest()).toBe('not-needed');
+    now = renewAt(installed?.notBefore ?? 0, installed?.notAfter ?? 0) + 1;
+    expect(await manager.maybeRequest()).toBe('requested');
+  });
+
+  it('refuses a chain for another key, another name, without the customData or without a request', async () => {
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: signCsr(foreignCsr(DNS), 90, 'none'),
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toMatchObject({ status: 'Rejected', reason: 'no open request' });
+    await manager.maybeRequest();
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: signCsr(foreignCsr(DNS), 90, 'foreign'),
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toMatchObject({ status: 'Rejected', reason: 'key mismatch' });
+    const own = signCsr(calls[0]?.[1]['csr'] as string);
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: own,
+        certificateType: 'ChargingStationCertificate',
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toMatchObject({ status: 'Rejected', reason: 'not an LCCertificate' });
+    lcUrl = 'wss://other.site.test/ocpp';
+    expect(
+      await manager.onCertificateSigned({
+        certificateChain: own,
+        customData: LC_CERTIFICATE_CUSTOM_DATA,
+      }),
+    ).toMatchObject({ status: 'Rejected', reason: 'DNS name mismatch' });
+    expect(applied).toHaveLength(0);
+  });
+
+  it('asks for nothing while OcppLcUrl names an IP address', async () => {
+    lcUrl = 'wss://10.0.0.5:8443/ocpp';
+    expect(await manager.maybeRequest()).toBe('no-dns-name');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('reads the DNS name and the renewal time', () => {
+    expect(dnsNameOf('wss://LC01.Site.Test:8443/ocpp')).toBe('lc01.site.test');
+    expect(dnsNameOf('wss://[::1]:8443/ocpp')).toBeNull();
+    expect(renewAt(0, 90 * DAY)).toBe(60 * DAY);
+  });
+});

@@ -18,9 +18,12 @@ import { CsmsClock } from './lib/csms-clock.js';
 import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
 import { systemScheduler, type Scheduler } from './lib/scheduler.js';
-import { OwnBootFlow, createOwnHandlers } from './own-handlers/index.js';
+import { LcCertificate, OwnBootFlow, createOwnHandlers } from './own-handlers/index.js';
 import { StationServer } from './station-server/index.js';
 import { openStore, type Store } from './store/index.js';
+
+/** How often the LC checks whether its server certificate needs renewal (D12). */
+export const LC_CERTIFICATE_CHECK_MS = 6 * 60 * 60 * 1000;
 
 /** Vendor id of the LC's DataTransfer messages on its own connection (plan 7.6, F7). */
 export const LC_VENDOR_ID = 'com.evtivity.lc';
@@ -190,6 +193,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const late: {
     bootFlow?: OwnBootFlow;
     handle?: ReturnType<typeof createOwnHandlers>['handle'];
+    stationServer?: StationServer;
   } = {};
   const own = new OwnConnection({
     baseUrl: bootstrap.csmsUrl,
@@ -207,6 +211,42 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     onConnected: () => late.bootFlow?.onConnected(),
     onDisconnected: () => late.bootFlow?.onDisconnected(),
   });
+  // The LC server certificate the CSMS signs (plan 8.3); served instead of the bootstrap one
+  // once installed, renewed at two thirds of its life.
+  const lcCertificate = new LcCertificate({
+    store: deviceModel,
+    link: own,
+    identity: bootstrap.identity,
+    lcUrl: () => deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap),
+    now: () => clock.now(),
+    logger,
+    apply: (tls) => {
+      stationTls = { ...stationTls, cert: tls.cert, key: tls.key };
+      delete stationTls.passphrase;
+      late.stationServer?.setTls(tls);
+    },
+  });
+  const requestLcCertificate = (): void => {
+    lcCertificate.maybeRequest().catch((err: unknown) => {
+      logger.warn({ err }, 'LC certificate request failed; tried again at the next check');
+    });
+  };
+  const checkLcCertificate = (): void => {
+    if (stopped) return;
+    if (bootFlow.state() === 'accepted') requestLcCertificate();
+    scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
+  };
+  scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
+  const installedCertificate = lcCertificate.installed();
+  let stationTls: ControllerKeys['stationTls'] =
+    installedCertificate === null
+      ? keys.stationTls
+      : {
+          cert: installedCertificate.cert,
+          key: installedCertificate.key,
+          clientCa: keys.stationTls.clientCa,
+        };
+
   const bootFlow = new OwnBootFlow({
     link: own,
     gate: members,
@@ -221,6 +261,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     logger,
     onAccepted: () => {
       reportPortFallback();
+      requestLcCertificate();
     },
   });
   late.bootFlow = bootFlow;
@@ -249,6 +290,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       o.onStop(`reset ${type}`);
     },
     onDataTransfer,
+    onCertificateSigned: (req) => lcCertificate.onCertificateSigned(req),
   });
   late.handle = (action, payload) => ownHandlers.handle(action, payload);
 
@@ -272,7 +314,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       host: bootstrap.stationListen.host,
       port,
       path: bootstrap.stationListen.path,
-      tls: keys.stationTls,
+      tls: stationTls,
       isMember: (id) => memberList.has(id),
       admit: (request) => members.admit(request),
       verifyCachedPassword: async (id, password) =>
@@ -285,6 +327,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
   const configuredPort = deviceModel.integer('LocalController', 'OcppLcTlsPort');
   let stationServer = stationServerOn(configuredPort);
+  late.stationServer = stationServer;
   let stationPort: number;
   try {
     try {
@@ -299,6 +342,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         'OcppLcTlsPort cannot be bound; listening on the bootstrap port',
       );
       stationServer = stationServerOn(bootstrap.stationListen.port);
+      late.stationServer = stationServer;
       stationPort = await stationServer.start();
       portFallback = {
         configuredPort,

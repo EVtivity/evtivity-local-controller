@@ -154,6 +154,7 @@ export class StationServer {
 
   readonly #o: StationServerOptions;
   readonly #server: Server;
+  readonly #clientCa: string;
   readonly #wss: WebSocketServer;
   readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
   readonly #limiter: AddressLimiter;
@@ -180,6 +181,7 @@ export class StationServer {
       lifetimeMs: options.credentialsLifetimeMs ?? (() => 30 * 24 * 3600 * 1000),
       addressKey: (address) => this.#limiter.keyOf(address),
     });
+    this.#clientCa = options.tls.clientCa;
     this.#server = createServer({
       cert: options.tls.cert,
       key: options.tls.key,
@@ -200,6 +202,19 @@ export class StationServer {
     });
     this.#server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
       void this.#onUpgrade(req, socket, head);
+    });
+  }
+
+  /**
+   * Serves another server certificate to new station connections (an installed LCCertificate,
+   * plan 8.3); open connections keep theirs.
+   */
+  setTls(tls: { cert: string; key: string }): void {
+    this.#server.setSecureContext({
+      cert: tls.cert,
+      key: tls.key,
+      ca: this.#clientCa,
+      minVersion: 'TLSv1.2',
     });
   }
 

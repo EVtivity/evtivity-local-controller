@@ -55,6 +55,7 @@ beforeEach(async () => {
     logger,
     onReset: (t) => resets.push(t),
     onDataTransfer: () => Promise.resolve({ status: 'UnknownVendorId' }),
+    onCertificateSigned: () => Promise.resolve({ status: 'Rejected', reason: 'no open request' }),
   });
 });
 

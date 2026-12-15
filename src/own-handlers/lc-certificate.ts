@@ -1,0 +1,214 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+import {
+  X509Certificate,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+} from 'node:crypto';
+import { createCsr } from '../lib/csr.js';
+import type { Logger } from '../lib/logger.js';
+import type { OwnLink } from './boot.js';
+
+/**
+ * The LC server certificate ([LC-WP] 3.3.3, 3.4; plan 8.3, D12). The LC requests it on its own
+ * connection with a SignCertificateRequest that has no certificateType and the customData below,
+ * for the DNS name of its `OcppLcUrl` only (LC.019). The CSMS operator signs it with the CA the
+ * stations trust; the LC installs it from CertificateSigned and serves it to stations at once.
+ * Renewal at two thirds of its life (D12). Decisions: docs/decisions.md LCD-40 to LCD-42.
+ */
+
+export const LC_CERTIFICATE_CUSTOM_DATA = {
+  vendorId: 'org.openchargealliance.othercertificate',
+  otherCertificateType: 'LCCertificate',
+} as const;
+
+/** Store keys (the encrypted store, docs/decisions.md LCD-40). */
+export const LC_CERT_KEYS = {
+  chain: 'lc:lcCertificate',
+  key: 'lc:lcCertificateKey',
+  pendingKey: 'lc:lcCertificatePendingKey',
+  pendingAt: 'lc:lcCertificatePendingAt',
+} as const;
+
+/** Wait before asking again while a request is open (the operator signs it by hand). */
+export const PENDING_RETRY_MS = 24 * 60 * 60 * 1000;
+
+export interface CertificateStore {
+  internal(key: `lc:${string}`): string | undefined;
+  setInternal(entries: Record<`lc:${string}`, string>): Promise<void>;
+}
+
+export interface LcCertificateOptions {
+  store: CertificateStore;
+  link: Pick<OwnLink, 'call'>;
+  identity: string;
+  /** The station-facing URL (`OcppLcUrl`); its host is the certificate's DNS name. */
+  lcUrl: () => string;
+  now: () => number;
+  logger: Logger;
+  /** Serves a newly installed certificate to stations. */
+  apply: (tls: { cert: string; key: string }) => void;
+}
+
+/** The host of a `wss://` URL, lowercase; null when it is no DNS name. */
+export function dnsNameOf(url: string): string | null {
+  const parsed = URL.parse(url);
+  if (parsed == null) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (host === '' || host.startsWith('[') || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return null;
+  return host;
+}
+
+/** When a certificate valid from `from` to `to` is renewed: two thirds of its life (D12). */
+export function renewAt(from: number, to: number): number {
+  return from + Math.floor(((to - from) * 2) / 3);
+}
+
+function leafOf(chain: string): string | null {
+  const end = chain.indexOf('-----END CERTIFICATE-----');
+  if (end < 0) return null;
+  return chain.slice(0, end + '-----END CERTIFICATE-----'.length);
+}
+
+/** The DNS names of a certificate; null when it names anything else (an IP, a URI, an email). */
+function dnsNames(cert: X509Certificate): string[] | null {
+  const san = cert.subjectAltName;
+  if (san === undefined) return null;
+  const items = san.split(', ');
+  if (items.some((n) => !n.startsWith('DNS:'))) return null;
+  return items.map((n) => n.slice(4).toLowerCase());
+}
+
+export class LcCertificate {
+  readonly #o: LcCertificateOptions;
+  #requesting = false;
+
+  constructor(options: LcCertificateOptions) {
+    this.#o = options;
+  }
+
+  /** The installed certificate and key, while valid; null otherwise. */
+  installed(): { cert: string; key: string; notBefore: number; notAfter: number } | null {
+    const chain = this.#o.store.internal(LC_CERT_KEYS.chain);
+    const key = this.#o.store.internal(LC_CERT_KEYS.key);
+    const leaf = chain === undefined ? null : leafOf(chain);
+    if (chain === undefined || key === undefined || leaf === null) return null;
+    try {
+      const cert = new X509Certificate(leaf);
+      const notBefore = Date.parse(cert.validFrom);
+      const notAfter = Date.parse(cert.validTo);
+      if (!(notAfter > this.#o.now())) return null;
+      return { cert: chain, key, notBefore, notAfter };
+    } catch (err) {
+      this.#o.logger.warn(
+        { err },
+        'stored LC certificate does not parse; the bootstrap one is used',
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Requests a certificate when none is installed or the installed one is past two thirds of
+   * its life, unless a request is open for less than a day. Called after every Accepted own
+   * boot and on a timer.
+   */
+  async maybeRequest(): Promise<'requested' | 'not-needed' | 'waiting' | 'no-dns-name'> {
+    if (this.#requesting) return 'waiting';
+    const now = this.#o.now();
+    const current = this.installed();
+    if (current !== null && now < renewAt(current.notBefore, current.notAfter)) return 'not-needed';
+    const pendingAt = Number(this.#o.store.internal(LC_CERT_KEYS.pendingAt) ?? '0');
+    if (now - pendingAt < PENDING_RETRY_MS) return 'waiting';
+    const dnsName = dnsNameOf(this.#o.lcUrl());
+    if (dnsName === null) {
+      this.#o.logger.error(
+        { lcUrl: this.#o.lcUrl() },
+        'OcppLcUrl names no DNS name; no LC certificate can be requested',
+      );
+      return 'no-dns-name';
+    }
+    this.#requesting = true;
+    try {
+      const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const csr = createCsr({ publicKey, privateKey, commonName: this.#o.identity, dnsName });
+      const pkcs8 = privateKey.export({ format: 'pem', type: 'pkcs8' });
+      // Stored before the request leaves (I3 for keys): a CertificateSigned that answers it
+      // always finds its key, also after a restart.
+      await this.#o.store.setInternal({
+        [LC_CERT_KEYS.pendingKey]: pkcs8,
+        [LC_CERT_KEYS.pendingAt]: String(now),
+      });
+      const reply = await this.#o.link.call('SignCertificate', {
+        csr,
+        customData: { ...LC_CERTIFICATE_CUSTOM_DATA },
+      });
+      this.#o.logger.info({ status: reply['status'], dnsName }, 'LC certificate requested');
+      return 'requested';
+    } finally {
+      this.#requesting = false;
+    }
+  }
+
+  /**
+   * CertificateSigned with the LCCertificate customData: installs the chain when its leaf
+   * carries the key of the open request and only the LC's DNS name, and is valid now.
+   */
+  async onCertificateSigned(req: {
+    certificateChain: string;
+    certificateType?: string;
+    customData?: unknown;
+  }): Promise<{ status: 'Accepted' | 'Rejected'; reason?: string }> {
+    const custom = req.customData as
+      { vendorId?: unknown; otherCertificateType?: unknown } | undefined;
+    if (
+      req.certificateType !== undefined ||
+      custom?.vendorId !== LC_CERTIFICATE_CUSTOM_DATA.vendorId ||
+      custom.otherCertificateType !== LC_CERTIFICATE_CUSTOM_DATA.otherCertificateType
+    ) {
+      return { status: 'Rejected', reason: 'not an LCCertificate' };
+    }
+    const pendingPem = this.#o.store.internal(LC_CERT_KEYS.pendingKey);
+    if (pendingPem === undefined || pendingPem === '') {
+      return { status: 'Rejected', reason: 'no open request' };
+    }
+    const leafPem = leafOf(req.certificateChain);
+    if (leafPem === null) return { status: 'Rejected', reason: 'no certificate' };
+    let leaf: X509Certificate;
+    try {
+      leaf = new X509Certificate(leafPem);
+    } catch (err) {
+      this.#o.logger.warn({ err }, 'CertificateSigned chain does not parse');
+      return { status: 'Rejected', reason: 'does not parse' };
+    }
+    const pendingPublic = createPublicKey(createPrivateKey(pendingPem));
+    if (!leaf.publicKey.equals(pendingPublic)) {
+      return { status: 'Rejected', reason: 'key mismatch' };
+    }
+    const dnsName = dnsNameOf(this.#o.lcUrl());
+    const names = dnsNames(leaf);
+    if (dnsName === null || names?.length !== 1 || names[0] !== dnsName) {
+      return { status: 'Rejected', reason: 'DNS name mismatch' };
+    }
+    const now = this.#o.now();
+    const notBefore = Date.parse(leaf.validFrom);
+    const notAfter = Date.parse(leaf.validTo);
+    if (leaf.ca || notBefore > now || notAfter <= now) {
+      return { status: 'Rejected', reason: 'not valid now' };
+    }
+    await this.#o.store.setInternal({
+      [LC_CERT_KEYS.chain]: req.certificateChain,
+      [LC_CERT_KEYS.key]: pendingPem,
+      [LC_CERT_KEYS.pendingKey]: '',
+      [LC_CERT_KEYS.pendingAt]: '0',
+    });
+    this.#o.apply({ cert: req.certificateChain, key: pendingPem });
+    this.#o.logger.info(
+      { dnsName, notAfter: new Date(notAfter).toISOString() },
+      'LC certificate installed',
+    );
+    return { status: 'Accepted' };
+  }
+}

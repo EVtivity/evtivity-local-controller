@@ -4,6 +4,7 @@
 import {
   ActionRegistry,
   OcppErrorCode,
+  type CertificateSignedRequest,
   type DataTransferRequest,
   type GetBaseReportRequest,
   type GetVariablesRequest,
@@ -18,6 +19,7 @@ import type { DeviceModel } from '../device-model/index.js';
 import type { OwnBootFlow, OwnLink } from './boot.js';
 
 export * from './boot.js';
+export * from './lc-certificate.js';
 
 /** The answer to one CSMS call: a CALLRESULT payload or a CALLERROR. */
 export type HandlerResult =
@@ -40,6 +42,10 @@ export interface OwnHandlersOptions {
     status: 'Accepted' | 'Rejected' | 'UnknownMessageId' | 'UnknownVendorId';
     data?: unknown;
   }>;
+  /** Installs an LCCertificate from CertificateSigned ([LC-WP] 3.4, plan 8.3). */
+  onCertificateSigned: (
+    request: CertificateSignedRequest,
+  ) => Promise<{ status: 'Accepted' | 'Rejected'; reason?: string }>;
 }
 
 /** CSMS calls handled on the LC's own connection in this build. */
@@ -50,6 +56,7 @@ export const HANDLED_ACTIONS = [
   'Reset',
   'TriggerMessage',
   'DataTransfer',
+  'CertificateSigned',
 ] as const;
 
 type Registry = Record<
@@ -113,6 +120,15 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
       return Promise.resolve({ payload: { status: 'Accepted' } });
     },
     DataTransfer: async (req: DataTransferRequest) => ({ payload: await o.onDataTransfer(req) }),
+    CertificateSigned: async (req: CertificateSignedRequest) => {
+      const result = await o.onCertificateSigned(req);
+      return {
+        payload:
+          result.reason === undefined
+            ? { status: result.status }
+            : { status: result.status, statusInfo: { reasonCode: result.reason.slice(0, 20) } },
+      };
+    },
     TriggerMessage: (req: TriggerMessageRequest) => {
       if (req.evse !== undefined) return Promise.resolve({ payload: { status: 'Rejected' } });
       if (req.requestedMessage === 'BootNotification') {
