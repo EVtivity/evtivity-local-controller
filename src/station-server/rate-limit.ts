@@ -106,8 +106,6 @@ interface Bucket {
   failures: number;
   inFlight: number;
   lockedUntil: number;
-  /** Address buckets: when this address last had a password refused. */
-  lastRefusalAt?: number;
 }
 
 const newBucket = (now: number): Bucket => ({
@@ -161,33 +159,23 @@ export class AddressLimiter {
   /**
    * Reserves one password check of `stationId` from `address` before the CSMS hears it: checks
    * still running count as failures in every bucket until they end, so parallel attempts cannot
-   * pass a budget together. The address buckets (per address and station id, per address,
-   * refused replacements) apply to every address. The station id and controller budgets protect
-   * the CSMS's counter of the LC's one address, and refuse only an address that itself had a
-   * refusal within the window: a clean address is never refused by another device's failures.
-   * A `trusted` check (the password matches the station's cached hash, LC.052) passes without
+   * pass a budget together. Every budget applies to every untrusted check from any address: the
+   * address ones (per address and station id, per address, refused replacements) and the shared
+   * ones (per station id, per controller) that keep the CSMS's counter of the LC's one address
+   * below its limits. A `trusted` check (the password matches the station's cached hash, LC.052) passes without
    * reserving or checking any budget. Returns null when it may go on, or the seconds to wait.
    */
   beginCheck(address: string, stationId: string, trusted = false): number | null {
     if (trusted) return null;
     const now = this.#clock.now();
     const b = this.#checkBuckets(address, stationId, now);
-    const dirty =
-      (b.address.lastRefusalAt !== undefined &&
-        now - b.address.lastRefusalAt < this.#limits.failureWindowMs) ||
-      b.address.lockedUntil > now ||
-      b.replacements.lockedUntil > now;
     const budgets: [Bucket, number][] = [
       [b.replacements, this.#limits.replacementsPerAddress],
       [b.address, this.#limits.failuresPerAddress],
       [b.pair, this.#limits.failuresPerPair],
+      [b.station, this.#limits.failuresPerStation],
+      [b.controller, this.#limits.failuresPerController],
     ];
-    if (dirty) {
-      budgets.push(
-        [b.station, this.#limits.failuresPerStation],
-        [b.controller, this.#limits.failuresPerController],
-      );
-    }
     for (const [bucket, limit] of budgets) {
       this.#roll(bucket, now);
       if (bucket.lockedUntil > now) return this.#seconds(bucket.lockedUntil - now);
@@ -223,7 +211,6 @@ export class AddressLimiter {
       for (const [bucket] of counted) bucket.inFlight = Math.max(0, bucket.inFlight - 1);
     }
     if (!refused) return;
-    b.address.lastRefusalAt = now;
     if (replaced) {
       counted.push([
         b.replacements,
@@ -239,6 +226,11 @@ export class AddressLimiter {
         bucket.failures = 0;
       }
     }
+  }
+
+  /** The key this limiter counts an address under (IPv6 by `ipv6PrefixBits`). */
+  keyOf(address: string): string {
+    return addressKey(address, this.#limits.ipv6PrefixBits);
   }
 
   /** Entries tracked now (each kind bounded by `maxEntries`). */

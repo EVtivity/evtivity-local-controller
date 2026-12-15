@@ -4,6 +4,7 @@
 import { rmSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { ManualClock } from '../lib/clock.js';
+import { waitFor } from '../testing/csms-stub.js';
 import { memoryLogger } from '../testing/fakes.js';
 import { createTestPki, type TestPki } from '../testing/pki.js';
 import { connectStation, freePort } from '../testing/station.js';
@@ -113,8 +114,8 @@ describe('the station TLS server', () => {
       ...(o.onlyPassword === undefined
         ? {}
         : {
-            cachedPasswordMatches: (_id: string, password: string) =>
-              Promise.resolve(password === o.onlyPassword),
+            verifyCachedPassword: (_id: string, password: string) =>
+              Promise.resolve(password === o.onlyPassword ? 0 : null),
           }),
     });
     await server.start();
@@ -258,14 +259,19 @@ describe('the station TLS server', () => {
         clock: new ManualClock(0),
       });
       await server.start();
-      const attempts = Array.from({ length: 8 }, () => wrong());
-      const refused = await Promise.all(attempts.slice(3));
-      expect(refused.map((r) => !r.ok && r.status)).toEqual([429, 429, 429, 429, 429]);
-      expect(admitted).toHaveLength(DEFAULT_ADDRESS_LIMITS.failuresPerPair);
+      const statuses: number[] = [];
+      const attempts = Array.from({ length: 8 }, () =>
+        wrong().then((r) => {
+          if (!r.ok && r.status !== undefined) statuses.push(r.status);
+          return r;
+        }),
+      );
+      // The three that arrive first are held at admission; the other five are refused at once.
+      await waitFor(() => statuses.length === 5 && admitted.length === 3, 'the refusals');
+      expect(statuses).toEqual([429, 429, 429, 429, 429]);
       for (const release of holds) release();
-      expect((await Promise.all(attempts.slice(0, 3))).map((r) => !r.ok && r.status)).toEqual([
-        401, 401, 401,
-      ]);
+      await Promise.all(attempts);
+      expect(statuses.slice(5)).toEqual([401, 401, 401]);
       expect(await wrong()).toMatchObject({ status: 429 });
       expect(admitted).toHaveLength(3);
     });
@@ -318,6 +324,85 @@ describe('the station TLS server', () => {
       expect(admitted).toHaveLength(2);
       clock.advance(DEFAULT_ADDRESS_LIMITS.upgradeWindowMs);
       expect(await wrong('XX01')).toMatchObject({ status: 404 });
+    });
+
+    it('runs no more than one cache verification per address for a locked-out device', async () => {
+      const holds: (() => void)[] = [];
+      let verifications = 0;
+      port = await freePort();
+      server = new StationServer({
+        host: '127.0.0.1',
+        port,
+        path: '/ocpp',
+        tls: { cert: pki.lcServerCert, key: pki.lcServerKey, clientCa: pki.caCert },
+        isMember: () => true,
+        admit: (request) => {
+          admitted.push(request);
+          return Promise.resolve({ accept: false, status: 401, reason: 'test' });
+        },
+        verifyCachedPassword: () => {
+          verifications++;
+          return new Promise((resolve) => {
+            holds.push(() => {
+              resolve(null);
+            });
+          });
+        },
+        logger: memoryLogger().logger,
+        clock: new ManualClock(0),
+      });
+      await server.start();
+      for (let i = 0; i < 3; i++) expect(await wrong()).toMatchObject({ status: 401 });
+      expect(verifications).toBe(0);
+      const statuses: number[] = [];
+      const locked = Array.from({ length: 5 }, () =>
+        wrong().then((r) => {
+          if (!r.ok && r.status !== undefined) statuses.push(r.status);
+        }),
+      );
+      // One verification runs (held); the other four are refused without a KDF run.
+      await waitFor(() => statuses.length === 4, 'the refusals');
+      expect(verifications).toBe(1);
+      expect(server.trust.skipped).toBe(4);
+      for (const release of holds) release();
+      await Promise.all(locked);
+      expect(statuses).toEqual([429, 429, 429, 429, 429]);
+      expect(admitted).toHaveLength(3);
+    });
+
+    it('drops the trust of a password the CSMS refuses later (rotated at the CSMS)', async () => {
+      let csmsAccepts = true;
+      port = await freePort();
+      server = new StationServer({
+        host: '127.0.0.1',
+        port,
+        path: '/ocpp',
+        tls: { cert: pki.lcServerCert, key: pki.lcServerKey, clientCa: pki.caCert },
+        isMember: () => true,
+        admit: (request) => {
+          admitted.push(request);
+          return Promise.resolve(
+            csmsAccepts
+              ? {
+                  accept: true as const,
+                  protocol: request.protocols[0] ?? 'ocpp2.1',
+                  onOpen: () => undefined,
+                  onAbandon: () => undefined,
+                }
+              : { accept: false as const, status: 401 as const, reason: 'rotated' },
+          );
+        },
+        logger: memoryLogger().logger,
+        clock: new ManualClock(0),
+      });
+      await server.start();
+      const real = () => connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'real' });
+      const first = await real();
+      if (first.ok) first.socket.terminate();
+      csmsAccepts = false;
+      for (let i = 0; i < 3; i++) expect(await real()).toMatchObject({ status: 401 });
+      expect(await real()).toMatchObject({ status: 429 });
+      expect(admitted).toHaveLength(4);
     });
   });
 });

@@ -10,6 +10,7 @@ import { MAX_PAYLOAD_BYTES, SUBPROTOCOLS, type OcppSubprotocol } from '../csms-l
 import { systemClock, type Clock } from '../lib/clock.js';
 import type { Logger } from '../lib/logger.js';
 import { AddressLimiter, DEFAULT_ADDRESS_LIMITS, type AddressLimits } from './rate-limit.js';
+import { CachedPasswordCheck } from './trust.js';
 
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
 export const STATION_ID = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
@@ -64,10 +65,13 @@ export interface StationServerOptions {
   /** Clock of the limits; the system clock when unset. */
   clock?: Clock;
   /**
-   * True when the password matches the station's hash in the credentials cache (LC.052, the
-   * store): such a station passes the limits without spending a budget, also after a restart.
+   * The argon2id check against the credentials cache (LC.052, the store): the cache entry's
+   * acceptance time when the password matches, else null. A matching station passes the limits
+   * without spending a budget, also after a restart (`CachedPasswordCheck`).
    */
-  cachedPasswordMatches?: (stationId: string, password: string) => Promise<boolean>;
+  verifyCachedPassword?: (stationId: string, password: string) => Promise<number | null>;
+  /** `CredentialsCacheLifeTime` in ms. */
+  credentialsLifetimeMs?: () => number;
 }
 
 const STATUS_TEXT: Record<number, string> = {
@@ -143,11 +147,17 @@ export function parseBasic(
  * too often, for one station id or in all, gets 429 before the CSMS hears it (H2, LCD-28).
  */
 export class StationServer {
+  /** The trust check of this server (tests read its KDF counters). */
+  get trust(): CachedPasswordCheck {
+    return this.#trust;
+  }
+
   readonly #o: StationServerOptions;
   readonly #server: Server;
   readonly #wss: WebSocketServer;
   readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
   readonly #limiter: AddressLimiter;
+  readonly #trust: CachedPasswordCheck;
 
   constructor(options: StationServerOptions) {
     this.#o = options;
@@ -155,6 +165,21 @@ export class StationServer {
       options.clock ?? systemClock,
       options.limits ?? DEFAULT_ADDRESS_LIMITS,
     );
+    const verify = options.verifyCachedPassword;
+    this.#trust = new CachedPasswordCheck({
+      verify: async (id, password) => {
+        if (verify === undefined) return null;
+        try {
+          return await verify(id, password);
+        } catch (err) {
+          options.logger.warn({ err, stationId: id }, 'credentials cache check failed');
+          return null;
+        }
+      },
+      clock: options.clock ?? systemClock,
+      lifetimeMs: options.credentialsLifetimeMs ?? (() => 30 * 24 * 3600 * 1000),
+      addressKey: (address) => this.#limiter.keyOf(address),
+    });
     this.#server = createServer({
       cert: options.tls.cert,
       key: options.tls.key,
@@ -197,15 +222,6 @@ export class StationServer {
         resolve();
       });
     });
-  }
-
-  async #cachedPasswordMatches(stationId: string, password: string): Promise<boolean> {
-    try {
-      return (await this.#o.cachedPasswordMatches?.(stationId, password)) ?? false;
-    } catch (err) {
-      this.#o.logger.warn({ err, stationId }, 'credentials cache check failed');
-      return false;
-    }
   }
 
   async #onUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
@@ -278,7 +294,7 @@ export class StationServer {
     let trusted = false;
     if (password !== undefined) {
       let checkWait = this.#limiter.beginCheck(address, stationId);
-      if (checkWait !== null && (await this.#cachedPasswordMatches(stationId, password))) {
+      if (checkWait !== null && (await this.#trust.matches(address, stationId, password))) {
         // The password the CSMS last accepted for this station (the persisted cache) passes the
         // limits other attempts spent, without spending any itself.
         trusted = true;
@@ -314,6 +330,8 @@ export class StationServer {
         !decision.accept && decision.replaced === true,
         !trusted,
       );
+      if (decision.accept) this.#trust.remember(stationId, password);
+      else if (refused) this.#trust.forget(stationId);
     }
     if (!decision.accept) {
       refuse(socket, decision.status);

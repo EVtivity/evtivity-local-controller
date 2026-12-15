@@ -275,7 +275,12 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       tls: keys.stationTls,
       isMember: (id) => memberList.has(id),
       admit: (request) => members.admit(request),
-      cachedPasswordMatches: (id, password) => credentials.verify(id, password),
+      verifyCachedPassword: async (id, password) =>
+        (await credentials.verify(id, password))
+          ? ((await store.getCredential(id))?.acceptedAt ?? null)
+          : null,
+      credentialsLifetimeMs: () =>
+        deviceModel.integer('LocalController', 'CredentialsCacheLifeTime') * 1000,
       logger,
     });
   const configuredPort = deviceModel.integer('LocalController', 'OcppLcTlsPort');

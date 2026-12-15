@@ -61,36 +61,39 @@ describe('password check budgets (H2, LCD-28)', () => {
     expect(limiter.beginCheck('10.0.0.6', 'CS99')).toBeNull();
   });
 
-  it('per station id across addresses: 3 refusals stay below the CSMS limit of 5; only addresses with refusals are refused', () => {
+  it('per station id across addresses: 3 refusals stay below the CSMS limit of 5, from any address', () => {
     expect(L.failuresPerStation).toBeLessThan(5);
     const limiter = new AddressLimiter(new ManualClock(0));
     for (let i = 0; i < L.failuresPerStation; i++) {
       expect(refused(limiter, `10.0.0.${String(i + 1)}`, 'CS01')).toBeNull();
     }
-    // An address that had a refusal itself is refused for CS01 now.
-    expect(limiter.beginCheck('10.0.0.1', 'CS01')).toBe(L.lockoutMs / 1000);
-    expect(limiter.beginCheck('10.0.0.1', 'CS02')).toBeNull();
-    // A clean address is never refused by the station id budget (the real CS01).
-    expect(limiter.beginCheck('10.0.0.50', 'CS01')).toBeNull();
+    // A fresh address is refused too: rotating addresses does not reach the CSMS again.
+    expect(limiter.beginCheck('10.0.0.50', 'CS01')).toBe(L.lockoutMs / 1000);
+    expect(limiter.beginCheck('fd00:9::1', 'CS01')).toBe(L.lockoutMs / 1000);
+    expect(limiter.beginCheck('10.0.0.50', 'CS02')).toBeNull();
   });
 
-  it('the whole controller: 15 refusals stay below the CSMS limit of 20; a clean address still passes', () => {
+  it('the whole controller: 15 refusals stay below the CSMS limit of 20, serial, from fresh addresses', () => {
     expect(L.failuresPerController).toBeLessThan(20);
-    const serial = new AddressLimiter(new ManualClock(0));
+    const limiter = new AddressLimiter(new ManualClock(0));
     for (let i = 0; i < L.failuresPerController; i++) {
-      expect(refused(serial, `10.0.1.${String(i)}`, `CS${String(i)}`)).toBeNull();
+      expect(refused(limiter, `fd00:${String(i)}::1`, `CS${String(i)}`)).toBeNull();
     }
-    expect(serial.beginCheck('10.0.1.0', 'CS99')).toBe(L.lockoutMs / 1000);
-    expect(serial.beginCheck('10.0.2.1', 'CS99')).toBeNull();
+    expect(limiter.beginCheck('fd00:99::1', 'CS99')).toBe(L.lockoutMs / 1000);
+    expect(limiter.beginCheck('10.9.9.9', 'CS98')).toBe(L.lockoutMs / 1000);
   });
 
-  it('the controller budget holds against parallel attempts from addresses with refusals', () => {
+  it('the shared budgets hold against parallel attempts from fresh addresses', () => {
     const limiter = new AddressLimiter(new ManualClock(0));
-    for (let i = 0; i < 10; i++) refused(limiter, `10.0.1.${String(i)}`, `CS${String(i)}`);
-    const passed = Array.from({ length: 10 }, (_, i) =>
-      limiter.beginCheck(`10.0.1.${String(i)}`, `CX${String(i)}`),
+    const sameStation = Array.from({ length: 10 }, (_, i) =>
+      limiter.beginCheck(`10.0.1.${String(i)}`, 'CS01'),
     ).filter((w) => w === null);
-    expect(passed).toHaveLength(L.failuresPerController - 10);
+    expect(sameStation).toHaveLength(L.failuresPerStation);
+    const controller = new AddressLimiter(new ManualClock(0));
+    const all = Array.from({ length: 40 }, (_, i) =>
+      controller.beginCheck(`10.0.2.${String(i)}`, `CS${String(i)}`),
+    ).filter((w) => w === null);
+    expect(all).toHaveLength(L.failuresPerController);
   });
 
   it('counts checks still running and releases them on success', () => {
