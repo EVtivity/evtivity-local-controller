@@ -181,8 +181,16 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'F23 status file private',
     file: UPDATER,
-    from: '  chmod 0640 "$spool/status.jsonl"',
+    from: '  chmod 0640 "$tmp"',
     to: '  true',
+    tests: [],
+    command: SHELL,
+  },
+  {
+    name: 'F24 status file written through a planted link',
+    file: UPDATER,
+    from: '  replace_path "$tmp" "$spool/status.jsonl"',
+    to: '  cat "$tmp" > "$spool/status.jsonl"; chmod 0640 "$spool/status.jsonl"',
     tests: [],
     command: SHELL,
   },

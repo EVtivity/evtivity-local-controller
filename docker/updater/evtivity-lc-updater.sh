@@ -112,12 +112,21 @@ status() {
   echo "evtivity-lc-updater: request $rid $st${reason:+ ($reason)}"
 }
 
-# A new status file for a new request: removed and created, never truncated through a link.
-# Mode 0640: the LC reads it through the shared group of the setgid spool (M3, LCD-67).
+# Renames a file over a spool path without following a link there: GNU mv -T, BSD mv -h (a
+# rename replaces a symlink itself, never its target).
+replace_path() {
+  if mv --version >/dev/null 2>&1; then mv -fT "$1" "$2"; else mv -fh "$1" "$2"; fi
+}
+
+# A new status file for a new request: made with mktemp (O_EXCL) in the spool, given mode 0640
+# (the LC reads it through the shared group of the setgid spool, M3), then renamed over
+# status.jsonl. No spool path is ever truncated or chmod-ed, so a link planted there is replaced,
+# never followed (LCD-67).
 new_status_file() {
-  rm -f "$spool/status.jsonl"
-  : > "$spool/status.jsonl"
-  chmod 0640 "$spool/status.jsonl"
+  local tmp
+  tmp=$(mktemp "$spool/.status.XXXXXX")
+  chmod 0640 "$tmp"
+  replace_path "$tmp" "$spool/status.jsonl"
 }
 
 save_state() {

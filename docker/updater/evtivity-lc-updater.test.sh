@@ -251,6 +251,28 @@ run
 check "InstallationFailed:VerifiedImage" "$(statuses)" "foreign: refused"
 check "$OLD" "$(image)" "foreign: nothing installed"
 
+# 12b. M3 follow-up: a link planted at status.jsonl after the updater's checks (a fake mktemp
+# plants it right before the new status file is made) is replaced, its target never touched.
+new_case link-race
+request "{\"requestId\":22,\"location\":\"$NEW\"}"
+echo "keep" > "$case_dir/target"
+chmod 0600 "$case_dir/target"
+mkdir -p "$case_dir/bin"
+real_mktemp=$(command -v mktemp)
+cat > "$case_dir/bin/mktemp" <<FAKE
+#!/usr/bin/env bash
+case "\$1" in
+  "$case_dir/spool/"*) [ -L "$case_dir/spool/status.jsonl" ] || ln -s "$case_dir/target" "$case_dir/spool/status.jsonl" ;;
+esac
+exec "$real_mktemp" "\$@"
+FAKE
+chmod +x "$case_dir/bin/mktemp"
+PATH="$case_dir/bin:$PATH" run
+check "keep" "$(cat "$case_dir/target")" "link-race: the link target keeps its content"
+check 600 "$(mode "$case_dir/target")" "link-race: the link target keeps its mode"
+[ -L "$case_dir/spool/status.jsonl" ]
+check 1 $? "link-race: status.jsonl is a file, not the planted link"
+
 # 12. U6 symlinks in the spool are refused; the target is never written.
 new_case link-status
 request "{\"requestId\":20,\"location\":\"$NEW\"}"
