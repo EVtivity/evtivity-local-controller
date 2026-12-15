@@ -4,6 +4,7 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
+import type { LateReply } from '../lib/correlator.js';
 import { isLcMessageId } from '../lib/ids.js';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger, settle } from '../testing/fakes.js';
@@ -156,10 +157,56 @@ describe('relay (LC.030, LC.040)', () => {
     expect(csms.sent.length).toBe(before);
   });
 
-  it('LC.040 forwards a reply whose lc- id is not one of its open calls', () => {
+  it('LC.040 never forwards a reply with an lc- id, even one it no longer knows (L5)', () => {
     bridge();
     station.receive('[3,"lc-00000000-0000-4000-8000-000000000000",{}]');
-    expect(csms.sent).toHaveLength(1);
+    station.receive('[4,"lc-00000000-0000-4000-8000-000000000001","GenericError","",{}]');
+    expect(csms.sent).toEqual([]);
+    // Any other id is relayed (LC.040).
+    station.receive('[3,"c-9",{}]');
+    expect(csms.sent).toEqual(['[3,"c-9",{}]']);
+  });
+
+  it('consumes a reply after its timeout and hands it to the late-reply hook (L5, plan 10.3)', async () => {
+    const late: LateReply[] = [];
+    const session = createBridgeSession(
+      {
+        stationId: 'CS01',
+        protocol: 'ocpp2.1',
+        station: station as unknown as WebSocket,
+        csms: csms as unknown as WebSocket,
+        early: [],
+      },
+      {
+        functions: () => functions,
+        store,
+        scheduler,
+        logger: memoryLogger().logger,
+        messageTimeoutS: () => 30,
+        onLateReply: (stationId, reply) => {
+          expect(stationId).toBe('CS01');
+          late.push(reply);
+        },
+      },
+    );
+    const first = session.callStation('SetChargingProfile', { evseId: 1 });
+    const firstId = (JSON.parse(station.sent.at(-1) ?? '') as [number, string])[1];
+    const second = session.callStation('SetChargingProfile', { evseId: 2 });
+    const secondId = (JSON.parse(station.sent.at(-1) ?? '') as [number, string])[1];
+    scheduler.advance(30_000);
+    await expect(first).rejects.toThrow(/no answer/);
+    await expect(second).rejects.toThrow(/no answer/);
+    station.receive(JSON.stringify([3, firstId, { status: 'Accepted' }]));
+    station.receive(JSON.stringify([4, secondId, 'GenericError', 'busy', {}]));
+    expect(csms.sent).toEqual([]);
+    expect(late).toMatchObject([
+      { id: firstId, action: 'SetChargingProfile', payload: { status: 'Accepted' } },
+      { id: secondId, action: 'SetChargingProfile', error: { code: 'GenericError' } },
+    ]);
+    // A second copy of the same late reply is consumed once only.
+    station.receive(JSON.stringify([3, firstId, { status: 'Accepted' }]));
+    expect(late).toHaveLength(2);
+    expect(csms.sent).toEqual([]);
   });
 
   it('delivers CSMS frames that arrived before the station socket opened, first and in order', () => {

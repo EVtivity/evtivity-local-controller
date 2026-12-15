@@ -16,7 +16,8 @@ import {
   OcppErrorCode,
 } from '@evtivity/ocpp-protocol';
 import type { RawData } from 'ws';
-import { Correlator } from '../lib/correlator.js';
+import { Correlator, type LateReply } from '../lib/correlator.js';
+import { isLcMessageId } from '../lib/ids.js';
 import { parseFrame } from '../lib/frames.js';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
@@ -46,6 +47,11 @@ export interface BridgeDeps {
   scheduler: Scheduler;
   logger: Logger;
   messageTimeoutS: () => number;
+  /**
+   * A station's reply to an LC call that arrived after the call timed out (L5). It never goes
+   * to the CSMS (LC.040); the zone cycle of Phase 5 settles its limit record with it (R7).
+   */
+  onLateReply?: (stationId: string, late: LateReply) => void;
 }
 
 /** A running bridge of one pair. */
@@ -184,7 +190,13 @@ export function authCacheEntry(
  * Relayed frames keep their bytes: the LC never re-serializes what it forwards (I6).
  */
 export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeSession {
-  const correlator = new Correlator(deps.scheduler);
+  const correlator = new Correlator(deps.scheduler, (late) => {
+    deps.logger.info(
+      { stationId: pair.stationId, action: late.action },
+      'late station reply to an LC call',
+    );
+    deps.onLateReply?.(pair.stationId, late);
+  });
   /**
    * Station calls waiting on a CSMS reply, by message id. An entry leaves at its reply or after
    * MessageTimeout (L3). `cache` is false for a call that reused the id of a timed-out one: a
@@ -228,6 +240,17 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       correlator.error(message[1], message[2], message[3], message[4])
     ) {
       return;
+    }
+    // LC.040: a reply to an LC call stays at the LC, even one the correlator no longer knows
+    // (an `lc-` id is never a CSMS id, plan 7.2).
+    if (message !== null && (isCallResult(message) || isCallError(message))) {
+      if (isLcMessageId(message[1])) {
+        deps.logger.info(
+          { stationId: pair.stationId },
+          'station reply to an unknown LC call; dropped',
+        );
+        return;
+      }
     }
     if (message !== null && isCall(message)) {
       const id = message[1];
