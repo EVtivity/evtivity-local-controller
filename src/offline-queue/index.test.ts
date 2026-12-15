@@ -2,49 +2,49 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
-import { NotImplementedError } from '../lib/not-implemented.js';
-import { MODULE, TASK, createOfflineQueue } from './index.js';
+import { MemoryQueueStore } from '../testing/offline.js';
+import { OfflineQueue, droppableWhenFull } from './index.js';
 
-describe('offline-queue stub', () => {
-  it('names plan task 4.2', () => {
-    expect(MODULE).toBe('offline-queue');
-    expect(TASK).toBe('4.2');
+describe('offline queue', () => {
+  it('LC.121 keeps each station in its own seq order', async () => {
+    const queue = new OfflineQueue(new MemoryQueueStore());
+    await queue.enqueue('CS01', 'TransactionEvent', '{"seqNo":0}');
+    await queue.enqueue('CS02', 'NotifyEvent', '{"seqNo":9}');
+    await queue.enqueue('CS01', 'TransactionEvent', '{"seqNo":1}');
+    expect((await queue.head('CS01'))?.payload).toBe('{"seqNo":0}');
+    await queue.ack('CS01', 1);
+    expect((await queue.head('CS01'))?.payload).toBe('{"seqNo":1}');
+    expect((await queue.head('CS02'))?.payload).toBe('{"seqNo":9}');
+    await queue.markAttempt('CS02', 1, 5000);
+    expect(await queue.head('CS02')).toMatchObject({ attempts: 1, nextAttemptAt: 5000 });
   });
+});
 
-  it('fails loud on every operation until task 4.2', async () => {
-    const stub = createOfflineQueue();
-    const calls: [string, () => unknown][] = [
-      [
-        'enqueue',
-        () =>
-          stub.enqueue({
-            stationId: 'CS01',
-            action: 'TransactionEvent',
-            payload: '{}',
-            enqueuedAtMs: 0,
-          }),
-      ],
-      ['peek', () => stub.peek('CS01')],
-      ['ack', () => stub.ack('CS01', 1)],
-    ];
-    expect(Object.keys(stub).sort()).toEqual(calls.map(([operation]) => operation).sort());
-    for (const [operation, call] of calls) {
-      const outcome = Promise.resolve().then(call);
-      await expect(outcome).rejects.toBeInstanceOf(NotImplementedError);
-      await expect(outcome).rejects.toMatchObject({ module: MODULE, task: TASK });
-      await expect(outcome).rejects.toThrow(`${MODULE}.${operation} is not implemented yet`);
-    }
-  });
-
-  it('rejects instead of throwing synchronously for async operations', () => {
-    const stub = createOfflineQueue();
-    const result = stub.enqueue({
-      stationId: 'CS01',
-      action: 'TransactionEvent',
-      payload: '{}',
-      enqueuedAtMs: 0,
+describe('LC.140 drop rule', () => {
+  it('LC.140 allows dropping only Updated events without a limit trigger reason', () => {
+    const updated = (triggerReason: string): Record<string, unknown> => ({
+      eventType: 'Updated',
+      triggerReason,
     });
-    expect(result).toBeInstanceOf(Promise);
-    return expect(result).rejects.toBeInstanceOf(NotImplementedError);
+    expect(droppableWhenFull('TransactionEvent', updated('MeterValuePeriodic'))).toBe(true);
+    for (const reason of [
+      'LimitSet',
+      'CostLimitReached',
+      'EnergyLimitReached',
+      'TimeLimitReached',
+      'SoCLimitReached',
+    ]) {
+      expect(droppableWhenFull('TransactionEvent', updated(reason))).toBe(false);
+    }
+    expect(
+      droppableWhenFull('TransactionEvent', { eventType: 'Started', triggerReason: 'Authorized' }),
+    ).toBe(false);
+    expect(
+      droppableWhenFull('TransactionEvent', {
+        eventType: 'Ended',
+        triggerReason: 'StopAuthorized',
+      }),
+    ).toBe(false);
+    expect(droppableWhenFull('NotifyEvent', updated('Trigger'))).toBe(false);
   });
 });
