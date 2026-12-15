@@ -131,6 +131,11 @@ export class DeviceModel {
       if ('status' in found || found.def.mutability === 'ReadOnly') {
         throw new Error(`${entry.component}.${entry.variable} is not a ReadWrite variable`);
       }
+      // The LC's own writes obey the same rules as the CSMS's (L2).
+      const problem = this.#check(found.def, entry.value);
+      if (problem !== null) {
+        throw new Error(`${entry.component}.${entry.variable}: ${problem}`);
+      }
       writes[variableKey(found.def)] = entry.value;
     }
     await this.#store.setConfig(writes);

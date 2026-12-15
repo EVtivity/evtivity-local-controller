@@ -222,6 +222,39 @@ describe('GetVariables and SetVariables (B05, B06)', () => {
     expect(ActionRegistry.SetVariables.validateResponse(response)).toBe(true);
   });
 
+  it('refuses timer values above their maximums, and the LC own writes obey them too (L2)', async () => {
+    for (const [variable, instance, max] of [
+      ['HeartbeatInterval', undefined, 86_400],
+      ['OfflineThreshold', undefined, 86_400],
+      ['MessageTimeout', 'Default', 600],
+      ['WebSocketPingInterval', undefined, 3_600],
+    ] as const) {
+      const variableRef =
+        instance === undefined ? { name: variable } : { name: variable, instance };
+      const [above] = await model.set([
+        {
+          component: { name: 'OCPPCommCtrlr' },
+          variable: variableRef,
+          attributeValue: String(max + 1),
+        },
+      ]);
+      expect(above?.attributeStatus, variable).toBe('Rejected');
+      const [atMax] = await model.set([
+        {
+          component: { name: 'OCPPCommCtrlr' },
+          variable: variableRef,
+          attributeValue: String(max),
+        },
+      ]);
+      expect(atMax?.attributeStatus, variable).toBe('Accepted');
+    }
+    await expect(
+      model.setOwn([
+        { component: 'OCPPCommCtrlr', variable: 'HeartbeatInterval', value: '99999999999999' },
+      ]),
+    ).rejects.toThrow(/above the maximum/);
+  });
+
   it('refuses the health port and out-of-range values for OcppLcTlsPort (M3)', async () => {
     for (const value of ['8081', '0', '65536', '-1']) {
       const [result] = await model.set([

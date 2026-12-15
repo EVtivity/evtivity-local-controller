@@ -17,10 +17,14 @@ export interface Scheduler extends Clock {
   after(ms: number, fn: () => void): TimerHandle;
 }
 
+/** The longest delay Node keeps; a longer one becomes 1 ms (Node `setTimeout`). */
+export const MAX_TIMER_MS = 2_147_483_647;
+
 export const systemScheduler: Scheduler = {
   now: () => Date.now(),
   after(ms, fn) {
-    const timer = setTimeout(fn, ms);
+    // Clamped, so an oversized delay waits as long as Node allows instead of firing at once (L2).
+    const timer = setTimeout(fn, Math.min(MAX_TIMER_MS, Math.max(0, ms)));
     timer.unref();
     return {
       cancel: () => {

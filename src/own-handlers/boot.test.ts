@@ -7,7 +7,13 @@ import { CONTEXT, MemoryConfigStore, memoryLogger, settle } from '../testing/fak
 import { CsmsClock } from '../lib/csms-clock.js';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { DeviceModel } from '../device-model/index.js';
-import { BOOT_ERROR_RETRY_MS, OwnBootFlow, type MemberLinkGate, type OwnLink } from './boot.js';
+import {
+  BOOT_ERROR_RETRY_MS,
+  MAX_INTERVAL_S,
+  OwnBootFlow,
+  type MemberLinkGate,
+  type OwnLink,
+} from './boot.js';
 
 type Reply = Record<string, unknown> | Error;
 
@@ -110,6 +116,23 @@ describe('the own BootNotification flow (plan 7.5, 12)', () => {
     expect(link.actions()).toEqual(['BootNotification', 'Heartbeat']);
     // The Heartbeat reply moves the clock (10.3 clock drift).
     expect(clock.offsetMs()).toBe(10_000);
+  });
+
+  it('caps a huge boot interval at one day for the heartbeat and the Pending retry (L2)', async () => {
+    link.script('BootNotification', boot('Pending', 10 ** 12), boot('Accepted', 10 ** 12));
+    link.script('Heartbeat', { currentTime: '2026-12-12T10:00:05.000Z' });
+    link.connect();
+    await settle();
+    expect(flow.state()).toBe('pending');
+    scheduler.advance(MAX_INTERVAL_S * 1000 - 1);
+    expect(link.actions()).toEqual(['BootNotification']);
+    scheduler.advance(1);
+    await settle();
+    expect(flow.state()).toBe('accepted');
+    expect(model.integer('OCPPCommCtrlr', 'HeartbeatInterval')).toBe(MAX_INTERVAL_S);
+    scheduler.advance(MAX_INTERVAL_S * 1000);
+    await settle();
+    expect(link.actions()).toEqual(['BootNotification', 'BootNotification', 'Heartbeat']);
   });
 
   it('sends no second BootNotification on a reconnect after an accepted boot', async () => {

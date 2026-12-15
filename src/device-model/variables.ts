@@ -307,6 +307,8 @@ const RAW: RawDef[] = [
     mutability: 'ReadWrite',
     unit: 's',
     minLimit: 1,
+    // Timer variables have maximums: Node turns a delay above 2^31-1 ms into 1 ms (L2).
+    maxLimit: 86_400,
     value: stored(() => '300'),
   },
   {
@@ -316,6 +318,7 @@ const RAW: RawDef[] = [
     mutability: 'ReadWrite',
     unit: 's',
     minLimit: 0,
+    maxLimit: 86_400,
     value: stored(() => '60'),
   },
   {
@@ -326,6 +329,7 @@ const RAW: RawDef[] = [
     mutability: 'ReadWrite',
     unit: 's',
     minLimit: 1,
+    maxLimit: 600,
     value: stored(() => '30'),
   },
   {
@@ -335,6 +339,7 @@ const RAW: RawDef[] = [
     mutability: 'ReadWrite',
     unit: 's',
     minLimit: 0,
+    maxLimit: 3_600,
     value: stored(() => '30'),
   },
 

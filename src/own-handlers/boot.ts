@@ -40,6 +40,9 @@ export const DEFAULT_BOOT_RETRY_S = 60;
 /** Wait before retrying a BootNotification that failed (timeout, CALLERROR). */
 export const BOOT_ERROR_RETRY_MS = 30_000;
 
+/** The longest boot or heartbeat interval the LC uses: the HeartbeatInterval maximum. */
+export const MAX_INTERVAL_S = 86_400;
+
 export interface OwnBootFlowOptions {
   link: OwnLink;
   gate: MemberLinkGate;
@@ -140,7 +143,10 @@ export class OwnBootFlow {
       return;
     }
     const status = reply['status'] as 'Accepted' | 'Pending' | 'Rejected';
-    const intervalS = typeof reply['interval'] === 'number' ? reply['interval'] : 0;
+    // At most the HeartbeatInterval maximum (one day), so a huge interval never reaches a timer
+    // or the stored variable (L2).
+    const intervalS =
+      typeof reply['interval'] === 'number' ? Math.min(reply['interval'], MAX_INTERVAL_S) : 0;
     this.#o.clock.sync(reply['currentTime']);
     this.#reason = 'PowerUp';
     if (status === 'Rejected') {

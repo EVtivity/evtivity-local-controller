@@ -1,8 +1,8 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { describe, expect, it } from 'vitest';
-import { ManualScheduler, systemScheduler } from './scheduler.js';
+import { describe, expect, it, vi } from 'vitest';
+import { MAX_TIMER_MS, ManualScheduler, systemScheduler } from './scheduler.js';
 
 describe('ManualScheduler', () => {
   it('runs due timers in time order and only when advanced', () => {
@@ -48,5 +48,20 @@ describe('systemScheduler', () => {
     systemScheduler.after(1, () => (cancelled = true)).cancel();
     await new Promise<void>((resolve) => systemScheduler.after(1, resolve));
     expect(cancelled).toBe(false);
+  });
+});
+
+describe('systemScheduler delays (L2)', () => {
+  it('clamps a delay Node would turn into 1 ms to the longest one it keeps', () => {
+    const spy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const timer = systemScheduler.after(10 ** 13, () => undefined);
+      timer.cancel();
+      const negative = systemScheduler.after(-5, () => undefined);
+      negative.cancel();
+      expect(spy.mock.calls.map((c) => c[1])).toEqual([MAX_TIMER_MS, 0]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
