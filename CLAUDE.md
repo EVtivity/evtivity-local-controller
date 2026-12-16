@@ -44,7 +44,7 @@ Keep output small: `NO_COLOR=1 FORCE_COLOR=0`, `--silent=passed-only` for Vitest
 - `src/<module>/`: one folder per module of plan 7.3 (`station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`), plus `ocpp16/` (7.8), `zone/` (Phase 5), `firmware/` (Phase 6: updates, resets, published files) and `lib/` (clock, `lc-` ids, logger, bootstrap). Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError` naming its plan task.
 - `test/`: integration, load and property tests, fixtures, the requirement list check (`requirements.ts`). `test/guards/`: the one-copy guard of the load rules (I2) and the state model guard (10.2).
 - `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host updater service and its systemd units, F2, docs/decisions.md LCD-62).
-- `scripts/`: `release.sh` and `release-version.sh` (refuse to run until a release is planned), `generate-changelog.sh`, `check-node-image.sh`, `check-commit-msg.sh`, `smoke.sh`, with their tests.
+- `scripts/`: `release.sh` and `release-version.sh` (release under the tag of the CSMS release the controller ships with, cut through the CSMS `internal-scripts/lc-release.sh`; see `RELEASE.md`), `generate-changelog.sh`, `check-node-image.sh`, `check-commit-msg.sh`, `smoke.sh`, with their tests.
 - `docs/operators/`: what ships with the source for operators.
 
 ## Commit Rules (workspace)
