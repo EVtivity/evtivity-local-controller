@@ -27,12 +27,17 @@ if [ -z "$image" ]; then
   echo "FAIL no node image found in $dockerfile"
   exit 1
 fi
-# Every FROM must use the pinned image (through the argument) or a pinned node image.
+# Every FROM must use the pinned image (through the argument), a pinned image, or an earlier
+# stage of the same Dockerfile (FROM build AS loadtest), which is pinned where it is defined.
+stages=" "
 while IFS= read -r from; do
   ref=$(echo "$from" | awk '{print $2}')
-  if [ "$ref" != '${NODE_IMAGE}' ] && ! [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]]; then
+  if [ "$ref" != '${NODE_IMAGE}' ] && ! [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] &&
+    [[ "$stages" != *" $ref "* ]]; then
     fail "FROM $ref is not pinned by digest"
   fi
+  stage=$(echo "$from" | awk 'toupper($3) == "AS" {print $4}')
+  [ -n "$stage" ] && stages="$stages$stage "
 done < <(grep -E '^FROM[[:space:]]' "$dockerfile")
 
 if [[ "$image" =~ ^node:([0-9]+)\.([0-9]+)\.([0-9]+)-[a-z0-9-]+@sha256:[0-9a-f]{64}$ ]]; then

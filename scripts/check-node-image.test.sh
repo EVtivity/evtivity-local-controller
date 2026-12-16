@@ -40,6 +40,20 @@ if NODE_DIST_INDEX="$tmp/index.json" CHECK_DATE=2026-12-12 NVMRC="$tmp/nvmrc" \
   fails=$((fails + 1))
 fi
 
+printf 'ARG NODE_IMAGE=node:26.15.0-trixie-slim@sha256:%s\nFROM ${NODE_IMAGE} AS build\nFROM build AS prod-deps\nFROM ${NODE_IMAGE} AS runtime\n' "$digest" > "$tmp/Dockerfile"
+if ! NODE_DIST_INDEX="$tmp/index.json" CHECK_DATE=2026-12-12 NVMRC="$tmp/nvmrc" \
+  bash "$dir/check-node-image.sh" "$tmp/Dockerfile" >/dev/null 2>&1; then
+  echo "FAIL FROM an earlier stage: expected pass"
+  fails=$((fails + 1))
+fi
+
+printf 'ARG NODE_IMAGE=node:26.15.0-trixie-slim@sha256:%s\nFROM later AS first\nFROM ${NODE_IMAGE} AS later\n' "$digest" > "$tmp/Dockerfile"
+if NODE_DIST_INDEX="$tmp/index.json" CHECK_DATE=2026-12-12 NVMRC="$tmp/nvmrc" \
+  bash "$dir/check-node-image.sh" "$tmp/Dockerfile" >/dev/null 2>&1; then
+  echo "FAIL FROM a stage defined later: expected fail"
+  fails=$((fails + 1))
+fi
+
 echo 26.15.0 > "$tmp/nvmrc"
 expect "full .nvmrc matches the image" pass "node:26.15.0-trixie-slim@sha256:$digest"
 expect "full .nvmrc differs from the image" fail "node:26.14.0-trixie-slim@sha256:$digest"
