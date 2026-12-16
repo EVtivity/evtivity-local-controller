@@ -7,7 +7,7 @@
  * rerun after a crash between the DDL and the version bump is safe.
  *
  * Schema v1 holds the nine tables of plan Task 2.1 plus three the plan describes elsewhere
- * (docs/decisions.md, LCD-04): `intercepted_profiles` (dropped in v3, LCD-39), `latest_reading`
+ * (LCD-04): `intercepted_profiles` (dropped in v3, LCD-39), `latest_reading`
  * (one row per EVSE, 7.9) and `allocation_log` (diagnostics, 7 days, 7.9).
  */
 export interface Migration {
@@ -155,7 +155,7 @@ export const MIGRATIONS: readonly Migration[] = [
     ],
   },
   {
-    // v5 (E13, docs/decisions.md LCD-49): a TransactionEvent the CSMS refused MessageAttempts
+    // v5 (E13, LCD-49): a TransactionEvent the CSMS refused MessageAttempts
     // times is held, not discarded. A held row is skipped by the drain, never dropped, and kept
     // until the CSMS asks for a retry (RetryHeldMessages).
     version: 5,

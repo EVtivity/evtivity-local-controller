@@ -82,7 +82,7 @@ export function deriveStoreKey(key: KeyObject, identity: string): Buffer {
 /**
  * Loads the keys named by the bootstrap file (plan 7.1, D9, F1): with the `file` provider, the
  * passphrase from a container runtime secret and encrypted PKCS#8 key files; the `pkcs11`
- * provider is not in this build and fails loud (docs/decisions.md LCD-21).
+ * provider is not in this build and fails loud (LCD-21).
  */
 export async function loadKeys(bootstrap: Bootstrap): Promise<LoadedKeys> {
   const keys = bootstrap.keys;

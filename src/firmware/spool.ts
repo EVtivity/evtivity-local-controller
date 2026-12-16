@@ -9,8 +9,7 @@ import { join } from 'node:path';
  * service. The LC writes `request.json` (the update to fetch and verify) and `install.json` (the
  * permission to install, once U2 allows it); the updater appends one JSON line per step to
  * `status.jsonl`. Files survive the LC restart the install causes, so the new image (or the old
- * one after a rollback) forwards the statuses the updater wrote meanwhile (docs/decisions.md
- * LCD-62).
+ * one after a rollback) forwards the statuses the updater wrote meanwhile (LCD-62).
  */
 export interface SpoolRequest {
   requestId: number;

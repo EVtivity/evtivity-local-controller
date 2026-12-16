@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 // The controller against the real EVtivity CSMS (plan 13, LCD-42, LCD-52): the CSMS OCPP server
-// with its event projections runs from a CSMS checkout (`CSMS_DIR`, default the sibling
-// `evtivity-csms-private`) against the CSMS integration database, through the CSMS's own
-// launcher `packages/ocpp/src/__integration__/helpers/local-controller-csms.ts`. The CSMS
-// registers the controller and its member, sends the member list after the controller's boot,
-// checks the member's relayed password, and turns the transaction the controller queued during a
-// WAN cut into one finished session once the CSMS is back.
+// with its event projections runs from a CSMS development checkout (`CSMS_DIR`, required) against
+// the CSMS integration database, through the CSMS's own launcher
+// `packages/ocpp/src/__integration__/helpers/local-controller-csms.ts`. The CSMS registers the
+// controller and its member, sends the member list after the controller's boot, checks the
+// member's relayed password, and turns the transaction the controller queued during a WAN cut
+// into one finished session once the CSMS is back.
 //
 // Needs the CSMS integration Postgres (migrated by a CSMS integration run) and a CSMS checkout
-// with its dependencies installed. `CSMS_NODE` names the Node binary of the CSMS (default: the
-// `node` on the PATH); `INTEGRATION_DATABASE_URL` passes through.
+// that holds the CSMS integration test helpers, with its dependencies installed. `CSMS_NODE`
+// names the Node binary of the CSMS (default: the `node` on the PATH); `INTEGRATION_DATABASE_URL`
+// passes through.
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
@@ -24,9 +25,7 @@ import { startTestController, type TestController } from '../../src/testing/cont
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
 import { connectStation, freePort } from '../../src/testing/station.js';
 
-const CSMS_DIR = resolve(
-  process.env['CSMS_DIR'] ?? join(import.meta.dirname, '../../../evtivity-csms-private'),
-);
+const CSMS_DIR = resolve(process.env['CSMS_DIR'] ?? '');
 const LAUNCHER = 'packages/ocpp/src/__integration__/helpers/local-controller-csms.ts';
 const LC_PASSWORD = 'controller-commissioning-1';
 const MEMBER_PASSWORD = 'member-password-1';
@@ -48,6 +47,9 @@ async function command(cmd: Record<string, unknown>): Promise<Record<string, unk
 }
 
 beforeAll(async () => {
+  if (process.env['CSMS_DIR'] === undefined) {
+    throw new Error('set CSMS_DIR to a CSMS checkout that holds the CSMS integration helpers');
+  }
   if (!existsSync(join(CSMS_DIR, LAUNCHER))) {
     throw new Error(`no CSMS launcher at ${join(CSMS_DIR, LAUNCHER)}; set CSMS_DIR`);
   }

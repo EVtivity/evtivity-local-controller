@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cut a release of the EVtivity Local Controller (plan 19.2, docs/decisions.md LCD-73). Modelled
+# Cut a release of the EVtivity Local Controller (plan 19.2, LCD-73). Modelled
 # on the EVtivity mobile app's scripts/release.sh. The LC releases under the tag of the CSMS
-# release it ships with; internal-scripts/lc-release.sh in the private CSMS repo runs this script.
+# release it ships with; the CSMS release process runs this script after the CSMS release is
+# published.
 #
 # Usage:
 #   scripts/release.sh v0.1.54                          # Bump, check, commit and tag locally

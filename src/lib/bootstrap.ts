@@ -28,7 +28,7 @@ const securityProfile = z.discriminatedUnion('profile', [
 
 /**
  * The key store (D9, F1): encrypted PKCS#8 key files with their passphrase from a container
- * runtime secret, or a PKCS#11 token (not in this build, docs/decisions.md LCD-21).
+ * runtime secret, or a PKCS#11 token (not in this build, LCD-21).
  */
 const keyStore = z.discriminatedUnion('provider', [
   z.strictObject({
@@ -69,7 +69,7 @@ export const bootstrapSchema = z.strictObject({
   }),
   /**
    * The station-side server certificate and key until the CSMS signs an LCCertificate (Phase 3,
-   * docs/decisions.md LCD-13), and the CA of station client certificates (profile 3, LC.081;
+   * LCD-13), and the CA of station client certificates (profile 3, LC.081;
    * default the CSMS root CA).
    */
   stationTls: z.strictObject({

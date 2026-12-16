@@ -70,7 +70,7 @@ export interface OwnHandlersOptions {
   ) => Promise<{ status: 'Accepted' | 'Rejected'; reason?: string }>;
   /** The LC's local authorization list and cache (LC02, plan 8.6). */
   authData: LocalAuthData;
-  /** The LCCertificate requests, for the CSMS's trigger (docs/decisions.md LCD-53). */
+  /** The LCCertificate requests, for the CSMS's trigger (LCD-53). */
   lcCertificate: Pick<LcCertificate, 'canRequest' | 'forceRequest'>;
   /**
    * The zone budget (plan 8.4, safety spec 10.6): SetChargingProfile on evse 0 with a

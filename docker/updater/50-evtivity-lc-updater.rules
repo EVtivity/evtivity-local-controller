@@ -1,5 +1,5 @@
 // /etc/polkit-1/rules.d/50-evtivity-lc-updater.rules: the updater user may restart the Local
-// Controller unit, and nothing else (docs/decisions.md LCD-67).
+// Controller unit, and nothing else (LCD-67).
 polkit.addRule(function (action, subject) {
   if (
     action.id == 'org.freedesktop.systemd1.manage-units' &&

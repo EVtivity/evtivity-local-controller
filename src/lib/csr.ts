@@ -6,7 +6,7 @@ import { sign, type KeyObject } from 'node:crypto';
 /**
  * A PKCS#10 certificate signing request (RFC 2986) for an EC P-256 key with one subject common
  * name and one DNS subject alternative name, signed with ECDSA SHA-256. Written with the few DER
- * rules it needs, so the LC carries no X.509 library (docs/decisions.md LCD-41).
+ * rules it needs, so the LC carries no X.509 library (LCD-41).
  */
 
 function length(n: number): Buffer {

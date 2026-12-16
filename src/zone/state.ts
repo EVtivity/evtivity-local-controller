@@ -151,7 +151,7 @@ export class ZoneState {
   /**
    * One power reading. A reading the LC cannot trust (`powerKw` 'invalid') or above the EVSE's
    * ceiling counts at the ceiling: fail closed, the cycle never counts less draw than the EVSE
-   * may take (docs/decisions.md LCD-58).
+   * may take (LCD-58).
    */
   #reading(stationId: string, evse: number, meterValue: unknown, nowMs: number): void {
     const ceiling = this.#ceilings.get(stationId)?.get(evse);

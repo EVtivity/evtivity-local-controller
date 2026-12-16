@@ -3,7 +3,7 @@
 # while a run was going, and a resume after a host reboot). The LC container never receives the
 # container runtime socket; only this host service drives Docker or Podman.
 #
-# It runs as the unprivileged user evtivity-lc-updater (docs/decisions.md LCD-67): its private
+# It runs as the unprivileged user evtivity-lc-updater (LCD-67): its private
 # state and the image file live in /var/lib/evtivity-lc-updater (StateDirectory, mode 0700), the
 # only other path it writes is the spool, and the polkit rule 50-evtivity-lc-updater.rules lets it
 # restart evtivity-lc.service and nothing else. With Docker the user needs the docker group, which

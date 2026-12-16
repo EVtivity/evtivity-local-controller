@@ -46,7 +46,7 @@ export function parseRetryHeld(data: unknown): { stationId: string | null } | nu
 }
 
 /**
- * The CSMS channel of held TransactionEvents (E13, docs/decisions.md LCD-49). The LC sends the
+ * The CSMS channel of held TransactionEvents (E13, LCD-49). The LC sends the
  * full snapshot (`HeldMessages`, sorted by station id, an empty list when nothing is held) when
  * the set changes and after every Accepted own boot. The snapshot also lists the members with
  * undelivered TransactionEvents (`queued`, L3), sent again when a member enters or leaves it. Fail-open: a send that fails is retried at

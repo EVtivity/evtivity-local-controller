@@ -13,7 +13,7 @@ FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 # NODE_AUTH_TOKEN reads the @evtivity packages from GitHub Packages (plan 7.7). It is passed
 # as a build secret, never as an ARG, so it stays out of the image layers.
-# vendor/ holds the packed shared packages until they are published (docs/decisions.md LCD-01).
+# vendor/ holds the packed shared packages until they are published (LCD-01).
 COPY package.json package-lock.json .npmrc ./
 COPY vendor ./vendor
 RUN --mount=type=secret,id=node_auth_token,required=false \

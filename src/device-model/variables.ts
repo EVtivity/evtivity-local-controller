@@ -34,7 +34,7 @@ export type LcFunction = (typeof LC_FUNCTIONS)[number];
 
 /**
  * The functions this build supports (the `valuesList` of `LocalController.Functions`).
- * `LocalLoadBalancing` runs the zone cycle of plan Phase 5 (docs/decisions.md LCD-54).
+ * `LocalLoadBalancing` runs the zone cycle of plan Phase 5 (LCD-54).
  */
 export const SUPPORTED_FUNCTIONS: readonly LcFunction[] = [
   'LocalLoadBalancing',
@@ -174,7 +174,7 @@ const RAW: RawDef[] = [
     mutability: 'ReadWrite',
     unit: 's',
     minLimit: 60,
-    // 30 days (docs/decisions.md LCD-09).
+    // 30 days (LCD-09).
     value: stored(() => '2592000'),
   },
   {

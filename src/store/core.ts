@@ -16,7 +16,7 @@ import { CONNECTION_STATES, MIGRATIONS, SCHEMA_VERSION } from './schema.js';
 
 export type ConnectionStateName = (typeof CONNECTION_STATES)[number];
 
-/** Store key length in bytes: a 256-bit raw SQLCipher key (D9, docs/decisions.md LCD-03). */
+/** Store key length in bytes: a 256-bit raw SQLCipher key (D9, LCD-03). */
 export const STORE_KEY_BYTES = 32;
 
 /** Group commit window of the FULL connection (plan 7.9). */

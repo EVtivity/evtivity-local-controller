@@ -4,7 +4,7 @@
 # Source this file; it defines functions only. Modelled on the EVtivity mobile app's
 # scripts/release-version.sh, with the alpha channel removed (owner decision 2026-11-24, "No
 # alpha. Beta only") and no store build numbers. The LC releases under the tag of the CSMS
-# release it ships with (owner decision 2026-12-15, docs/decisions.md LCD-73): LC v0.1.54-beta.2
+# release it ships with (owner decision 2026-12-15, LCD-73): LC v0.1.54-beta.2
 # ships with CSMS v0.1.54-beta.2 and pins the shared packages published at 0.1.54-beta.2.
 #
 # Grammar: `v` plus a semver 2.0.0 version in one of two channels: stable `v0.1.0` and beta
@@ -177,7 +177,7 @@ release_check_shared_packages() {
   local tag="${1:?release_check_shared_packages needs a tag}" status=0
   release_tag_is_valid "$tag" || { echo "invalid tag $tag" >&2; return 1; }
   if [ -e vendor ]; then
-    echo "vendor/ still exists: switch to the published shared packages first (docs/decisions.md LCD-01)" >&2
+    echo "vendor/ still exists: switch to the published shared packages first (LCD-01)" >&2
     status=1
   fi
   if grep -qE '^COPY +vendor' docker/Dockerfile 2>/dev/null; then

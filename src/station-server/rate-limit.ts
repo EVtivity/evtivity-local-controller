@@ -5,7 +5,7 @@ import { isIPv4, isIPv6 } from 'node:net';
 import type { Clock } from '../lib/clock.js';
 
 /**
- * Limits on station password checks at the station port (review H2, docs/decisions.md LCD-28).
+ * Limits on station password checks at the station port (review H2, LCD-28).
  * The LC keeps the OCA's literal replace and refusal behavior (LC.051, LC.094, LCD-14); these
  * limits keep one LAN device from repeating a replacement quickly and keep the LC, whose single
  * address every member shares at the CSMS (plan 8.5), below the CSMS's own failure budgets.

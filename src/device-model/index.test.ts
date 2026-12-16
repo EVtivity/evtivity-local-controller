@@ -99,7 +99,7 @@ describe('functions and the controller variables (LC01, LC02, LC03)', () => {
     expect(later.hasFunction('LocalLoadBalancing')).toBe(true);
   });
 
-  it('offers LocalLoadBalancing with the zone cycle, never beside Proxy (docs/decisions.md LCD-54)', async () => {
+  it('offers LocalLoadBalancing with the zone cycle, never beside Proxy (LCD-54)', async () => {
     const [refused] = await set('LocalController', 'Functions', 'LocalLoadBalancing,Proxy');
     expect(refused?.attributeStatus).toBe('Rejected');
     const [result] = await set('LocalController', 'Functions', 'LocalLoadBalancing');

@@ -16,7 +16,7 @@ import type { OwnLink } from './boot.js';
  * connection with a SignCertificateRequest that has no certificateType and the customData below,
  * for the DNS name of its `OcppLcUrl` only (LC.019). The CSMS operator signs it with the CA the
  * stations trust; the LC installs it from CertificateSigned and serves it to stations at once.
- * Renewal at two thirds of its life (D12). Decisions: docs/decisions.md LCD-40 to LCD-42.
+ * Renewal at two thirds of its life (D12). Decisions: LCD-40 to LCD-42.
  */
 
 export const LC_CERTIFICATE_CUSTOM_DATA = {
@@ -24,7 +24,7 @@ export const LC_CERTIFICATE_CUSTOM_DATA = {
   otherCertificateType: 'LCCertificate',
 } as const;
 
-/** Store keys (the encrypted store, docs/decisions.md LCD-40). */
+/** Store keys (the encrypted store, LCD-40). */
 export const LC_CERT_KEYS = {
   chain: 'lc:lcCertificate',
   key: 'lc:lcCertificateKey',
@@ -163,7 +163,7 @@ export class LcCertificate {
 
   /**
    * The CSMS triggered the LCCertificate (TriggerMessage SignChargingStationCertificate with the
-   * LCCertificate customData, docs/decisions.md LCD-53): a new request at once, whatever the
+   * LCCertificate customData, LCD-53): a new request at once, whatever the
    * installed certificate and an open request say; its key replaces the open request's key.
    * A request already being sent is not doubled ('waiting').
    */

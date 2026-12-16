@@ -1,6 +1,5 @@
-# CI (plan 19.4, F28). While the repository is private, regular commits end with
-# " [skip ci]" and the gates run locally (husky, scripts/release.sh); this workflow runs on
-# commits without it, on pull requests to main and on demand.
+# CI: runs on pushes to main and the v<digits> release branches, on pull requests to main and on
+# demand. A push whose commit subject carries " [skip ci]" skips it (GitHub's own rule).
 name: CI
 
 on:

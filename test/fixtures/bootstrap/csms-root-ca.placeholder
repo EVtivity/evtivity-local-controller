@@ -1,0 +1,2 @@
+Placeholder for the CSMS root CA in bootstrap tests. Not a certificate: loadBootstrap only
+checks that the file exists and is not empty. The TLS tests generate their own dev CA.

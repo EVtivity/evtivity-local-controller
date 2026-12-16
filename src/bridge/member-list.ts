@@ -40,7 +40,7 @@ export function parseMemberList(data: unknown): string[] | null {
 /**
  * The member list (F15): the station ids the CSMS joined to this LC. Only they may connect;
  * an empty or missing list admits no station. The CSMS sends it on the LC's own connection; the
- * zone configuration of Phase 5 carries it too (docs/decisions.md LCD-12).
+ * zone configuration of Phase 5 carries it too (LCD-12).
  */
 export class MemberList {
   readonly #store: MemberListStore;

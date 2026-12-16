@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Release notes for one tag from Conventional Commit subjects (plan 19.2, F24), in the CSMS
 # order: breaking changes first, then features, then fixes, then the pinned shared package
-# versions and the CSMS release the LC ships with (docs/decisions.md LCD-73). A stable tag compares against the previous stable tag, a beta against the previous
-# tag (release_previous_tag).
+# versions and the CSMS release the LC ships with (LCD-73). A stable tag compares against the
+# previous stable tag, a beta against the previous tag (release_previous_tag).
 #
 # Usage: scripts/generate-changelog.sh <tag>
 set -euo pipefail

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/release.sh (docs/decisions.md LCD-73). Runs a copy of the release scripts in a
+# Tests for scripts/release.sh (LCD-73). Runs a copy of the release scripts in a
 # throwaway repository with a local bare origin, a local stand-in for the public CSMS repository
 # (EVTIVITY_CSMS_REPO) and a stub npm on PATH, so no check, network or registry runs. Prints one
 # line per failure and a summary.
