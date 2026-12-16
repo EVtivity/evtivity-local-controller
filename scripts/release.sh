@@ -1,35 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cut a release of the EVtivity Local Controller (plan 19.2). Modelled on the EVtivity mobile
-# app's scripts/release.sh.
+# Cut a release of the EVtivity Local Controller (plan 19.2, docs/decisions.md LCD-73). Modelled
+# on the EVtivity mobile app's scripts/release.sh. The LC releases under the tag of the CSMS
+# release it ships with; internal-scripts/lc-release.sh in the private CSMS repo runs this script.
 #
 # Usage:
-#   scripts/release.sh v0.1.0                          # Bump, check, commit and tag locally
-#   scripts/release.sh v0.1.0 --push                   # Same, then push the commit and the tag
-#   scripts/release.sh v0.2.0-beta.1 --push --branch v020
+#   scripts/release.sh v0.1.54                          # Bump, check, commit and tag locally
+#   scripts/release.sh v0.1.54 --push                   # Same, then push the commit and the tag
+#   scripts/release.sh v0.1.54-beta.1 --push --branch v0154
 #
 # A stable release pushes its commit to main, a beta to its v<digits> release branch. The push
 # is `HEAD:refs/heads/<branch>` plus the tag in one atomic push (no force). The script refuses
-# a dirty tree, an existing tag, and a version not newer than the latest stable tag or the
-# latest tag. It bumps package.json and the lockfile root, runs typecheck, lint, format check,
-# unit tests (the requirement list check included) and the release script tests, commits
-# `release: version X.Y.Z` (a beta commits `release: prepare X.Y.Z`, never naming the channel)
-# and tags. Any failure before the commit restores every file it changed. Pushing the tag
-# starts .github/workflows/tag.yml.
-
-# Releases are not planned yet (owner rule: never cut a release or tag without the owner's
-# decision). Set this to true in its own commit when the owner plans the first release.
-RELEASES_ENABLED=false
+# a dirty tree, an existing tag, a version not newer than the latest stable tag or the latest
+# tag, the vendored shared packages or pins at another version than the tag (LCD-01), and a tag
+# the public CSMS repository does not have. It bumps package.json and the lockfile root, runs
+# typecheck, lint, format check, unit tests (the requirement list check included) and the
+# release script tests, commits `release: version X.Y.Z` (a beta commits
+# `release: prepare X.Y.Z`, never naming the channel) and tags. Any failure before the commit
+# restores every file it changed. Pushing the tag starts .github/workflows/release.yml.
+#
+# Env: EVTIVITY_CSMS_REPO overrides the public CSMS repository URL (tests use a local repo).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=release-version.sh
 source "$SCRIPT_DIR/release-version.sh"
-
-if [ "$RELEASES_ENABLED" != true ]; then
-  echo "Error: no release is planned yet. Releases start when the owner plans the first one; then set RELEASES_ENABLED=true in scripts/release.sh in its own commit."
-  exit 1
-fi
 
 PUSH=false
 TAG=""
@@ -111,8 +106,19 @@ if [ -n "$LATEST" ] && ! release_is_newer "$TAG" "$LATEST"; then
   exit 1
 fi
 
+if ! release_check_shared_packages "$TAG"; then
+  echo "Error: the shared packages are not the published $VERSION packages. Pin @evtivity/ocpp-protocol and @evtivity/load-rules to $VERSION in their own commit first."
+  exit 1
+fi
+
+if ! CSMS_COMMIT=$(release_csms_tag_commit "$TAG"); then
+  echo "Error: the CSMS release $TAG does not exist in $RELEASE_CSMS_REPO. Release the CSMS first."
+  exit 1
+fi
+
 echo "Tag:     $TAG ($(release_tag_channel "$TAG"))"
 echo "Branch:  $PUSH_BRANCH"
+echo "CSMS:    $TAG is commit $CSMS_COMMIT"
 echo ""
 
 BACKUP_DIR=$(mktemp -d)
@@ -170,4 +176,4 @@ if [ "$PUSH" = false ]; then
 fi
 
 git push -q --atomic origin "HEAD:refs/heads/$PUSH_BRANCH" "refs/tags/$TAG"
-echo "Pushed the release commit to $PUSH_BRANCH and $TAG. The tag workflow builds, signs and publishes the image and creates the GitHub release."
+echo "Pushed the release commit to $PUSH_BRANCH and $TAG. The release workflow builds, signs and publishes the image and creates the GitHub release."

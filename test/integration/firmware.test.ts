@@ -55,7 +55,7 @@ beforeAll(async () => {
       '-subj',
       '/O=sigstore.dev',
       '-addext',
-      'subjectAltName=URI:https://github.com/EVtivity/evtivity-local-controller/.github/workflows/tag.yml@refs/tags/v0.2.0',
+      'subjectAltName=URI:https://github.com/EVtivity/evtivity-local-controller/.github/workflows/release.yml@refs/tags/v0.2.0',
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] },
   );

@@ -20,13 +20,14 @@ import {
 } from './update.js';
 
 const SIGNER =
-  'https://github.com/EVtivity/evtivity-local-controller/.github/workflows/tag.yml@refs/tags/v0.2.0';
+  'https://github.com/EVtivity/evtivity-local-controller/.github/workflows/release.yml@refs/tags/v0.2.0';
 const DIGEST = 'a'.repeat(64);
 const LOCATION = `${DEFAULT_IMAGE_REPOSITORY}@sha256:${DIGEST}`;
 
 let dir: string;
 let signerCert: string;
 let foreignCert: string;
+let oldWorkflowCert: string;
 
 function makeCert(name: string, uri: string): string {
   execFileSync(
@@ -58,6 +59,7 @@ function makeCert(name: string, uri: string): string {
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'lc-fw-'));
   signerCert = makeCert('signer', SIGNER);
+  oldWorkflowCert = makeCert('old', SIGNER.replace('/release.yml@', '/tag.yml@'));
   foreignCert = makeCert(
     'foreign',
     'https://github.com/someone/else/.github/workflows/x.yml@refs/tags/v1',
@@ -168,6 +170,7 @@ describe('U1 signed images only (L01.FR.21, .22)', () => {
   it('accepts the pinned signer and refuses a foreign or unreadable certificate', () => {
     expect(signerProblem(signerCert)).toBeNull();
     expect(signerProblem(foreignCert)).toBe('foreign signer');
+    expect(signerProblem(oldWorkflowCert)).toBe('foreign signer');
     expect(signerProblem('-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----')).toBe(
       'unreadable',
     );

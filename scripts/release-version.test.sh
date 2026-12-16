@@ -65,6 +65,49 @@ trap 'rm -rf "$repo"' EXIT
 )
 fails=$((fails + $?))
 
+# Shared packages and the CSMS release, in throwaway folders.
+pkgs=$(mktemp -d)
+csms=$(mktemp -d)
+trap 'rm -rf "$repo" "$pkgs" "$csms"' EXIT
+manifest() {
+  local spec="$1" locked="$2" resolved="$3"
+  printf '{"dependencies":{"@evtivity/ocpp-protocol":"%s","@evtivity/load-rules":"%s"}}\n' "$spec" "$spec" > "$pkgs/package.json"
+  printf '{"packages":{"node_modules/@evtivity/ocpp-protocol":{"version":"%s","resolved":"%s"},"node_modules/@evtivity/load-rules":{"version":"%s","resolved":"%s"}}}\n' \
+    "$locked" "$resolved" "$locked" "$resolved" > "$pkgs/package-lock.json"
+}
+in_pkgs() { (cd "$pkgs" && "$@"); }
+registry=https://npm.pkg.github.com/download/x.tgz
+manifest 0.1.54-beta.2 0.1.54-beta.2 "$registry"
+check "published pins at the tag" ok in_pkgs release_check_shared_packages v0.1.54-beta.2
+check "pins of another beta" fail in_pkgs release_check_shared_packages v0.1.54-beta.3
+check "beta pins for the stable" fail in_pkgs release_check_shared_packages v0.1.54
+manifest 0.1.54 0.1.54 "$registry"
+check "stable pins at the stable" ok in_pkgs release_check_shared_packages v0.1.54
+manifest '^0.1.54' 0.1.54 "$registry"
+check "range pin refused" fail in_pkgs release_check_shared_packages v0.1.54
+manifest 0.1.54 0.1.53 "$registry"
+check "lock at another version refused" fail in_pkgs release_check_shared_packages v0.1.54
+manifest file:vendor/x.tgz 0.1.54 file:vendor/x.tgz
+check "vendored tarball refused" fail in_pkgs release_check_shared_packages v0.1.54
+manifest 0.1.54 0.1.54 "$registry"
+mkdir "$pkgs/vendor"
+check "vendor folder refused" fail in_pkgs release_check_shared_packages v0.1.54
+rmdir "$pkgs/vendor"
+mkdir "$pkgs/docker"
+printf 'COPY vendor ./vendor\n' > "$pkgs/docker/Dockerfile"
+check "vendor COPY refused" fail in_pkgs release_check_shared_packages v0.1.54
+rm -r "$pkgs/docker"
+check "invalid tag refused" fail in_pkgs release_check_shared_packages v0.1.54-alpha.1
+
+git -C "$csms" init -q
+git -C "$csms" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init
+git -C "$csms" tag v0.1.54-beta.1
+git -C "$csms" -c user.name=t -c user.email=t@example.invalid tag -a -m v0.1.54 v0.1.54
+head_commit=$(git -C "$csms" rev-parse HEAD)
+check "csms lightweight tag" "$head_commit" env EVTIVITY_CSMS_REPO="$csms" bash "$dir/release-version.sh" release_csms_tag_commit v0.1.54-beta.1
+check "csms annotated tag" "$head_commit" env EVTIVITY_CSMS_REPO="$csms" bash "$dir/release-version.sh" release_csms_tag_commit v0.1.54
+check "csms missing tag" fail env EVTIVITY_CSMS_REPO="$csms" bash "$dir/release-version.sh" release_csms_tag_commit v0.1.55-beta.1
+
 if [ "$fails" -ne 0 ]; then
   echo "release-version tests: $fails failed"
   exit 1

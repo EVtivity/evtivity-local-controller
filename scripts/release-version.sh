@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Release tag helpers shared by scripts/release.sh and .github/workflows/tag.yml.
+# Release tag helpers shared by scripts/release.sh and .github/workflows/release.yml.
 #
 # Source this file; it defines functions only. Modelled on the EVtivity mobile app's
 # scripts/release-version.sh, with the alpha channel removed (owner decision 2026-11-24, "No
-# alpha. Beta only") and no store build numbers. The LC has its own version line, starting at
-# v0.1.0, independent of the CSMS (plan 19.2, F21, F22).
+# alpha. Beta only") and no store build numbers. The LC releases under the tag of the CSMS
+# release it ships with (owner decision 2026-12-15, docs/decisions.md LCD-73): LC v0.1.54-beta.2
+# ships with CSMS v0.1.54-beta.2 and pins the shared packages published at 0.1.54-beta.2.
 #
 # Grammar: `v` plus a semver 2.0.0 version in one of two channels: stable `v0.1.0` and beta
 # `v0.1.0-beta.1` (the number is required and starts at 1). No other prerelease label (alpha,
@@ -149,6 +150,63 @@ release_set_version() {
   '
 }
 
+# The public CSMS repository. EVTIVITY_CSMS_REPO overrides it (tests use a local repo).
+RELEASE_CSMS_REPO="${EVTIVITY_CSMS_REPO:-https://github.com/EVtivity/evtivity-csms.git}"
+
+# The shared packages the CSMS release publishes to GitHub Packages (LCD-01).
+RELEASE_SHARED_PACKAGES=('@evtivity/ocpp-protocol' '@evtivity/load-rules')
+
+# release_csms_tag_commit <tag>: print the commit the CSMS release tag points to (the peeled
+# commit for an annotated tag). Exit 1 when the tag does not exist.
+release_csms_tag_commit() {
+  local tag="${1:?release_csms_tag_commit needs a tag}" refs commit
+  refs=$(git ls-remote --tags "$RELEASE_CSMS_REPO" "refs/tags/$tag" "refs/tags/$tag^{}") || return 1
+  commit=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag^{}" '$2 == ref { print $1 }')
+  if [ -z "$commit" ]; then
+    commit=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }')
+  fi
+  [ -n "$commit" ] || return 1
+  echo "$commit"
+}
+
+# release_check_shared_packages <tag>: exit 0 when the shared packages come from the registry at
+# exactly the tag's version: no vendor/ folder, no vendor COPY in docker/Dockerfile, each package
+# pinned in package.json and locked in package-lock.json at that version from a registry URL.
+# Prints each problem. Run from the repo root.
+release_check_shared_packages() {
+  local tag="${1:?release_check_shared_packages needs a tag}" status=0
+  release_tag_is_valid "$tag" || { echo "invalid tag $tag" >&2; return 1; }
+  if [ -e vendor ]; then
+    echo "vendor/ still exists: switch to the published shared packages first (docs/decisions.md LCD-01)" >&2
+    status=1
+  fi
+  if grep -qE '^COPY +vendor' docker/Dockerfile 2>/dev/null; then
+    echo "docker/Dockerfile still copies vendor/" >&2
+    status=1
+  fi
+  RELEASE_VERSION="${tag#v}" node -e '
+    const fs = require("fs");
+    const version = process.env.RELEASE_VERSION;
+    const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+    const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+    let bad = false;
+    for (const name of process.argv.slice(1)) {
+      const pinned = (pkg.dependencies ?? {})[name];
+      if (pinned !== version) {
+        console.error(`${name} is pinned to ${pinned ?? "nothing"} in package.json, expected exactly ${version}`);
+        bad = true;
+      }
+      const locked = (lock.packages ?? {})[`node_modules/${name}`];
+      if (locked?.version !== version || !/^https:\/\//.test(locked?.resolved ?? "")) {
+        console.error(`${name} is locked at ${locked?.version ?? "nothing"} from ${locked?.resolved ?? "nowhere"} in package-lock.json, expected ${version} from the registry`);
+        bad = true;
+      }
+    }
+    process.exit(bad ? 1 : 0);
+  ' "${RELEASE_SHARED_PACKAGES[@]}" || status=1
+  return $status
+}
+
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -euo pipefail
   fn="${1:?Usage: release-version.sh <function> [args...]}"
@@ -156,7 +214,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "$fn" in
     release_tag_is_valid | release_tag_is_prerelease | release_tag_channel | \
       release_base_version | release_sort_key | release_is_newer | release_latest_stable_tag | \
-      release_latest_tag | release_previous_tag | release_push_branch) "$fn" "$@" ;;
+      release_latest_tag | release_previous_tag | release_push_branch | release_csms_tag_commit | \
+      release_check_shared_packages) "$fn" "$@" ;;
     *)
       echo "Unknown function: $fn" >&2
       exit 1

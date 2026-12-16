@@ -11,12 +11,12 @@ import type { SpoolStatus, UpdateSpool } from './spool.js';
 export const DEFAULT_IMAGE_REPOSITORY = 'ghcr.io/evtivity/evtivity-local-controller';
 
 /**
- * The signer of LC images (F26): the cosign keyless certificate of the controller repository's tag
- * workflow on a `v*` tag. The LC checks the request's signing certificate names it (L01.FR.21);
+ * The signer of LC images (F26): the cosign keyless certificate of the controller repository's
+ * release workflow (`release.yml`, LCD-73) on a `v*` tag. The LC checks the request's signing certificate names it (L01.FR.21);
  * the updater checks the image signature against it again with cosign (U1).
  */
 export const FIRMWARE_SIGNER_IDENTITY =
-  /^https:\/\/github\.com\/EVtivity\/evtivity-local-controller\/\.github\/workflows\/tag\.yml@refs\/tags\/v\d/;
+  /^https:\/\/github\.com\/EVtivity\/evtivity-local-controller\/\.github\/workflows\/release\.yml@refs\/tags\/v\d/;
 
 /** customData of an UpdateFirmware the operator forces while members charge (U2). */
 export const FORCE_VENDOR_ID = 'com.evtivity.lc';

@@ -1,0 +1,270 @@
+# Release workflow (plan 19.2, 19.3, F26, F27; docs/decisions.md LCD-73). Runs only on a pushed
+# v* tag, which scripts/release.sh pushes. The tag is the tag of the CSMS release the LC ships
+# with, in the CSMS grammar (scripts/release-version.sh), and the shared packages must be the
+# ones that CSMS release published (LCD-01).
+#
+# Builds each platform natively on its own runner (arm64 on an arm64 runner, no QEMU), as the
+# CSMS release workflow does, joins both digests into one multi-arch index under the numbered tag
+# and its floating aliases, signs the index digest with cosign keyless (GitHub OIDC), and creates
+# the GitHub release with the notes, the signature bundle and the SPDX SBOM. No stored secrets
+# (F29).
+#
+# GitHub creates the image and cache packages on ghcr.io private, with the access permissions of
+# the repository the source label names (not its visibility). Pulls need a token with
+# read:packages until the image package is set to public when the repository turns public (D1).
+#
+# The updater (docker/updater/evtivity-lc-updater.sh) and the LC (src/firmware/update.ts) pin
+# the signer identity to this file on a v tag (LCD-63). Renaming this file breaks every update.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/evtivity/evtivity-local-controller
+  CACHE: ghcr.io/evtivity/evtivity-local-controller-buildcache
+  NO_COLOR: '1'
+
+jobs:
+  prepare:
+    name: Tag and shared packages
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      tags: ${{ steps.tag.outputs.tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          source scripts/release-version.sh
+          if ! release_tag_is_valid "$TAG"; then
+            echo "::error::$TAG is not a release tag. $RELEASE_TAG_HELP"
+            exit 1
+          fi
+          version="${TAG#v}"
+          pkg=$(node -p 'require("./package.json").version')
+          if [ "$pkg" != "$version" ]; then
+            echo "::error::package.json carries $pkg, the tag is $TAG"
+            exit 1
+          fi
+          if ! release_check_shared_packages "$TAG"; then
+            echo "::error::the shared packages are not the published $version packages (LCD-01)"
+            exit 1
+          fi
+          if ! csms=$(release_csms_tag_commit "$TAG"); then
+            echo "::error::the CSMS release $TAG does not exist in $RELEASE_CSMS_REPO"
+            exit 1
+          fi
+          base=$(release_base_version "$TAG")
+          major="${base%%.*}"
+          minor="${base#*.}"
+          minor="${minor%%.*}"
+          if release_tag_is_prerelease "$TAG"; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            tags="$IMAGE:$version $IMAGE:beta"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            tags="$IMAGE:$version $IMAGE:$major.$minor $IMAGE:$major $IMAGE:latest $IMAGE:stable"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "$TAG: CSMS commit $csms, image tags $tags" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Checks
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund --loglevel=error
+      - run: npm run typecheck
+      - run: npx eslint --quiet .
+      - run: npm run format:check
+      - run: npm test
+      - run: npm run test:scripts
+      - run: bash scripts/check-node-image.sh
+
+  build:
+    name: Build ${{ matrix.arch.name }}
+    needs: [prepare, test]
+    runs-on: ${{ matrix.arch.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        arch:
+          - name: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - name: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: ${{ matrix.arch.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          secrets: |
+            node_auth_token=${{ secrets.GITHUB_TOKEN }}
+          # A GitHub Actions cache written by a tag run is visible to that tag only, so the
+          # layer cache lives in the registry, as in the CSMS release workflow.
+          cache-from: type=registry,ref=${{ env.CACHE }}:${{ matrix.arch.name }}
+          cache-to: type=registry,ref=${{ env.CACHE }}:${{ matrix.arch.name }},mode=max,image-manifest=true,oci-mediatypes=true
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests--${{ matrix.arch.name }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests--*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create the multi-arch index
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          TAGS: ${{ needs.prepare.outputs.tags }}
+        run: |
+          count=$(find . -maxdepth 1 -type f | wc -l)
+          if [ "$count" -ne 2 ]; then
+            echo "::error::expected 2 platform digests, found $count"
+            exit 1
+          fi
+          args=()
+          for tag in $TAGS; do args+=(-t "$tag"); done
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+      - name: Check both platforms
+        id: index
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          raw=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --raw)
+          platforms=$(jq -r '[.manifests[] | select(.platform.os != "unknown") | .platform.architecture] | sort | join(",")' <<< "$raw")
+          echo "$IMAGE:$VERSION platforms $platforms"
+          [ "$platforms" = "amd64,arm64" ] || { echo "::error::$IMAGE:$VERSION has $platforms"; exit 1; }
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for $IMAGE:$VERSION"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  sign:
+    name: Sign (cosign keyless)
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          SIGNER: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          cosign sign --yes --bundle cosign.bundle.json "$IMAGE@$DIGEST"
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity "$SIGNER" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cosign-bundle
+          path: cosign.bundle.json
+
+  github-release:
+    name: GitHub release
+    needs: [prepare, publish, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cosign-bundle
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          bash scripts/generate-changelog.sh "$TAG" > notes.md
+          # shellcheck disable=SC2016 # the backticks are Markdown, not a command
+          printf '\nImage: `%s@%s`\n' "$IMAGE" "$DIGEST" >> notes.md
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM }}' > sbom.spdx.json
+          flags=()
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${flags[@]}" \
+            cosign.bundle.json sbom.spdx.json
