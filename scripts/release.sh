@@ -14,8 +14,9 @@ set -euo pipefail
 # A stable release pushes its commit to main, a beta to its v<digits> release branch. The push
 # is `HEAD:refs/heads/<branch>` plus the tag in one atomic push (no force). The script refuses
 # a dirty tree, an existing tag, a version not newer than the latest stable tag or the latest
-# tag, the vendored shared packages or pins at another version than the tag (LCD-01), and a tag
-# the public CSMS repository does not have. It bumps package.json and the lockfile root, runs
+# tag, bundled shared packages in vendor/ that are not the tag's version or that package.json and
+# package-lock.json do not match (scripts/refresh-vendor.sh builds them), and a tag the public
+# CSMS repository does not have. It bumps package.json and the lockfile root, runs
 # typecheck, lint, format check, unit tests (the requirement list check included) and the
 # release script tests, commits `release: version X.Y.Z` (a beta commits
 # `release: prepare X.Y.Z`, never naming the channel) and tags. Any failure before the commit
@@ -108,7 +109,7 @@ if [ -n "$LATEST" ] && ! release_is_newer "$TAG" "$LATEST"; then
 fi
 
 if ! release_check_shared_packages "$TAG"; then
-  echo "Error: the shared packages are not the published $VERSION packages. Pin @evtivity/ocpp-protocol and @evtivity/load-rules to $VERSION in their own commit first."
+  echo "Error: vendor/ does not hold the $VERSION shared packages. Run scripts/refresh-vendor.sh $TAG and commit vendor/, package.json and package-lock.json first."
   exit 1
 fi
 

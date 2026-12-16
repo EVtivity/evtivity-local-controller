@@ -1,7 +1,7 @@
 # Release workflow (plan 19.2, 19.3, F26, F27; LCD-73). Runs only on a pushed
 # v* tag, which scripts/release.sh pushes. The tag is the tag of the CSMS release the LC ships
-# with, in the CSMS grammar (scripts/release-version.sh), and the shared packages must be the
-# ones that CSMS release published (LCD-01).
+# with, in the CSMS grammar (scripts/release-version.sh), and vendor/ must bundle the shared
+# packages of that CSMS release (scripts/refresh-vendor.sh, LCD-75).
 #
 # Builds each platform natively on its own runner (arm64 on an arm64 runner, no QEMU), as the
 # CSMS release workflow does, joins both digests into one multi-arch index under the numbered tag
@@ -52,7 +52,7 @@ jobs:
             exit 1
           fi
           if ! release_check_shared_packages "$TAG"; then
-            echo "::error::the shared packages are not the published $version packages (LCD-01)"
+            echo "::error::vendor/ does not hold the $version shared packages, or package.json and package-lock.json do not match it (LCD-75)"
             exit 1
           fi
           if ! csms=$(release_csms_tag_commit "$TAG"); then
@@ -80,9 +80,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
-    env:
-      NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -134,8 +131,6 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-          secrets: |
-            node_auth_token=${{ secrets.GITHUB_TOKEN }}
           # A GitHub Actions cache written by a tag run is visible to that tag only, so the
           # layer cache lives in the registry, as in the CSMS release workflow.
           cache-from: type=registry,ref=${{ env.CACHE }}:${{ matrix.arch.name }}

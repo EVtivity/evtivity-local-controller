@@ -17,7 +17,7 @@
     "format": "prettier --write --log-level warn .",
     "format:check": "prettier --check --log-level warn .",
     "test": "vitest run",
-    "test:scripts": "bash scripts/release-version.test.sh && bash scripts/release.test.sh && bash scripts/check-node-image.test.sh && bash scripts/check-commit-msg.test.sh && bash docker/updater/evtivity-lc-updater.test.sh",
+    "test:scripts": "bash scripts/release-version.test.sh && bash scripts/release.test.sh && bash scripts/refresh-vendor.test.sh && bash scripts/check-node-image.test.sh && bash scripts/check-commit-msg.test.sh && bash docker/updater/evtivity-lc-updater.test.sh",
     "check:node-image": "bash scripts/check-node-image.sh",
     "prepare": "husky",
     "test:integration": "vitest run --config vitest.integration.config.ts",

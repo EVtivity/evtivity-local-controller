@@ -11,14 +11,11 @@ ARG NODE_IMAGE=node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca1
 
 FROM ${NODE_IMAGE} AS build
 WORKDIR /app
-# NODE_AUTH_TOKEN reads the @evtivity packages from GitHub Packages (plan 7.7). It is passed
-# as a build secret, never as an ARG, so it stays out of the image layers.
-# vendor/ holds the packed shared packages until they are published (LCD-01).
+# vendor/ bundles the shared packages built from the CSMS release (scripts/refresh-vendor.sh,
+# LCD-75), so the build needs no token.
 COPY package.json package-lock.json .npmrc ./
 COPY vendor ./vendor
-RUN --mount=type=secret,id=node_auth_token,required=false \
-    NODE_AUTH_TOKEN="$(cat /run/secrets/node_auth_token 2>/dev/null || true)" \
-    npm ci --no-audit --no-fund --loglevel=error --ignore-scripts
+RUN npm ci --no-audit --no-fund --loglevel=error --ignore-scripts
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npx tsc -p tsconfig.build.json

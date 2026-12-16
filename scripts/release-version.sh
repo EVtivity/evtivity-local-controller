@@ -5,7 +5,7 @@
 # scripts/release-version.sh, with the alpha channel removed (owner decision 2026-11-24, "No
 # alpha. Beta only") and no store build numbers. The LC releases under the tag of the CSMS
 # release it ships with (owner decision 2026-12-15, LCD-73): LC v0.1.54-beta.2
-# ships with CSMS v0.1.54-beta.2 and pins the shared packages published at 0.1.54-beta.2.
+# ships with CSMS v0.1.54-beta.2 and bundles the shared packages built from that CSMS release in vendor/.
 #
 # Grammar: `v` plus a semver 2.0.0 version in one of two channels: stable `v0.1.0` and beta
 # `v0.1.0-beta.1` (the number is required and starts at 1). No other prerelease label (alpha,
@@ -153,7 +153,7 @@ release_set_version() {
 # The public CSMS repository. EVTIVITY_CSMS_REPO overrides it (tests use a local repo).
 RELEASE_CSMS_REPO="${EVTIVITY_CSMS_REPO:-https://github.com/EVtivity/evtivity-csms.git}"
 
-# The shared packages the CSMS release publishes to GitHub Packages (LCD-01).
+# The shared packages vendor/ bundles, built from the CSMS release by scripts/refresh-vendor.sh.
 RELEASE_SHARED_PACKAGES=('@evtivity/ocpp-protocol' '@evtivity/load-rules')
 
 # release_csms_tag_commit <tag>: print the commit the CSMS release tag points to (the peeled
@@ -169,42 +169,64 @@ release_csms_tag_commit() {
   echo "$commit"
 }
 
-# release_check_shared_packages <tag>: exit 0 when the shared packages come from the registry at
-# exactly the tag's version: no vendor/ folder, no vendor COPY in docker/Dockerfile, each package
-# pinned in package.json and locked in package-lock.json at that version from a registry URL.
+# release_check_shared_packages <tag>: exit 0 when the bundled shared packages are the ones of the
+# tag's CSMS release: vendor/ holds exactly one tarball per shared package, named for the tag's
+# version (`evtivity-ocpp-protocol-X.Y.Z[-beta.N].tgz`), each tarball's own manifest carries that
+# name and version, package.json pins each package to its tarball (`file:vendor/...`), and
+# package-lock.json locks each at that version from that tarball with the tarball's integrity.
 # Prints each problem. Run from the repo root.
 release_check_shared_packages() {
-  local tag="${1:?release_check_shared_packages needs a tag}" status=0
+  local tag="${1:?release_check_shared_packages needs a tag}"
   release_tag_is_valid "$tag" || { echo "invalid tag $tag" >&2; return 1; }
-  if [ -e vendor ]; then
-    echo "vendor/ still exists: switch to the published shared packages first (LCD-01)" >&2
-    status=1
-  fi
-  if grep -qE '^COPY +vendor' docker/Dockerfile 2>/dev/null; then
-    echo "docker/Dockerfile still copies vendor/" >&2
-    status=1
-  fi
   RELEASE_VERSION="${tag#v}" node -e '
+    const { execFileSync } = require("child_process");
+    const { createHash } = require("crypto");
     const fs = require("fs");
     const version = process.env.RELEASE_VERSION;
+    const names = process.argv.slice(1);
+    const tarball = (name) => `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
+    const problems = [];
+    let present = [];
+    try {
+      present = fs.readdirSync("vendor").sort();
+    } catch {
+      problems.push("vendor/ is missing: run scripts/refresh-vendor.sh v" + version);
+    }
+    const expected = names.map(tarball).sort();
+    for (const file of present) {
+      if (!expected.includes(file)) problems.push(`vendor/${file} is not a shared package tarball of ${version}`);
+    }
     const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
     const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
-    let bad = false;
-    for (const name of process.argv.slice(1)) {
-      const pinned = (pkg.dependencies ?? {})[name];
-      if (pinned !== version) {
-        console.error(`${name} is pinned to ${pinned ?? "nothing"} in package.json, expected exactly ${version}`);
-        bad = true;
+    for (const name of names) {
+      const file = `vendor/${tarball(name)}`;
+      const spec = `file:${file}`;
+      if (!present.includes(tarball(name))) {
+        problems.push(`${file} is missing`);
+      } else {
+        let inner;
+        try {
+          inner = JSON.parse(execFileSync("tar", ["-xzOf", file, "package/package.json"], { encoding: "utf8" }));
+        } catch {
+          inner = undefined;
+        }
+        if (inner?.name !== name || inner?.version !== version) {
+          problems.push(`${file} carries ${inner?.name ?? "no package"}@${inner?.version ?? "no version"}, expected ${name}@${version}`);
+        }
+        const integrity = "sha512-" + createHash("sha512").update(fs.readFileSync(file)).digest("base64");
+        const locked = (lock.packages ?? {})[`node_modules/${name}`];
+        if (locked?.version !== version || locked?.resolved !== spec || locked?.integrity !== integrity) {
+          problems.push(`${name} is locked at ${locked?.version ?? "nothing"} from ${locked?.resolved ?? "nowhere"} in package-lock.json, expected ${version} from ${spec} with the integrity of ${file}`);
+        }
       }
-      const locked = (lock.packages ?? {})[`node_modules/${name}`];
-      if (locked?.version !== version || !/^https:\/\//.test(locked?.resolved ?? "")) {
-        console.error(`${name} is locked at ${locked?.version ?? "nothing"} from ${locked?.resolved ?? "nowhere"} in package-lock.json, expected ${version} from the registry`);
-        bad = true;
+      const pinned = (pkg.dependencies ?? {})[name];
+      if (pinned !== spec) {
+        problems.push(`${name} is pinned to ${pinned ?? "nothing"} in package.json, expected ${spec}`);
       }
     }
-    process.exit(bad ? 1 : 0);
-  ' "${RELEASE_SHARED_PACKAGES[@]}" || status=1
-  return $status
+    for (const problem of problems) console.error(problem);
+    process.exit(problems.length > 0 ? 1 : 0);
+  ' "${RELEASE_SHARED_PACKAGES[@]}"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

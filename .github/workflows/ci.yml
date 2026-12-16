@@ -11,16 +11,13 @@ on:
 
 permissions:
   contents: read
-  packages: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# The shared packages come from vendor/ (LCD-75): no token reaches npm.
 env:
-  # Reads the @evtivity shared packages from GitHub Packages once they are published and
-  # grant this repository read access (plan 7.7). No stored secret (F29).
-  NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   NO_COLOR: '1'
 
 jobs:
@@ -116,8 +113,6 @@ jobs:
           load: true
           push: false
           tags: evtivity-local-controller:ci
-          secrets: |
-            node_auth_token=${{ secrets.GITHUB_TOKEN }}
       # The smoke driver (test/smoke) runs on the runner's Node 26 against the built image.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

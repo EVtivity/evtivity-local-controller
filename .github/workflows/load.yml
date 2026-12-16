@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  packages: read
 
 jobs:
   store-load:
@@ -38,7 +37,5 @@ jobs:
           load: true
           push: false
           tags: evtivity-local-controller:load
-          secrets: |
-            node_auth_token=${{ secrets.GITHUB_TOKEN }}
       - if: steps.present.outputs.run == 'true'
         run: docker run --rm evtivity-local-controller:load npm run test:load

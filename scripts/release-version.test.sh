@@ -69,35 +69,61 @@ fails=$((fails + $?))
 pkgs=$(mktemp -d)
 csms=$(mktemp -d)
 trap 'rm -rf "$repo" "$pkgs" "$csms"' EXIT
-manifest() {
-  local spec="$1" locked="$2" resolved="$3"
-  printf '{"dependencies":{"@evtivity/ocpp-protocol":"%s","@evtivity/load-rules":"%s"}}\n' "$spec" "$spec" > "$pkgs/package.json"
-  printf '{"packages":{"node_modules/@evtivity/ocpp-protocol":{"version":"%s","resolved":"%s"},"node_modules/@evtivity/load-rules":{"version":"%s","resolved":"%s"}}}\n' \
-    "$locked" "$resolved" "$locked" "$resolved" > "$pkgs/package-lock.json"
-}
+# shellcheck source=vendor-fixture.sh
+source "$dir/vendor-fixture.sh"
 in_pkgs() { (cd "$pkgs" && "$@"); }
-registry=https://npm.pkg.github.com/download/x.tgz
-manifest 0.1.54-beta.2 0.1.54-beta.2 "$registry"
-check "published pins at the tag" ok in_pkgs release_check_shared_packages v0.1.54-beta.2
-check "pins of another beta" fail in_pkgs release_check_shared_packages v0.1.54-beta.3
-check "beta pins for the stable" fail in_pkgs release_check_shared_packages v0.1.54
-manifest 0.1.54 0.1.54 "$registry"
-check "stable pins at the stable" ok in_pkgs release_check_shared_packages v0.1.54
-manifest '^0.1.54' 0.1.54 "$registry"
-check "range pin refused" fail in_pkgs release_check_shared_packages v0.1.54
-manifest 0.1.54 0.1.53 "$registry"
-check "lock at another version refused" fail in_pkgs release_check_shared_packages v0.1.54
-manifest file:vendor/x.tgz 0.1.54 file:vendor/x.tgz
-check "vendored tarball refused" fail in_pkgs release_check_shared_packages v0.1.54
-manifest 0.1.54 0.1.54 "$registry"
-mkdir "$pkgs/vendor"
-check "vendor folder refused" fail in_pkgs release_check_shared_packages v0.1.54
-rmdir "$pkgs/vendor"
-mkdir "$pkgs/docker"
-printf 'COPY vendor ./vendor\n' > "$pkgs/docker/Dockerfile"
-check "vendor COPY refused" fail in_pkgs release_check_shared_packages v0.1.54
-rm -r "$pkgs/docker"
-check "invalid tag refused" fail in_pkgs release_check_shared_packages v0.1.54-alpha.1
+# edit_json <file> <statement on j>: change one field of a fixture file.
+edit_json() {
+  (cd "$pkgs" && node -e 'const fs = require("fs"); const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); eval(process.argv[2]); fs.writeFileSync(process.argv[1], JSON.stringify(j));' "$1" "$2")
+}
+gate() { check "$1" "$2" in_pkgs release_check_shared_packages "$3"; }
+fresh() {
+  rm -f "$pkgs/package.json" "$pkgs/package-lock.json"
+  vendor_fixture "$pkgs" "$@"
+}
+LR='j.packages["node_modules/@evtivity/load-rules"]'
+fresh 0.1.54-beta.2
+gate "vendored tarballs at the tag" ok v0.1.54-beta.2
+gate "tarballs of another beta" fail v0.1.54-beta.3
+gate "beta tarballs for the stable" fail v0.1.54
+fresh 0.1.54
+gate "stable tarballs at the stable" ok v0.1.54
+rm -r "$pkgs/vendor"
+gate "missing vendor refused" fail v0.1.54
+fresh 0.1.54
+rm "$pkgs/vendor/evtivity-load-rules-0.1.54.tgz"
+gate "missing tarball refused" fail v0.1.54
+fresh 0.1.54
+cp "$pkgs/vendor/evtivity-load-rules-0.1.54.tgz" "$pkgs/vendor/evtivity-load-rules-0.1.53.tgz"
+gate "stale tarball beside the current one refused" fail v0.1.54
+fresh 0.1.54 0.1.53
+gate "tarball carrying another version refused" fail v0.1.54
+fresh 0.1.54
+mv "$pkgs/vendor/evtivity-load-rules-0.1.54.tgz" "$pkgs/vendor/x"
+cp "$pkgs/vendor/evtivity-ocpp-protocol-0.1.54.tgz" "$pkgs/vendor/evtivity-load-rules-0.1.54.tgz"
+rm "$pkgs/vendor/x"
+edit_json package-lock.json "$LR.integrity = j.packages[\"node_modules/@evtivity/ocpp-protocol\"].integrity"
+gate "tarball carrying another package refused" fail v0.1.54
+fresh 0.1.54
+edit_json package.json 'j.dependencies["@evtivity/load-rules"] = "0.1.54"'
+gate "registry pin refused" fail v0.1.54
+fresh 0.1.54
+edit_json package.json 'j.dependencies["@evtivity/load-rules"] = "file:vendor/evtivity-ocpp-protocol-0.1.54.tgz"'
+gate "pin to another tarball refused" fail v0.1.54
+fresh 0.1.54
+edit_json package-lock.json "$LR.version = \"0.1.53\""
+gate "lock at another version refused" fail v0.1.54
+fresh 0.1.54
+edit_json package-lock.json "$LR.resolved = \"https://npm.pkg.github.com/download/x.tgz\""
+gate "lock from the registry refused" fail v0.1.54
+fresh 0.1.54
+edit_json package-lock.json "$LR.integrity = \"sha512-AAAA\""
+gate "lock integrity of another tarball refused" fail v0.1.54
+fresh 0.1.54
+edit_json package-lock.json "delete $LR"
+gate "missing lock entry refused" fail v0.1.54
+fresh 0.1.54
+gate "invalid tag refused" fail v0.1.54-alpha.1
 
 git -C "$csms" init -q
 git -C "$csms" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init

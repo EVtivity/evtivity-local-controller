@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/release.sh (LCD-73). Runs a copy of the release scripts in a
+# Tests for scripts/release.sh (LCD-73, LCD-75). Runs a copy of the release scripts in a
 # throwaway repository with a local bare origin, a local stand-in for the public CSMS repository
 # (EVTIVITY_CSMS_REPO) and a stub npm on PATH, so no check, network or registry runs. Prints one
 # line per failure and a summary.
@@ -47,17 +47,17 @@ git -C "$CSMS" tag v0.1.54-beta.1
 git -C "$CSMS" tag -a -m v0.1.54 v0.1.54
 export EVTIVITY_CSMS_REPO="$CSMS"
 
-# write_manifest <dir> <package version> <shared version> <resolved prefix>
+# shellcheck source=vendor-fixture.sh
+source "$dir/vendor-fixture.sh"
+
+# write_manifest <dir> <package version>: package.json and package-lock.json without the shared
+# packages, which vendor_fixture adds.
 write_manifest() {
-  local repo="$1" version="$2" shared="$3" resolved="$4"
+  local repo="$1" version="$2"
   cat > "$repo/package.json" << EOF
 {
   "name": "evtivity-local-controller",
-  "version": "$version",
-  "dependencies": {
-    "@evtivity/load-rules": "$shared",
-    "@evtivity/ocpp-protocol": "$shared"
-  }
+  "version": "$version"
 }
 EOF
   cat > "$repo/package-lock.json" << EOF
@@ -66,31 +66,24 @@ EOF
   "version": "$version",
   "lockfileVersion": 3,
   "packages": {
-    "": { "name": "evtivity-local-controller", "version": "$version" },
-    "node_modules/@evtivity/load-rules": { "version": "${shared#file:vendor/}", "resolved": "${resolved}load-rules" },
-    "node_modules/@evtivity/ocpp-protocol": { "version": "${shared#file:vendor/}", "resolved": "${resolved}ocpp-protocol" }
+    "": { "name": "evtivity-local-controller", "version": "$version" }
   }
 }
 EOF
 }
 
-# new_repo <name> <shared version> [vendor]: a repository on main with a bare origin.
+# new_repo <name> <shared version>: a repository on main with a bare origin and the shared
+# packages of <shared version> in vendor/.
 new_repo() {
-  local repo="$TMP/$1" shared="$2" vendor="${3:-}"
+  local repo="$TMP/$1" shared="$2"
   git init -q --bare -b main "$TMP/$1.git"
   git init -q -b main "$repo"
   git -C "$repo" remote add origin "$TMP/$1.git"
   mkdir -p "$repo/scripts" "$repo/docker"
   cp "$dir/release.sh" "$dir/release-version.sh" "$repo/scripts/"
-  printf 'FROM scratch\nCOPY package.json ./\n' > "$repo/docker/Dockerfile"
-  if [ "$vendor" = vendor ]; then
-    mkdir -p "$repo/vendor"
-    touch "$repo/vendor/evtivity-load-rules.tgz"
-    printf 'COPY vendor ./vendor\n' >> "$repo/docker/Dockerfile"
-    write_manifest "$repo" 0.0.0 "file:vendor/$shared" "file:vendor/"
-  else
-    write_manifest "$repo" 0.0.0 "$shared" "https://npm.pkg.github.com/download/@evtivity/"
-  fi
+  printf 'FROM scratch\nCOPY package.json ./\nCOPY vendor ./vendor\n' > "$repo/docker/Dockerfile"
+  write_manifest "$repo" 0.0.0
+  vendor_fixture "$repo" "$shared"
   git -C "$repo" add -A
   git -C "$repo" commit -q -m 'build: scaffold'
   git -C "$repo" push -q origin main
@@ -122,23 +115,32 @@ expect "dirty tree refused" 1 "$?"
 expect_output "dirty tree message" "uncommitted changes" "$out"
 rm "$repo/dirty.txt"
 
-# Shared packages (LCD-01): vendored or pinned at another version.
-repo=$(new_repo vendored 0.1.54-beta.1 vendor)
+# Shared packages (LCD-75): vendor/ at another version, or a lock file that does not match it.
+repo=$(new_repo stale 0.1.54-beta.1)
 git -C "$repo" checkout -q -b v0154
 : > "$STUB_NPM_LOG"
-out=$(run "$repo" v0.1.54-beta.1)
-expect "vendored packages refused" 1 "$?"
-expect_output "vendor folder named" "vendor/ still exists" "$out"
-expect_output "vendor COPY named" "docker/Dockerfile still copies vendor/" "$out"
-expect_output "file pin named" "pinned to file:vendor/0.1.54-beta.1" "$out"
-expect "no check ran for vendored packages" "" "$(cat "$STUB_NPM_LOG")"
-expect "version untouched after a refusal" 0.0.0 "$(node -p 'require(process.argv[1]).version' "$repo/package.json")"
-
-repo=$(new_repo mismatch 0.1.54-beta.1)
-git -C "$repo" checkout -q -b v0154
 out=$(run "$repo" v0.1.54-beta.2 --push)
-expect "pins of another beta refused" 1 "$?"
-expect_output "mismatch message" "expected exactly 0.1.54-beta.2" "$out"
+expect "vendor of another beta refused" 1 "$?"
+expect_output "stale tarball named" "vendor/evtivity-load-rules-0.1.54-beta.1.tgz is not a shared package tarball of 0.1.54-beta.2" "$out"
+expect_output "pin named" "expected file:vendor/evtivity-load-rules-0.1.54-beta.2.tgz" "$out"
+expect_output "refresh named" "Run scripts/refresh-vendor.sh v0.1.54-beta.2" "$out"
+expect "no check ran for stale packages" "" "$(cat "$STUB_NPM_LOG")"
+expect "version untouched after a refusal" 0.0.0 "$(node -p 'require(process.argv[1]).version' "$repo/package.json")"
+expect "nothing pushed after a refusal" "" "$(git -C "$TMP/stale.git" tag -l)"
+
+repo=$(new_repo relocked 0.1.54-beta.1)
+git -C "$repo" checkout -q -b v0154
+node -e '
+  const fs = require("fs");
+  const file = process.argv[1];
+  const lock = JSON.parse(fs.readFileSync(file, "utf8"));
+  lock.packages["node_modules/@evtivity/ocpp-protocol"].integrity = "sha512-AAAA";
+  fs.writeFileSync(file, JSON.stringify(lock, null, 2) + "\n");
+' "$repo/package-lock.json"
+git -C "$repo" commit -q -am 'build: lock of other tarballs'
+out=$(run "$repo" v0.1.54-beta.1)
+expect "lock not matching vendor refused" 1 "$?"
+expect_output "lock mismatch named" "with the integrity of vendor/evtivity-ocpp-protocol-0.1.54-beta.1.tgz" "$out"
 
 # The CSMS release must exist.
 repo=$(new_repo nocsms 0.1.55-beta.1)
