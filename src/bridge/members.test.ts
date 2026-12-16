@@ -17,6 +17,7 @@ const request: AdmitRequest = {
   protocols: ['ocpp2.1'],
   credentials: { basic: { header: 'Basic abc', username: 'CS01', password: 'p' } },
   remoteAddress: '127.0.0.1',
+  relayHeaders: { 'x-evtivity-simulator': 'css' },
 };
 
 function setup(
@@ -77,6 +78,7 @@ describe('member admission (LC.050, LC.051, LC.060)', () => {
       protocols: ['ocpp2.1'],
       auth: { kind: 'basic', header: 'Basic abc' },
       handshakeTimeoutMs: 30_000,
+      relayHeaders: { 'x-evtivity-simulator': 'css' },
     });
   });
 

@@ -32,6 +32,11 @@ export interface CsmsConnectOptions {
   ca: string;
   auth: CsmsAuth;
   handshakeTimeoutMs: number;
+  /**
+   * Upgrade request headers of the station relayed unchanged on a member's socket
+   * (`RELAYED_STATION_HEADERS`, LCD-72); none on the LC's own connection.
+   */
+  relayHeaders?: Readonly<Record<string, string>>;
 }
 
 export type CsmsConnectResult =
@@ -76,8 +81,9 @@ export function connectCsms(options: CsmsConnectOptions): Promise<CsmsConnectRes
           handshakeTimeout: options.handshakeTimeoutMs,
           minVersion: 'TLSv1.2',
           ...(options.auth.kind === 'basic'
-            ? { headers: { Authorization: options.auth.header } }
+            ? { headers: { ...options.relayHeaders, Authorization: options.auth.header } }
             : {
+                headers: { ...options.relayHeaders },
                 cert: options.auth.cert,
                 key: options.auth.key,
                 ...(options.auth.passphrase === undefined

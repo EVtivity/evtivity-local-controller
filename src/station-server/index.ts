@@ -15,6 +15,33 @@ import { CachedPasswordCheck } from './trust.js';
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
 export const STATION_ID = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
 
+/**
+ * Station upgrade request headers relayed unchanged on the member's CSMS socket (LCD-72): the
+ * EVtivity simulator marker, which the CSMS reads to tell its simulator from a real station using
+ * the same identity. Without it a simulator member connecting through the LC looks like a real
+ * station there. Header names are lower case, as Node delivers them.
+ */
+export const RELAYED_STATION_HEADERS = ['x-evtivity-simulator'] as const;
+
+/** The longest relayed header value; a longer one is dropped, never cut. */
+export const RELAYED_HEADER_MAX_LENGTH = 64;
+
+/** The relayed headers a station sent: single values of visible ASCII within the length cap. */
+export function relayedHeaders(headers: IncomingMessage['headers']): Record<string, string> {
+  const relayed: Record<string, string> = {};
+  for (const name of RELAYED_STATION_HEADERS) {
+    const value = headers[name];
+    if (
+      typeof value === 'string' &&
+      value.length <= RELAYED_HEADER_MAX_LENGTH &&
+      /^[\x21-\x7e]+$/.test(value)
+    ) {
+      relayed[name] = value;
+    }
+  }
+  return relayed;
+}
+
 /** What a station presented when it connected. The password stays in memory only (LC.053). */
 export interface StationCredentials {
   /** Profile 2: the Basic header as sent, and its parts. */
@@ -29,6 +56,8 @@ export interface AdmitRequest {
   protocols: OcppSubprotocol[];
   credentials: StationCredentials;
   remoteAddress: string;
+  /** `relayedHeaders` of the upgrade request, relayed on the CSMS socket (LCD-72). */
+  relayHeaders: Record<string, string>;
 }
 
 export type AdmitDecision =
@@ -361,6 +390,7 @@ export class StationServer {
         protocols,
         credentials,
         remoteAddress: address,
+        relayHeaders: relayedHeaders(req.headers),
       });
     } catch (err) {
       this.#o.logger.error({ err, stationId }, 'station admission failed');

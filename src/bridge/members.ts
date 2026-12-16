@@ -90,6 +90,8 @@ interface Live {
   session: BridgeSession;
   auth: CsmsAuth;
   password: string | undefined;
+  /** The station's relayed upgrade headers, sent again on every reopen (LCD-72). */
+  relayHeaders: Record<string, string>;
   csms: WebSocket | undefined;
   /** The pair is over (the station left, or the LC closed it). */
   ended: boolean;
@@ -250,6 +252,7 @@ export class MemberConnections implements MemberLinkGate {
       ca: this.#o.csmsCa,
       auth,
       handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
+      relayHeaders: request.relayHeaders,
     });
     if (!result.ok) {
       if (result.reason === 'unauthorized' && attempt !== undefined) {
@@ -368,6 +371,7 @@ export class MemberConnections implements MemberLinkGate {
           { stationId, protocol: result.protocol, station, csms, early },
           auth,
           basic?.password,
+          request.relayHeaders,
         );
         if (owed) void live.session.csmsBack(csms);
         this.#afterCutOff(live);
@@ -432,7 +436,12 @@ export class MemberConnections implements MemberLinkGate {
           this.#o.states.move(stationId, 'closed');
           return;
         }
-        this.#open({ stationId, protocol, station, early: [], verified }, auth, basic?.password);
+        this.#open(
+          { stationId, protocol, station, early: [], verified },
+          auth,
+          basic?.password,
+          request.relayHeaders,
+        );
       },
     };
   }
@@ -468,7 +477,12 @@ export class MemberConnections implements MemberLinkGate {
     });
   }
 
-  #open(pair: MemberPair, auth: CsmsAuth, password: string | undefined): Live {
+  #open(
+    pair: MemberPair,
+    auth: CsmsAuth,
+    password: string | undefined,
+    relayHeaders: Record<string, string>,
+  ): Live {
     const { stationId, station } = pair;
     this.#o.states.move(stationId, pair.csms === undefined ? 'local_only' : 'bridged');
     const session = this.#o.createSession(pair);
@@ -477,6 +491,7 @@ export class MemberConnections implements MemberLinkGate {
       session,
       auth,
       password,
+      relayHeaders,
       csms: pair.csms,
       ended: false,
       retry: undefined,
@@ -580,6 +595,7 @@ export class MemberConnections implements MemberLinkGate {
       ca: this.#o.csmsCa,
       auth: live.auth,
       handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
+      relayHeaders: live.relayHeaders,
     });
     live.connecting = false;
     if (this.#superseded(live, generation)) {

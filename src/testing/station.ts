@@ -15,6 +15,8 @@ export interface TestStationOptions {
   path?: string;
   /** Override the Basic user (normally the station id). */
   username?: string;
+  /** Extra upgrade request headers. */
+  headers?: Record<string, string>;
 }
 
 export type TestStationResult =
@@ -24,7 +26,7 @@ export type TestStationResult =
 /** Connects a test station to the LC's station port over TLS. */
 export function connectStation(o: TestStationOptions): Promise<TestStationResult> {
   return new Promise((resolve) => {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...o.headers };
     if (o.password !== undefined) {
       headers['Authorization'] =
         `Basic ${Buffer.from(`${o.username ?? o.id}:${o.password}`).toString('base64')}`;

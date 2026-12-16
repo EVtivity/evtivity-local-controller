@@ -13,6 +13,7 @@ import {
   StationServer,
   clientAuthUsage,
   parseBasic,
+  relayedHeaders,
   sharedProtocols,
   stationIdFromUrl,
   type AdmitRequest,
@@ -176,6 +177,27 @@ describe('the station TLS server', () => {
       protocols: ['ocpp2.0.1', 'ocpp1.6'],
       credentials: { basic: { username: 'CS01', password: 'secret' } },
     });
+    if (result.ok) result.socket.close();
+  });
+
+  it('LCD-72 passes the simulator marker header to admission, and no other header', async () => {
+    await start();
+    const result = await connectStation({
+      port,
+      id: 'CS01',
+      ca: pki.caCert,
+      password: 'secret',
+      headers: { 'X-Evtivity-Simulator': 'css', 'X-Other': 'x' },
+    });
+    expect(result.ok).toBe(true);
+    expect(admitted[0]?.relayHeaders).toEqual({ 'x-evtivity-simulator': 'css' });
+    if (result.ok) result.socket.close();
+  });
+
+  it('LCD-72 relays nothing without the header', async () => {
+    await start();
+    const result = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'secret' });
+    expect(admitted[0]?.relayHeaders).toEqual({});
     if (result.ok) result.socket.close();
   });
 
@@ -501,5 +523,20 @@ describe('the station TLS server', () => {
       expect(await real()).toMatchObject({ status: 429 });
       expect(admitted).toHaveLength(4);
     });
+  });
+});
+
+describe('relayedHeaders (LCD-72)', () => {
+  it('keeps only the simulator marker, a single visible ASCII value within the cap', () => {
+    expect(relayedHeaders({ 'x-evtivity-simulator': 'css', 'x-other': 'y' })).toEqual({
+      'x-evtivity-simulator': 'css',
+    });
+    expect(relayedHeaders({ 'x-evtivity-simulator': 'a'.repeat(64) })).toEqual({
+      'x-evtivity-simulator': 'a'.repeat(64),
+    });
+    expect(relayedHeaders({ 'x-evtivity-simulator': 'a'.repeat(65) })).toEqual({});
+    expect(relayedHeaders({ 'x-evtivity-simulator': 'c s' })).toEqual({});
+    expect(relayedHeaders({ 'x-evtivity-simulator': '' })).toEqual({});
+    expect(relayedHeaders({})).toEqual({});
   });
 });

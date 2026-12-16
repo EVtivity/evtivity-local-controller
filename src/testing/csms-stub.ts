@@ -14,6 +14,8 @@ export interface StubConnection {
   path: string;
   protocol: string;
   authorization: string | undefined;
+  /** The EVtivity simulator marker header, when relayed (LCD-72). */
+  simulatorMarker: string | undefined;
   clientCertCn: string | undefined;
   extensions: string;
   socket: WebSocket;
@@ -123,6 +125,7 @@ export class CsmsStub {
           path,
           protocol: ws.protocol,
           authorization: req.headers.authorization,
+          simulatorMarker: [req.headers['x-evtivity-simulator']].flat()[0],
           clientCertCn: certCn,
           extensions: ws.extensions,
           socket: ws,

@@ -39,6 +39,7 @@ const basicRequest = (protocols: AdmitRequest['protocols'] = ['ocpp2.1']): Admit
   protocols,
   credentials: { basic: { header: 'Basic abc', username: 'CS01', password: 'secret' } },
   remoteAddress: '10.0.0.5',
+  relayHeaders: { 'x-evtivity-simulator': 'css' },
 });
 
 let scheduler: ManualScheduler;
@@ -228,6 +229,7 @@ describe('offline admission (LC.060 to LC.092)', () => {
       protocols: ['ocpp2.0.1'],
       credentials: { certificate: { commonName: 'CS01', fingerprint256: 'AA' } },
       remoteAddress: '10.0.0.5',
+      relayHeaders: {},
     });
     open(decision);
     expect(sessions[0]?.pair).toMatchObject({ verified: true, protocol: 'ocpp2.0.1' });
@@ -304,6 +306,8 @@ describe('lost CSMS socket and reopen (LC.110, LC.065, LC.093, LC.094)', () => {
       identity: 'CS01',
       protocols: ['ocpp2.1'],
       auth: { kind: 'basic', header: 'Basic abc' },
+      // LCD-72: the reopen relays the station's headers again.
+      relayHeaders: { 'x-evtivity-simulator': 'css' },
     });
     expect(sessions[0]?.back).toEqual([second.socket]);
     expect(states.get('CS01')).toBe('bridged');

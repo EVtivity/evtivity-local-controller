@@ -62,6 +62,36 @@ describe('connectCsms', () => {
     if (result.ok) result.socket.close();
   });
 
+  it('LCD-72 relays the station headers beside the Basic header and the client certificate', async () => {
+    const basic = await connectCsms({
+      ...base,
+      ca: pki.caCert,
+      baseUrl: stub.url,
+      identity: 'CS02',
+      auth: { kind: 'basic', header: 'Basic good' },
+      relayHeaders: { 'x-evtivity-simulator': 'css', authorization: 'Basic forged' },
+    });
+    expect(basic.ok).toBe(true);
+    const conn = await stub.waitForConnection('CS02');
+    expect(conn.simulatorMarker).toBe('css');
+    // A relayed header never replaces the credentials the LC sends.
+    expect(conn.authorization).toBe('Basic good');
+    if (basic.ok) basic.socket.close();
+    const cert = await connectCsms({
+      ...base,
+      ca: pki.caCert,
+      baseUrl: stub.url,
+      identity: 'LC01',
+      auth: { kind: 'certificate', cert: pki.lcClientCert, key: pki.lcClientKey },
+      relayHeaders: { 'x-evtivity-simulator': 'css' },
+    });
+    expect(cert.ok).toBe(true);
+    expect(stub.connections.filter((c) => c.identity === 'LC01').at(-1)?.simulatorMarker).toBe(
+      'css',
+    );
+    if (cert.ok) cert.socket.close();
+  });
+
   it('presents the LC client certificate for profile 3 (LC.082)', async () => {
     const result = await connectCsms({
       ...base,
