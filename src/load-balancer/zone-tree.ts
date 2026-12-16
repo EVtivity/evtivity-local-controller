@@ -14,15 +14,43 @@ import {
   ownFixedKw,
   withCutOffReserve,
 } from '@evtivity/load-rules/load-management-rules';
-import type { ZoneState } from '../zone/state.js';
+import type { ZoneSession, ZoneState } from '../zone/state.js';
 
 /** The rating an EVSE without one in the configuration counts at, A per phase (22 kW Type 2). */
 const UNRATED_A = 32;
 
-function liveStation(station: StationPowerInfo, state: ZoneState): StationPowerInfo {
+/** The longest a new session waits for a CSMS budget that knows it (LCD-76, owner 2026-12-16). */
+export const SESSION_BUDGET_WAIT_MS = 30_000;
+
+/**
+ * Whether a session still waits for its budget (LCD-76): the controller saw it start, the stored
+ * budget was received no later than that (without a stored budget the root capacity bounds, I12,
+ * and nothing waits), fewer than SESSION_BUDGET_WAIT_MS
+ * passed, and the CSMS link is up (offline no budget can come, so the offline rules decide at
+ * once). A waiting session stays out of the cycle's input: the rules allocate it nothing and
+ * decide no pause for it, so its EVSE keeps the station limit it holds.
+ */
+export function awaitsBudget(
+  session: ZoneSession,
+  budgetReceivedAtMs: number | null,
+  linkUp: boolean,
+  nowMs: number,
+): boolean {
+  const seen = session.startSeenAtMs;
+  if (!linkUp || seen === undefined) return false;
+  if (nowMs - seen >= SESSION_BUDGET_WAIT_MS) return false;
+  return budgetReceivedAtMs != null && budgetReceivedAtMs <= seen;
+}
+
+function liveStation(
+  station: StationPowerInfo,
+  state: ZoneState,
+  waiting: (session: ZoneSession) => boolean,
+): StationPowerInfo {
   const readings = state.readings(station.stationId);
   const evses = new Map((station.stationEvses ?? []).map((e) => [e.evseNumber, e]));
-  const sessions: EvseSessionInfo[] = state.sessions(station.stationId).map((s) => {
+  const live = state.sessions(station.stationId).filter((s) => !waiting(s));
+  const sessions: EvseSessionInfo[] = live.map((s) => {
     const evse = evses.get(s.evseNumber);
     const reading = readings.get(s.evseNumber);
     return {
@@ -89,7 +117,8 @@ export function budgetPerPhaseKw(root: HierarchyNode, budgetKw: number): number 
  * The tree one cycle allocates (plan 10.6): the configured tree with each member's live state,
  * the members the CSMS link loss holds in a cut-off reserve (`withCutOffReserve`, F39), and the
  * root bounded so its members together get at most `budgetKw` (I11). The zone's fixed loads stay
- * counted beside the budget, as the CSMS counts them outside it.
+ * counted beside the budget, as the CSMS counts them outside it. Sessions `waiting` for their
+ * budget are left out (`awaitsBudget`); their readings still count.
  */
 export function liveZoneTree(
   root: HierarchyNode,
@@ -97,10 +126,11 @@ export function liveZoneTree(
   budgetKw: number,
   reserve: ReadonlySet<string>,
   nowMs: number,
+  waiting: (session: ZoneSession) => boolean,
 ): HierarchyNode[] {
   const live = (node: HierarchyNode): HierarchyNode => {
     const stations = withCutOffReserve(
-      node.stations.map((s) => liveStation(s, state)),
+      node.stations.map((s) => liveStation(s, state, waiting)),
       reserve,
       nowMs,
     );

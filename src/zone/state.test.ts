@@ -36,8 +36,9 @@ describe('zone state (plan 10.2 inputs)', () => {
       },
       5_000,
     );
+    // startedAtMs from the station's timestamp, startSeenAtMs from the controller's own clock.
     expect(state.sessions('CS1')).toEqual([
-      { transactionId: 'T1', evseNumber: 2, startedAtMs: 1_000 },
+      { transactionId: 'T1', evseNumber: 2, startedAtMs: 1_000, startSeenAtMs: 5_000 },
     ]);
     expect(state.readings('CS1').get(2)).toEqual({ kw: 7.4, atMs: 5_000 });
     state.observeCall('CS1', 'MeterValues', { evseId: 2, meterValue: power(11, 'kW') }, 6_000);
@@ -48,7 +49,10 @@ describe('zone state (plan 10.2 inputs)', () => {
       { eventType: 'Updated', transactionInfo: { transactionId: 'T1' } },
       7_000,
     );
-    expect(state.sessions('CS1')).toHaveLength(1);
+    // A later event keeps the first sighting.
+    expect(state.sessions('CS1')).toEqual([
+      { transactionId: 'T1', evseNumber: 2, startedAtMs: 1_000, startSeenAtMs: 5_000 },
+    ]);
     state.observeCall(
       'CS1',
       'TransactionEvent',
@@ -67,6 +71,7 @@ describe('zone state (plan 10.2 inputs)', () => {
     expect(state.sessions('CS16')[0]?.transactionId).toBe('pending:1');
     state.observeReply('CS16', 'StartTransaction', { connectorId: 1 }, { transactionId: 42 });
     expect(state.sessions('CS16')[0]?.transactionId).toBe('42');
+    expect(state.sessions('CS16')[0]?.startSeenAtMs).toBe(1_000);
     state.observeCall(
       'CS16',
       'MeterValues',
@@ -76,6 +81,56 @@ describe('zone state (plan 10.2 inputs)', () => {
     expect(state.readings('CS16').get(1)?.kw).toBe(3.5);
     state.observeCall('CS16', 'StopTransaction', { transactionId: 42 }, 3_000);
     expect(state.sessions('CS16')).toEqual([]);
+  });
+
+  it('marks only a session seen starting, by the controller clock (LCD-76)', () => {
+    const state = new ZoneState();
+    // First seen mid-way (a controller restart): no start sighting, so it never waits.
+    state.observeCall(
+      'CS1',
+      'TransactionEvent',
+      { eventType: 'Updated', transactionInfo: { transactionId: 'T1' }, evse: { id: 1 } },
+      2_000,
+    );
+    expect(state.sessions('CS1')).toEqual([
+      { transactionId: 'T1', evseNumber: 1, startedAtMs: 2_000 },
+    ]);
+    // A station clock far behind or ahead does not move the sighting.
+    state.observeCall(
+      'CS1',
+      'TransactionEvent',
+      {
+        eventType: 'Started',
+        timestamp: '1970-01-01T00:00:00.500Z',
+        transactionInfo: { transactionId: 'T2' },
+        evse: { id: 2 },
+      },
+      90_000,
+    );
+    state.observeCall(
+      'CS1',
+      'TransactionEvent',
+      {
+        eventType: 'Started',
+        timestamp: '2099-01-01T00:00:00.000Z',
+        transactionInfo: { transactionId: 'T3' },
+        evse: { id: 3 },
+      },
+      91_000,
+    );
+    expect(state.sessions('CS1').map((s) => [s.transactionId, s.startSeenAtMs])).toEqual([
+      ['T1', undefined],
+      ['T2', 90_000],
+      ['T3', 91_000],
+    ]);
+    // A new transaction on the same EVSE is a new sighting.
+    state.observeCall(
+      'CS1',
+      'TransactionEvent',
+      { eventType: 'Started', transactionInfo: { transactionId: 'T4' }, evse: { id: 2 } },
+      95_000,
+    );
+    expect(state.sessions('CS1').find((s) => s.evseNumber === 2)?.startSeenAtMs).toBe(95_000);
   });
 
   it('marks a boot once and tracks the station socket', () => {

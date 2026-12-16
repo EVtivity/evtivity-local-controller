@@ -229,6 +229,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         deviceModel.setInternal({ 'lc:zoneConfig': json, 'lc:zoneConfigHash': hash }),
     },
     active: () => deviceModel.hasFunction('LocalLoadBalancing'),
+    linkUp: ownLinkUp,
     call: (stationId, action, payload) => {
       const session = members.session(stationId);
       return session === undefined

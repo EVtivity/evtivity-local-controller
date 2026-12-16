@@ -73,4 +73,12 @@ export class ZoneBudget {
   storedKw(): number | null {
     return this.#record?.kw ?? null;
   }
+
+  /**
+   * When the controller stored the last budget or clear, by its own clock; null without a record.
+   * An unreadable record counts as received at 0 (before every session).
+   */
+  receivedAtMs(): number | null {
+    return this.#record?.receivedAtMs ?? null;
+  }
 }

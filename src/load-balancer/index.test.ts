@@ -198,6 +198,7 @@ function build(): LoadBalancer {
       },
     },
     active: () => active,
+    linkUp: () => true,
     call: (stationId, _action, payload) => {
       store.log.push(`send ${stationId}`);
       sent.push({ stationId, payload });

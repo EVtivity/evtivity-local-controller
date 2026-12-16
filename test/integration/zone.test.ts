@@ -254,6 +254,15 @@ describe('local power sharing through a controller (plan 13, safety spec 10.6)',
     expect([limits1[0], limits2[0]]).toEqual([0, 0]);
     startTx(one.socket, 'TX1');
     startTx(two.socket, 'TX2');
+    // Like the CSMS, the budget for the new sessions follows once their starts were relayed: the
+    // controller holds a session that started after the stored budget for that one (LCD-76).
+    const relayedStart = (id: string): boolean =>
+      stub.connections
+        .slice(firstConnection)
+        .filter((c) => c.identity === id)
+        .some((c) => c.frames.some((f) => f.includes('"TransactionEvent"')));
+    await waitFor(() => relayedStart('CS01') && relayedStart('CS02'), 'the relayed starts', 15_000);
+    expect(await csmsCall('SetChargingProfile', budget(20))).toEqual({ status: 'Accepted' });
     await waitFor(
       () => (limits1.at(-1) ?? 0) > 0 && (limits2.at(-1) ?? 0) > 0,
       'both shares',

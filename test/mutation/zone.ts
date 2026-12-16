@@ -12,6 +12,7 @@
 import { runMutations, type Mutation } from './runner.js';
 
 const CYCLE = ['src/load-balancer/index.test.ts', 'test/property/zone-cycle.test.ts'];
+const START = ['src/load-balancer/zone-session-start-pause.test.ts'];
 
 const MUTATIONS: Mutation[] = [
   {
@@ -139,6 +140,69 @@ const MUTATIONS: Mutation[] = [
     from: 'return kw == null ? rootKw : Math.min(kw, rootKw);',
     to: 'return kw == null ? rootKw : kw;',
     tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'Z20 a new session never waits for its budget (LCD-76)',
+    file: 'src/load-balancer/index.ts',
+    from: '      awaitsBudget(s, budgetAtMs, linkUp, nowMs),',
+    to: '      false,',
+    tests: START,
+  },
+  {
+    name: 'Z21 no 30 s cap on the wait (LCD-76)',
+    file: 'src/load-balancer/zone-tree.ts',
+    from: '  if (nowMs - seen >= SESSION_BUDGET_WAIT_MS) return false;\n',
+    to: '',
+    tests: START,
+  },
+  {
+    name: 'Z22 a budget after the start does not end the wait (LCD-76)',
+    file: 'src/load-balancer/zone-tree.ts',
+    from: '  return budgetReceivedAtMs != null && budgetReceivedAtMs <= seen;',
+    to: '  return budgetReceivedAtMs != null;',
+    tests: START,
+  },
+  {
+    name: 'Z23 waits while the CSMS link is down (LCD-76)',
+    file: 'src/load-balancer/zone-tree.ts',
+    from: '  if (!linkUp || seen === undefined) return false;',
+    to: '  if (seen === undefined) return false;',
+    tests: START,
+  },
+  {
+    name: 'Z24 a session first seen mid-way waits (LCD-76)',
+    file: 'src/zone/state.ts',
+    from: "          ...(payload['eventType'] === 'Started' ? { startSeenAtMs: nowMs } : {}),",
+    to: '          startSeenAtMs: nowMs,',
+    tests: [...START, 'src/zone/state.test.ts'],
+  },
+  {
+    name: 'Z25 the start sighting by the station clock (LCD-76)',
+    file: 'src/zone/state.ts',
+    from: "          ...(payload['eventType'] === 'Started' ? { startSeenAtMs: nowMs } : {}),",
+    to: "          ...(payload['eventType'] === 'Started' ? { startSeenAtMs: Number.isFinite(ts) ? ts : nowMs } : {}),",
+    tests: [...START, 'src/zone/state.test.ts'],
+  },
+  {
+    name: 'Z26 a later event moves the start sighting (LCD-76)',
+    file: 'src/zone/state.ts',
+    from: '    const startSeenAtMs = same ? known.startSeenAtMs : session.startSeenAtMs;',
+    to: '    const startSeenAtMs = session.startSeenAtMs;',
+    tests: ['src/zone/state.test.ts'],
+  },
+  {
+    name: 'Z27 a waiting session takes a share (LCD-76)',
+    file: 'src/load-balancer/zone-tree.ts',
+    from: '  const live = state.sessions(station.stationId).filter((s) => !waiting(s));',
+    to: '  const live = state.sessions(station.stationId);',
+    tests: START,
+  },
+  {
+    name: 'Z28 the budget receipt time is never read (LCD-76)',
+    file: 'src/load-balancer/zone-budget.ts',
+    from: '    return this.#record?.receivedAtMs ?? null;',
+    to: '    return null;',
+    tests: START,
   },
 ];
 

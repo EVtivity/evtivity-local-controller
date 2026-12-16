@@ -157,6 +157,7 @@ async function runOnce(seed: number): Promise<void> {
       state,
       config: { read: () => JSON.stringify(ZONE), write: () => Promise.resolve() },
       active: () => true,
+      linkUp: () => true,
       call: (stationId, _action, payload) => {
         if (!state.isOnline(stationId)) return Promise.reject(new Error('not connected'));
         const kw =

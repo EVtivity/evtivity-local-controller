@@ -36,7 +36,7 @@ import { sendStationLimit, type CallMember, type LimitReply } from '../zone/limi
 import type { ZoneState } from '../zone/state.js';
 import { ZoneBudget, type BudgetStore } from './zone-budget.js';
 import { ZoneRecords, type ZoneRecordStore } from './zone-records.js';
-import { liveZoneTree, rootKw } from './zone-tree.js';
+import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
 
 /**
  * The zone cycle (plan 7.3, 10.6): builds the zone tree from the configuration and the live
@@ -87,6 +87,8 @@ export interface LoadBalancerOptions {
   };
   /** True while `LocalLoadBalancing` is an active function. */
   active(): boolean;
+  /** True while the controller's own CSMS connection is open (a new budget can arrive). */
+  linkUp(): boolean;
   call: CallMember;
   protocolOf(stationId: string): string | null | undefined;
   scheduler: Scheduler;
@@ -240,7 +242,13 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
         return id == null ? [] : [id];
       }),
     );
-    const tree = liveZoneTree(zone.root, o.state, zoneKw(), reserveIds, nowMs);
+    // LCD-76: a session that started after the stored budget waits (up to 30 s) for the CSMS
+    // budget that knows it, so the 0 budget of an idle zone does not pause it for the R3 hold.
+    const budgetAtMs = budget.receivedAtMs();
+    const linkUp = o.linkUp();
+    const tree = liveZoneTree(zone.root, o.state, zoneKw(), reserveIds, nowMs, (s) =>
+      awaitsBudget(s, budgetAtMs, linkUp, nowMs),
+    );
     const allocation = await allocateZone({
       strategy: zone.strategy,
       hierarchy: tree,

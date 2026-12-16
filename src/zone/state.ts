@@ -6,6 +6,13 @@ export interface ZoneSession {
   transactionId: string;
   evseNumber: number;
   startedAtMs: number;
+  /**
+   * When the controller first saw this session start (TransactionEvent `Started`, 1.6
+   * StartTransaction), by the controller's own clock, never the station's. Absent for a session
+   * first seen mid-way (after a controller restart): it started earlier, so it never waits for a
+   * budget (`awaitsBudget`, LCD-76).
+   */
+  startSeenAtMs?: number;
 }
 
 /** The latest power reading of a member EVSE. */
@@ -167,11 +174,16 @@ export class ZoneState {
   #start(stationId: string, session: ZoneSession): void {
     const map = this.#sessions.get(stationId) ?? new Map<number, ZoneSession>();
     const known = map.get(session.evseNumber);
-    map.set(session.evseNumber, {
-      ...session,
-      startedAtMs:
-        known?.transactionId === session.transactionId ? known.startedAtMs : session.startedAtMs,
-    });
+    const same = known?.transactionId === session.transactionId;
+    // The first sighting of a session keeps its start time and whether it was seen starting.
+    const next: ZoneSession = {
+      transactionId: session.transactionId,
+      evseNumber: session.evseNumber,
+      startedAtMs: same ? known.startedAtMs : session.startedAtMs,
+    };
+    const startSeenAtMs = same ? known.startSeenAtMs : session.startSeenAtMs;
+    if (startSeenAtMs !== undefined) next.startSeenAtMs = startSeenAtMs;
+    map.set(session.evseNumber, next);
     this.#sessions.set(stationId, map);
     if (known?.transactionId !== session.transactionId) this.#onEvent(stationId, 'session');
   }
@@ -219,6 +231,7 @@ export class ZoneState {
           transactionId,
           evseNumber,
           startedAtMs: Number.isFinite(ts) ? Math.min(ts, nowMs) : nowMs,
+          ...(payload['eventType'] === 'Started' ? { startSeenAtMs: nowMs } : {}),
         });
         this.#reading(stationId, evseNumber, payload['meterValue'], nowMs);
         return;
@@ -239,6 +252,7 @@ export class ZoneState {
           transactionId: `pending:${String(connector)}`,
           evseNumber: connector,
           startedAtMs: nowMs,
+          startSeenAtMs: nowMs,
         });
         return;
       }
