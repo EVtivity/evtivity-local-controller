@@ -8,7 +8,7 @@ import type { SpoolStatus, UpdateSpool } from './spool.js';
 
 /**
  * The image repository the LC accepts updates from (F4, F5); the bootstrap may name a mirror.
- * Images are not signed (docs/decisions.md LCD-74): the pinned repository and the digest are the
+ * Images are not signed (LCD-74): the pinned repository and the digest are the
  * protection (U1), checked here and again by the updater.
  */
 export const DEFAULT_IMAGE_REPOSITORY = 'ghcr.io/evtivity/evtivity-local-controller';

@@ -8,7 +8,7 @@
 #
 # A host service outside the LC container (F2): only it drives Docker or Podman. The LC and this
 # service share one spool folder, which holds only the LC's input and this service's output
-# (docs/decisions.md LCD-62, LCD-67):
+# (LCD-62, LCD-67):
 #   request.json   written by the LC: { requestId, location, retries?, retryInterval? }
 #   install.json   written by the LC once no member charges or the operator forced it (U2)
 #   status.jsonl   written here, one FirmwareStatus per line; the running LC forwards them
@@ -16,7 +16,7 @@
 # - Its own progress, the verified image and the rollback image live in $LC_STATE_DIR, which the
 #   LC container never mounts (U6). Nothing in the spool can claim a phase or name an image.
 # - The location must name the pinned repository by digest, and the pulled image must carry
-#   exactly that digest (U1, docs/decisions.md LCD-74: images are not signed). The install writes
+#   exactly that digest (U1, LCD-74: images are not signed). The install writes
 #   the image saved at verification, never the request again, and every image written (install or rollback) is checked to be a digest reference of
 #   the pinned repository first.
 # - A spool path that is a symlink is refused (exit 1), temporary files are made with mktemp in

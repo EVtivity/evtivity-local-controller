@@ -1,4 +1,4 @@
-# Release workflow (plan 19.2, 19.3, F26, F27; docs/decisions.md LCD-73). Runs only on a pushed
+# Release workflow (plan 19.2, 19.3, F26, F27; LCD-73). Runs only on a pushed
 # v* tag, which scripts/release.sh pushes. The tag is the tag of the CSMS release the LC ships
 # with, in the CSMS grammar (scripts/release-version.sh), and the shared packages must be the
 # ones that CSMS release published (LCD-01).
@@ -6,12 +6,12 @@
 # Builds each platform natively on its own runner (arm64 on an arm64 runner, no QEMU), as the
 # CSMS release workflow does, joins both digests into one multi-arch index under the numbered tag
 # and its floating aliases, and creates the GitHub release with the notes and the SPDX SBOM. No
-# stored secrets (F29). Images are not signed (docs/decisions.md LCD-74): the controller and its
+# stored secrets (F29). Images are not signed (LCD-74): the controller and its
 # updater accept only the pinned repository by digest.
 #
 # GitHub creates the image and cache packages on ghcr.io private, with the access permissions of
 # the repository the source label names (not its visibility). Pulls need a token with
-# read:packages until the image package is set to public when the repository turns public (D1).
+# read:packages until a maintainer sets the image package to public.
 name: Release
 
 on:
