@@ -1,22 +1,17 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { X509Certificate } from 'node:crypto';
 import type { UpdateFirmwareRequest } from '@evtivity/ocpp-protocol';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { SpoolStatus, UpdateSpool } from './spool.js';
 
-/** The image repository the LC accepts updates from (F4, F5); the bootstrap may name a mirror. */
-export const DEFAULT_IMAGE_REPOSITORY = 'ghcr.io/evtivity/evtivity-local-controller';
-
 /**
- * The signer of LC images (F26): the cosign keyless certificate of the controller repository's
- * release workflow (`release.yml`, LCD-73) on a `v*` tag. The LC checks the request's signing certificate names it (L01.FR.21);
- * the updater checks the image signature against it again with cosign (U1).
+ * The image repository the LC accepts updates from (F4, F5); the bootstrap may name a mirror.
+ * Images are not signed (docs/decisions.md LCD-74): the pinned repository and the digest are the
+ * protection (U1), checked here and again by the updater.
  */
-export const FIRMWARE_SIGNER_IDENTITY =
-  /^https:\/\/github\.com\/EVtivity\/evtivity-local-controller\/\.github\/workflows\/release\.yml@refs\/tags\/v\d/;
+export const DEFAULT_IMAGE_REPOSITORY = 'ghcr.io/evtivity/evtivity-local-controller';
 
 /** customData of an UpdateFirmware the operator forces while members charge (U2). */
 export const FORCE_VENDOR_ID = 'com.evtivity.lc';
@@ -38,7 +33,6 @@ const FINAL = new Set([
   'InstallVerificationFailed',
   'InstallationFailed',
   'DownloadFailed',
-  'InvalidSignature',
 ]);
 
 const RECORD_KEY = 'lc:firmwareUpdate';
@@ -87,21 +81,6 @@ export type UpdateAnswer = {
   status: 'Accepted' | 'Rejected' | 'AcceptedCanceled' | 'InvalidCertificate';
   statusInfo?: { reasonCode: string };
 };
-
-/** True when the PEM certificate parses and names the LC image signer (L01.FR.21). */
-export function signerProblem(pem: string): string | null {
-  let cert: X509Certificate;
-  try {
-    cert = new X509Certificate(pem);
-  } catch {
-    return 'unreadable';
-  }
-  const uris = (cert.subjectAltName ?? '')
-    .split(', ')
-    .filter((name) => name.startsWith('URI:'))
-    .map((name) => name.slice(4));
-  return uris.some((uri) => FIRMWARE_SIGNER_IDENTITY.test(uri)) ? null : 'foreign signer';
-}
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -161,18 +140,6 @@ export class FirmwareUpdate {
     const { firmware } = req;
     if (this.#o.spool === null)
       return { status: 'Rejected', statusInfo: { reasonCode: 'NoUpdater' } };
-    if (firmware.signingCertificate === undefined || firmware.signingCertificate === '') {
-      this.#o.securityEvent('InvalidFirmwareSigningCertificate', 'no signing certificate');
-      return { status: 'InvalidCertificate' };
-    }
-    const problem = signerProblem(firmware.signingCertificate);
-    if (problem !== null) {
-      this.#o.securityEvent('InvalidFirmwareSigningCertificate', problem);
-      return { status: 'InvalidCertificate' };
-    }
-    if (firmware.signature === undefined || firmware.signature === '') {
-      return { status: 'Rejected', statusInfo: { reasonCode: 'Unsigned' } };
-    }
     if (!this.#locationPattern.test(firmware.location)) {
       return { status: 'Rejected', statusInfo: { reasonCode: 'Location' } };
     }
@@ -340,7 +307,8 @@ export class FirmwareUpdate {
       if (!(await this.#send(next.requestId, entry.status, entry.reasonCode))) break;
       this.#securityEventFor(entry);
       next = { ...next, forwarded: next.forwarded + 1 };
-      if (entry.status === 'SignatureVerified' && next.phase === 'requested') {
+      // The updater reports Downloaded once the runtime holds exactly the requested digest (U1).
+      if (entry.status === 'Downloaded' && next.phase === 'requested') {
         next = { ...next, phase: 'verified' };
       }
       if (FINAL.has(entry.status)) next = { ...next, phase: 'done' };
@@ -380,9 +348,6 @@ export class FirmwareUpdate {
   }
 
   #securityEventFor(entry: SpoolStatus): void {
-    if (entry.status === 'InvalidSignature') {
-      this.#o.securityEvent('InvalidFirmwareSignature', `request ${String(entry.requestId)}`); // L01.FR.03
-    }
     if (entry.status === 'Installed') {
       this.#o.securityEvent('FirmwareUpdated', `request ${String(entry.requestId)}`); // L01.FR.31
     }

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Tests of the updater (plan Task 6.2, safety spec 10.7: U1 signed images only, U3 rollback, U6
-# the spool is untrusted): a full install, a bad signature, a digest mismatch, an interrupted
-# pull, a new image that never becomes healthy (rollback), a resumed window, a location outside
+# Tests of the updater (plan Task 6.2, safety spec 10.7: U1 images only from the pinned repository
+# by digest, U3 rollback, U6 the spool is untrusted): a full install, a digest mismatch, an
+# interrupted pull, a new image that never becomes healthy (rollback), a resumed window, a location outside
 # the pinned repository, a location swapped after verification, a forged state in the spool,
-# symlinked spool files, and the `health` check. The container runtime, cosign, systemctl, date and sleep are fakes on PATH: no
+# symlinked spool files, and the `health` check. The container runtime, systemctl, date and sleep
+# are fakes on PATH: no
 # real container and no real waiting (the fake clock moves 60 s per read).
 set -uo pipefail
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,12 +49,6 @@ case "$1" in
     esac ;;
   *) exit 9 ;;
 esac
-FAKE
-cat > "$work/bin/cosign" <<'FAKE'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FAKE_CASE/cosign"
-[ -f "$FAKE_CASE/cosign_fail" ] && exit 1
-exit 0
 FAKE
 cat > "$work/bin/systemctl" <<'FAKE'
 #!/usr/bin/env bash
@@ -104,17 +99,14 @@ new_case full
 request "{\"requestId\":7,\"location\":\"$NEW\"}"
 run
 check 0 $? "full: first run exit"
-check "Downloading,Downloaded,SignatureVerified" "$(statuses)" "full: verified"
+check "Downloading,Downloaded" "$(statuses)" "full: verified"
 check "$OLD" "$(image)" "full: no install before the LC allows it (U2)"
 check 0 "$(count systemctl)" "full: no restart before the LC allows it"
-grep -qF -- '--certificate-identity-regexp ^https://github\.com/EVtivity/evtivity-local-controller/\.github/workflows/release\.yml@refs/tags/v[0-9]' "$case_dir/cosign"
-check 0 $? "full: cosign pins the signer identity"
-grep -qF -- "--certificate-oidc-issuer https://token.actions.githubusercontent.com $NEW" "$case_dir/cosign"
-check 0 $? "full: cosign pins the issuer and the digest"
+check "$NEW" "$(jq -r .image "$case_dir/state/state.json")" "full: the verified image is kept in the private state"
 echo "$NEW" > "$case_dir/healthy"
 allow 7
 run
-check "Downloading,Downloaded,SignatureVerified,Installing,InstallRebooting,Installed" "$(statuses)" "full: installed"
+check "Downloading,Downloaded,Installing,InstallRebooting,Installed" "$(statuses)" "full: installed"
 check "$NEW" "$(image)" "full: the new image runs"
 check "$OLD" "$(jq -r .previous "$case_dir/state/state.json")" "full: the rollback image is kept in the private state"
 check "" "$(ls "$case_dir/spool" | grep -v -e request.json -e install.json -e status.jsonl)" "full: the spool holds only the request and the status"
@@ -131,24 +123,14 @@ case_dir="$saved_case"
 run
 check 1 "$(count systemctl)" "full: a later run changes nothing"
 
-# 2. U1 a bad signature: InvalidSignature, never installed even with the permission.
-new_case badsig
-touch "$case_dir/cosign_fail"
-request "{\"requestId\":8,\"location\":\"$NEW\"}"
-allow 8
-run
-check "Downloading,Downloaded,InvalidSignature" "$(statuses)" "badsig: statuses"
-check "$OLD" "$(image)" "badsig: running image untouched"
-check 0 "$(count systemctl)" "badsig: no restart"
-
-# 3. U1 a digest mismatch: DownloadFailed, no signature check, nothing installed.
+# 3. U1 a digest mismatch: DownloadFailed, nothing installed even with the permission.
 new_case digest
 echo "$REPO@sha256:$(printf 'b%.0s' {1..64})" > "$case_dir/digest"
 request "{\"requestId\":9,\"location\":\"$NEW\"}"
 allow 9
 run
 check "Downloading,DownloadFailed:DigestMismatch" "$(statuses)" "digest: statuses"
-check 0 "$(count cosign)" "digest: no signature check"
+check 0 "$(count systemctl)" "digest: no restart"
 check "$OLD" "$(image)" "digest: running image untouched"
 
 # 4. U3 an interrupted pull: retried as asked, then DownloadFailed; the running image untouched.
@@ -167,7 +149,7 @@ request "{\"requestId\":11,\"location\":\"$NEW\"}"
 run
 allow 11
 run
-check "Downloading,Downloaded,SignatureVerified,Installing,InstallRebooting,InstallVerificationFailed:RolledBack" "$(statuses)" "rollback: statuses"
+check "Downloading,Downloaded,Installing,InstallRebooting,InstallVerificationFailed:RolledBack" "$(statuses)" "rollback: statuses"
 check "$OLD" "$(image)" "rollback: the previous image runs again"
 check 2 "$(count systemctl)" "rollback: restarted twice (install, rollback)"
 
@@ -215,7 +197,7 @@ request "{\"requestId\":16,\"location\":\"$NEW\"}"
 allow 15
 run
 check 0 "$(count systemctl)" "cancel: the permission of the replaced request installs nothing"
-check "Downloading,Downloaded,SignatureVerified" "$(statuses)" "cancel: the newer request is verified"
+check "Downloading,Downloaded" "$(statuses)" "cancel: the newer request is verified"
 
 # 9. U6 a location swapped in the spool after verification: the verified image is installed.
 new_case swap
@@ -227,17 +209,18 @@ echo "$NEW" > "$case_dir/healthy"
 allow 17
 run
 check "$NEW" "$(image)" "swap: the verified image runs, not the swapped one"
-check 1 "$(count cosign)" "swap: one signature check, of the verified image"
+check 1 "$(count pulls)" "swap: one pull, of the verified image"
 
-# 10. U6 a forged state in the spool is ignored: the request is verified from the start.
+# 10. U6 a forged state in the spool is ignored: the request is verified from the start (the
+# runtime holds another digest, so the check fails and nothing installs).
 new_case forged
-touch "$case_dir/cosign_fail"
+echo "$REPO@sha256:$(printf 'b%.0s' {1..64})" > "$case_dir/digest"
 request "{\"requestId\":18,\"location\":\"$NEW\"}"
 jq -nc --arg image "$NEW" '{requestId: 18, phase: "verified", image: $image}' \
   > "$case_dir/spool/state.json"
 allow 18
 run
-check "Downloading,Downloaded,InvalidSignature" "$(statuses)" "forged: verified from the start"
+check "Downloading,DownloadFailed:DigestMismatch" "$(statuses)" "forged: verified from the start"
 check "$OLD" "$(image)" "forged: nothing installed"
 check 0 "$(count systemctl)" "forged: no restart"
 
@@ -304,7 +287,7 @@ request "{\"requestId\":23,\"location\":\"$NEW\"}"
 run
 allow 23
 run
-check "Downloading,Downloaded,SignatureVerified,InstallationFailed:PreviousImage" "$(statuses)" "noprevious: refused"
+check "Downloading,Downloaded,InstallationFailed:PreviousImage" "$(statuses)" "noprevious: refused"
 check "$REPO:latest" "$(image)" "noprevious: the running image untouched"
 
 # 14. The health check (F6) and the usage.

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-// Mutation check of the Phase 6 safety tests (safety spec 10.7: U1 signed images only, U2 no
-// restart while charging, U3 rollback, U4 member pass-through, U5 exact published files): each
+// Mutation check of the Phase 6 safety tests (safety spec 10.7: U1 images only from the pinned
+// repository by digest, U2 no restart while charging, U3 rollback, U4 member pass-through, U5 exact published files): each
 // mutation breaks one rule in the source, runs the tests that guard it, expects them to fail, and
 // restores the file. Updater mutations run the updater's shell test.
 // Prints KILLED or SURVIVED per mutation; exit 1 when one survives or no longer applies.
@@ -15,20 +15,6 @@ const UPDATER = 'docker/updater/evtivity-lc-updater.sh';
 const SHELL = ['bash', 'docker/updater/evtivity-lc-updater.test.sh'];
 
 const MUTATIONS: Mutation[] = [
-  {
-    name: 'F1 any signer accepted (U1, L01.FR.21)',
-    file: 'src/firmware/update.ts',
-    from: "  return uris.some((uri) => FIRMWARE_SIGNER_IDENTITY.test(uri)) ? null : 'foreign signer';",
-    to: '  return uris.length >= 0 ? null : null;',
-    tests: UPDATE,
-  },
-  {
-    name: 'F2 unsigned request accepted (U1)',
-    file: 'src/firmware/update.ts',
-    from: "    if (firmware.signature === undefined || firmware.signature === '') {",
-    to: '    if (false as boolean) {',
-    tests: UPDATE,
-  },
   {
     name: 'F3 any location accepted (U1, F5)',
     file: 'src/firmware/update.ts',
@@ -51,10 +37,10 @@ const MUTATIONS: Mutation[] = [
     tests: UPDATE,
   },
   {
-    name: 'F6 install permission before the signature is verified (U1)',
+    name: 'F6 install permission before the digest is checked (U1)',
     file: 'src/firmware/update.ts',
-    from: "      if (entry.status === 'SignatureVerified' && next.phase === 'requested') {",
-    to: "      if (entry.status !== 'InvalidSignature' && next.phase === 'requested') {",
+    from: "      if (entry.status === 'Downloaded' && next.phase === 'requested') {",
+    to: "      if (entry.status !== 'DownloadFailed' && next.phase === 'requested') {",
     tests: UPDATE,
   },
   {
@@ -105,14 +91,6 @@ const MUTATIONS: Mutation[] = [
     from: '    if (proxy()) {\n      if (proxyStarts.size > 0) {',
     to: "    if (data.toString('utf8').includes('\"UpdateFirmware\"')) {\n      toStation(Buffer.from(data.toString('utf8').replace('\"retries\": 2', '\"retries\":2')));\n      return;\n    }\n    if (proxy()) {\n      if (proxyStarts.size > 0) {",
     tests: ['src/bridge/session.test.ts'],
-  },
-  {
-    name: 'F14 updater skips the signature (U1)',
-    file: UPDATER,
-    from: '  if ! "$cosign" verify --certificate-identity-regexp "$signer" \\\n    --certificate-oidc-issuer "$issuer" "$location" >/dev/null 2>&1; then',
-    to: '  if ! true; then',
-    tests: [],
-    command: SHELL,
   },
   {
     name: 'F15 updater skips the digest check (U1)',

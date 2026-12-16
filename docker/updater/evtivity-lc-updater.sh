@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# EVtivity Local Controller updater (plan 7.1, D7, F2, F5, F6, F26; safety spec 10.7).
+# EVtivity Local Controller updater (plan 7.1, D7, F2, F5, F6; safety spec 10.7).
 #
 #   evtivity-lc-updater.sh run                 processes the update spool once (the systemd unit)
 #   evtivity-lc-updater.sh health <container>  prints the LC container's health; exit 0 only
@@ -15,9 +15,9 @@
 # The updater is more privileged than the LC, so everything in the spool is untrusted input:
 # - Its own progress, the verified image and the rollback image live in $LC_STATE_DIR, which the
 #   LC container never mounts (U6). Nothing in the spool can claim a phase or name an image.
-# - The location must name the pinned repository by digest and carry a cosign signature of the
-#   pinned signer (U1). The install writes the image saved at verification, never the request
-#   again, and every image written (install or rollback) is checked to be a digest reference of
+# - The location must name the pinned repository by digest, and the pulled image must carry
+#   exactly that digest (U1, docs/decisions.md LCD-74: images are not signed). The install writes
+#   the image saved at verification, never the request again, and every image written (install or rollback) is checked to be a digest reference of
 #   the pinned repository first.
 # - A spool path that is a symlink is refused (exit 1), temporary files are made with mktemp in
 #   private folders, and the status file is replaced by remove and create, never truncated.
@@ -36,11 +36,8 @@ repository="${LC_IMAGE_REPOSITORY:-ghcr.io/evtivity/evtivity-local-controller}"
 image_file="${LC_IMAGE_FILE:-/var/lib/evtivity-lc-updater/image.env}"
 service="${LC_SERVICE:-evtivity-lc.service}"
 container="${LC_CONTAINER:-evtivity-lc}"
-signer="${LC_SIGNER_IDENTITY_REGEXP:-^https://github\.com/EVtivity/evtivity-local-controller/\.github/workflows/release\.yml@refs/tags/v[0-9]}"
-issuer="${LC_SIGNER_ISSUER:-https://token.actions.githubusercontent.com}"
 window="${LC_ROLLBACK_WINDOW_S:-600}"
 poll="${LC_POLL_S:-5}"
-cosign="${LC_COSIGN:-cosign}"
 systemctl="${LC_SYSTEMCTL:-systemctl}"
 
 health() {
@@ -203,13 +200,6 @@ fetch_and_verify() {
     return
   fi
   status "$rid" Downloaded
-  if ! "$cosign" verify --certificate-identity-regexp "$signer" \
-    --certificate-oidc-issuer "$issuer" "$location" >/dev/null 2>&1; then
-    status "$rid" InvalidSignature
-    save_state "$rid" done
-    return
-  fi
-  status "$rid" SignatureVerified
   # The verified reference is kept here; the install never reads the request again (U1).
   save_state "$rid" verified "$location"
 }

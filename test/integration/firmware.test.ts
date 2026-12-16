@@ -8,7 +8,6 @@
 // host updater's steps through a restart, Installed and a rollback (U3). The host updater is
 // played by the test through the spool files.
 
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -32,34 +31,9 @@ let origin: Server;
 let originPort: number;
 let lc: TestController | undefined;
 let firstConnection = 0;
-let signingCertificate: string;
 
 beforeAll(async () => {
   pki = createTestPki();
-  execFileSync(
-    'openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'ec',
-      '-pkeyopt',
-      'ec_paramgen_curve:prime256v1',
-      '-nodes',
-      '-keyout',
-      join(pki.dir, 'signer.key'),
-      '-out',
-      join(pki.dir, 'signer.pem'),
-      '-days',
-      '1',
-      '-subj',
-      '/O=sigstore.dev',
-      '-addext',
-      'subjectAltName=URI:https://github.com/EVtivity/evtivity-local-controller/.github/workflows/release.yml@refs/tags/v0.2.0',
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  signingCertificate = readFileSync(join(pki.dir, 'signer.pem'), 'utf8');
   stub = new CsmsStub({
     pki,
     authorize: (identity, authorization) => {
@@ -240,19 +214,16 @@ describe('firmware through a controller (plan 13, safety spec 10.7)', () => {
       evseId: 1,
       connectorId: 1,
     });
-    // U1: a foreign request is refused before the spool.
+    // U1: a location outside the pinned repository is refused before the spool.
     expect(
-      (
-        await csmsCall('UpdateFirmware', {
-          requestId: 30,
-          firmware: {
-            location: IMAGE,
-            retrieveDateTime: new Date().toISOString(),
-            signature: 'c2ln',
-          },
-        })
-      )['status'],
-    ).toBe('InvalidCertificate');
+      await csmsCall('UpdateFirmware', {
+        requestId: 30,
+        firmware: {
+          location: IMAGE.replace('ghcr.io/evtivity/', 'ghcr.io/evil/'),
+          retrieveDateTime: new Date().toISOString(),
+        },
+      }),
+    ).toEqual({ status: 'Rejected', statusInfo: { reasonCode: 'Location' } });
     expect(existsSync(join(updates, 'request.json'))).toBe(false);
 
     expect(
@@ -261,8 +232,6 @@ describe('firmware through a controller (plan 13, safety spec 10.7)', () => {
         firmware: {
           location: IMAGE,
           retrieveDateTime: new Date().toISOString(),
-          signingCertificate,
-          signature: 'c2ln',
         },
       }),
     ).toEqual({ status: 'Accepted' });
@@ -275,7 +244,6 @@ describe('firmware through a controller (plan 13, safety spec 10.7)', () => {
     };
     line('Downloading');
     line('Downloaded');
-    line('SignatureVerified');
     const firmwareStatuses = (): unknown[] =>
       ownCalls('FirmwareStatusNotification', before).map((p) => p['status']);
     await waitFor(
@@ -317,7 +285,6 @@ describe('firmware through a controller (plan 13, safety spec 10.7)', () => {
     expect(firmwareStatuses()).toEqual([
       'Downloading',
       'Downloaded',
-      'SignatureVerified',
       'InstallScheduled',
       'Installing',
       'InstallRebooting',
@@ -337,8 +304,6 @@ describe('firmware through a controller (plan 13, safety spec 10.7)', () => {
         firmware: {
           location: IMAGE,
           retrieveDateTime: new Date().toISOString(),
-          signingCertificate,
-          signature: 'c2ln',
         },
       }),
     ).toEqual({ status: 'Accepted' });

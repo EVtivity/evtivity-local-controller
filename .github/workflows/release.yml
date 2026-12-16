@@ -5,16 +5,13 @@
 #
 # Builds each platform natively on its own runner (arm64 on an arm64 runner, no QEMU), as the
 # CSMS release workflow does, joins both digests into one multi-arch index under the numbered tag
-# and its floating aliases, signs the index digest with cosign keyless (GitHub OIDC), and creates
-# the GitHub release with the notes, the signature bundle and the SPDX SBOM. No stored secrets
-# (F29).
+# and its floating aliases, and creates the GitHub release with the notes and the SPDX SBOM. No
+# stored secrets (F29). Images are not signed (docs/decisions.md LCD-74): the controller and its
+# updater accept only the pinned repository by digest.
 #
 # GitHub creates the image and cache packages on ghcr.io private, with the access permissions of
 # the repository the source label names (not its visibility). Pulls need a token with
 # read:packages until the image package is set to public when the repository turns public (D1).
-#
-# The updater (docker/updater/evtivity-lc-updater.sh) and the LC (src/firmware/update.ts) pin
-# the signer identity to this file on a v tag (LCD-63). Renaming this file breaks every update.
 name: Release
 
 on:
@@ -204,39 +201,9 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for $IMAGE:$VERSION"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-  sign:
-    name: Sign (cosign keyless)
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-    steps:
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: v3.1.6
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - env:
-          DIGEST: ${{ needs.publish.outputs.digest }}
-          SIGNER: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
-        run: |
-          cosign sign --yes --bundle cosign.bundle.json "$IMAGE@$DIGEST"
-          cosign verify "$IMAGE@$DIGEST" \
-            --certificate-identity "$SIGNER" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cosign-bundle
-          path: cosign.bundle.json
-
   github-release:
     name: GitHub release
-    needs: [prepare, publish, sign]
+    needs: [prepare, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -245,9 +212,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cosign-bundle
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -267,4 +231,4 @@ jobs:
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${flags[@]}" \
-            cosign.bundle.json sbom.spdx.json
+            sbom.spdx.json

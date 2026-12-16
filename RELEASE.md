@@ -20,8 +20,8 @@ A pushed tag runs `.github/workflows/release.yml`:
 - Checks the tag grammar, `package.json`, the shared package pins and the CSMS tag, then the unit tests and checks.
 - Builds `linux/amd64` and `linux/arm64` natively, one runner each, and joins them into one index on `ghcr.io/evtivity/evtivity-local-controller` with SBOM and provenance attestations.
 - Image tags: a beta gets `X.Y.Z-beta.N` and `beta`; a stable gets `X.Y.Z`, `X.Y`, `X`, `latest` and `stable`. The numbered tag never moves.
-- Signs the index digest with cosign keyless. The signer is `release.yml` on a `v` tag; the LC and the updater accept no other (LCD-63), so the workflow file is never renamed.
-- Creates the GitHub release with notes from `scripts/generate-changelog.sh`: a beta compares against the previous tag of any kind and is a prerelease, never Latest; a stable compares against the previous stable tag.
+- Does not sign the image (LCD-74): the controller and its updater install only images from the pinned repository, named by digest, like the other EVtivity repositories.
+- Creates the GitHub release with the SPDX SBOM and notes from `scripts/generate-changelog.sh`: a beta compares against the previous tag of any kind and is a prerelease, never Latest; a stable compares against the previous stable tag.
 
 ## Private repository
 

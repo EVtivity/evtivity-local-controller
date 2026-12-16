@@ -1,12 +1,8 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { UpdateFirmwareRequest } from '@evtivity/ocpp-protocol';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger, settle } from '../testing/fakes.js';
 import type { SpoolRequest, SpoolStatus, UpdateSpool } from './spool.js';
@@ -16,59 +12,10 @@ import {
   FirmwareUpdate,
   INSTALL_DEADLINE_MS,
   UPDATE_TICK_MS,
-  signerProblem,
 } from './update.js';
 
-const SIGNER =
-  'https://github.com/EVtivity/evtivity-local-controller/.github/workflows/release.yml@refs/tags/v0.2.0';
 const DIGEST = 'a'.repeat(64);
 const LOCATION = `${DEFAULT_IMAGE_REPOSITORY}@sha256:${DIGEST}`;
-
-let dir: string;
-let signerCert: string;
-let foreignCert: string;
-let oldWorkflowCert: string;
-
-function makeCert(name: string, uri: string): string {
-  execFileSync(
-    'openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'ec',
-      '-pkeyopt',
-      'ec_paramgen_curve:prime256v1',
-      '-nodes',
-      '-keyout',
-      join(dir, `${name}.key`),
-      '-out',
-      join(dir, `${name}.pem`),
-      '-days',
-      '1',
-      '-subj',
-      '/O=sigstore.dev',
-      '-addext',
-      `subjectAltName=URI:${uri}`,
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  return readFileSync(join(dir, `${name}.pem`), 'utf8');
-}
-
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), 'lc-fw-'));
-  signerCert = makeCert('signer', SIGNER);
-  oldWorkflowCert = makeCert('old', SIGNER.replace('/release.yml@', '/tag.yml@'));
-  foreignCert = makeCert(
-    'foreign',
-    'https://github.com/someone/else/.github/workflows/x.yml@refs/tags/v1',
-  );
-});
-
-afterAll(() => {
-  rmSync(dir, { recursive: true, force: true });
-});
 
 class FakeSpool implements UpdateSpool {
   requests: SpoolRequest[] = [];
@@ -130,8 +77,6 @@ function request(over: Partial<UpdateFirmwareRequest> = {}, firmware = {}): Upda
     firmware: {
       location: LOCATION,
       retrieveDateTime: new Date(scheduler.now()).toISOString(),
-      signingCertificate: signerCert,
-      signature: 'c2lnbmF0dXJl',
       ...firmware,
     },
     ...over,
@@ -166,36 +111,23 @@ beforeEach(() => {
   accepted = true;
 });
 
-describe('U1 signed images only (L01.FR.21, .22)', () => {
-  it('accepts the pinned signer and refuses a foreign or unreadable certificate', () => {
-    expect(signerProblem(signerCert)).toBeNull();
-    expect(signerProblem(foreignCert)).toBe('foreign signer');
-    expect(signerProblem(oldWorkflowCert)).toBe('foreign signer');
-    expect(signerProblem('-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----')).toBe(
-      'unreadable',
-    );
+describe('U1 images only from the pinned repository by digest', () => {
+  it('accepts a request without a signing certificate or signature, and ignores them when present', async () => {
+    const fw = create();
+    expect(await fw.onUpdateFirmware(request())).toEqual({ status: 'Accepted' });
+    expect(
+      await fw.onUpdateFirmware(
+        request({ requestId: 8 }, { signingCertificate: 'not a certificate', signature: '' }),
+      ),
+    ).toEqual({ status: 'AcceptedCanceled' });
+    expect(events).toEqual([]);
   });
 
-  it('a foreign signing certificate answers InvalidCertificate with the security event; nothing reaches the spool', async () => {
-    const fw = create();
-    expect(await fw.onUpdateFirmware(request({}, { signingCertificate: foreignCert }))).toEqual({
-      status: 'InvalidCertificate',
-    });
-    expect(events).toEqual(['InvalidFirmwareSigningCertificate']);
-    await tick(10_000);
-    expect(spool.requests).toEqual([]);
-  });
-
-  it('no signing certificate is InvalidCertificate, no signature Rejected, no updater Rejected', async () => {
-    const fw = create();
-    expect((await fw.onUpdateFirmware(request({}, { signingCertificate: '' }))).status).toBe(
-      'InvalidCertificate',
-    );
-    expect(await fw.onUpdateFirmware(request({}, { signature: '' }))).toEqual({
+  it('without an updater every request is Rejected and nothing reaches the spool', async () => {
+    expect(await create(false).onUpdateFirmware(request())).toEqual({
       status: 'Rejected',
-      statusInfo: { reasonCode: 'Unsigned' },
+      statusInfo: { reasonCode: 'NoUpdater' },
     });
-    expect((await create(false).onUpdateFirmware(request())).status).toBe('Rejected');
     await tick(10_000);
     expect(spool.requests).toEqual([]);
   });
@@ -223,24 +155,24 @@ describe('self update through the spool (plan Task 6.2)', () => {
     expect(await fw.onUpdateFirmware(request())).toEqual({ status: 'Accepted' });
     await tick();
     expect(spool.requests).toEqual([{ requestId: 7, location: LOCATION }]);
-    spool.add(7, 'Downloading', 'Downloaded', 'SignatureVerified');
+    spool.add(7, 'Downloading', 'Downloaded');
     await tick(UPDATE_TICK_MS);
-    expect(statuses()).toEqual(['Downloading', 'Downloaded', 'SignatureVerified']);
+    expect(statuses()).toEqual(['Downloading', 'Downloaded']);
     expect(sent.every((s) => s.payload['requestId'] === 7)).toBe(true);
     expect(spool.installs).toEqual([7]);
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([7]);
-    expect(statuses()).toHaveLength(3);
+    expect(statuses()).toHaveLength(2);
   });
 
-  it('U1 allows no install before the updater reports SignatureVerified', async () => {
+  it('U1 allows no install before the updater reports Downloaded (the digest checked)', async () => {
     const fw = create();
     await fw.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'Downloading', 'Downloaded');
+    spool.add(7, 'Downloading');
     await elapse(UPDATE_TICK_MS * 3);
     expect(spool.installs).toEqual([]);
-    spool.add(7, 'SignatureVerified');
+    spool.add(7, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([7]);
   });
@@ -250,7 +182,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
     charging = ['CS01'];
     await fw.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'Downloading', 'Downloaded', 'SignatureVerified');
+    spool.add(7, 'Downloading', 'Downloaded');
     await tick(UPDATE_TICK_MS);
     await elapse(UPDATE_TICK_MS * 10);
     expect(spool.installs).toEqual([]);
@@ -268,7 +200,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
       request({ customData: { vendorId: 'com.evtivity.lc', installWhileCharging: true } } as never),
     );
     await tick();
-    spool.add(7, 'Downloading', 'Downloaded', 'SignatureVerified');
+    spool.add(7, 'Downloading', 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([7]);
   });
@@ -280,7 +212,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
       request({ customData: { vendorId: 'other', installWhileCharging: true } } as never),
     );
     await tick();
-    spool.add(7, 'SignatureVerified');
+    spool.add(7, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([]);
   });
@@ -302,7 +234,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
     expect(spool.requests).toEqual([]);
     await elapse(60_000);
     expect(spool.requests).toHaveLength(1);
-    spool.add(7, 'SignatureVerified');
+    spool.add(7, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([]);
     expect(statuses()).toContain('InstallScheduled');
@@ -314,7 +246,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
     const first = create();
     await first.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'Downloading', 'Downloaded', 'SignatureVerified');
+    spool.add(7, 'Downloading', 'Downloaded');
     await tick(UPDATE_TICK_MS);
     spool.add(7, 'Installing', 'InstallRebooting');
     first.close();
@@ -326,7 +258,6 @@ describe('self update through the spool (plan Task 6.2)', () => {
     expect(statuses()).toEqual([
       'Downloading',
       'Downloaded',
-      'SignatureVerified',
       'Installing',
       'InstallRebooting',
       'Installed',
@@ -334,14 +265,14 @@ describe('self update through the spool (plan Task 6.2)', () => {
     expect(events).toEqual(['FirmwareUpdated']);
     expect(spool.installs).toEqual([7]);
     await tick(UPDATE_TICK_MS * 5);
-    expect(statuses()).toHaveLength(6);
+    expect(statuses()).toHaveLength(5);
   });
 
   it('a rollback reaches the CSMS as InstallVerificationFailed from the old image', async () => {
     const fw = create();
     await fw.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'SignatureVerified');
+    spool.add(7, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     spool.lines.push({
       requestId: 7,
@@ -357,13 +288,15 @@ describe('self update through the spool (plan Task 6.2)', () => {
     });
   });
 
-  it('InvalidSignature raises InvalidFirmwareSignature (L01.FR.03) and never allows the install', async () => {
+  it('U1 a digest mismatch ends the update and never allows the install', async () => {
     const fw = create();
     await fw.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'Downloading', 'Downloaded', 'InvalidSignature');
+    spool.add(7, 'Downloading');
+    spool.lines.push({ requestId: 7, status: 'DownloadFailed', reasonCode: 'DigestMismatch' });
     await tick(UPDATE_TICK_MS);
-    expect(events).toEqual(['InvalidFirmwareSignature']);
+    await elapse(UPDATE_TICK_MS * 3);
+    expect(statuses()).toEqual(['Downloading', 'DownloadFailed']);
     expect(spool.installs).toEqual([]);
   });
 
@@ -387,7 +320,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
     expect((await fw.onUpdateFirmware(request({ requestId: 8 }))).status).toBe('AcceptedCanceled');
     await tick();
     expect(spool.requests.map((r) => r.requestId)).toEqual([7, 8]);
-    spool.add(8, 'SignatureVerified');
+    spool.add(8, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([8]);
     expect(await fw.onUpdateFirmware(request({ requestId: 9 }))).toEqual({
@@ -400,7 +333,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
     const fw = create();
     await fw.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'SignatureVerified');
+    spool.add(7, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect((await fw.onUpdateFirmware(request({ requestId: 8 }))).status).toBe('Rejected');
     spool.add(7, 'Installed');
@@ -417,7 +350,7 @@ describe('self update through the spool (plan Task 6.2)', () => {
     await tick(UPDATE_TICK_MS);
     await fw.sendLastStatus();
     expect(sent.at(-1)?.payload).toEqual({ status: 'Downloading', requestId: 7 });
-    spool.add(7, 'SignatureVerified');
+    spool.add(7, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     spool.add(7, 'Installed');
     await tick(UPDATE_TICK_MS);
@@ -431,7 +364,7 @@ describe('review fixes of the self update', () => {
     const fw = create();
     await fw.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'SignatureVerified');
+    spool.add(7, 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([7]);
     await tick(INSTALL_DEADLINE_MS - UPDATE_TICK_MS);
@@ -451,7 +384,7 @@ describe('review fixes of the self update', () => {
     const fw = create();
     await fw.onUpdateFirmware(request());
     await tick();
-    spool.add(7, 'Downloading', 'Downloaded', 'SignatureVerified');
+    spool.add(7, 'Downloading', 'Downloaded');
     await tick(UPDATE_TICK_MS);
     expect(spool.installs).toEqual([7]);
     // The host rebooted: the updater wrote a new, shorter file.
@@ -480,7 +413,7 @@ describe('spool lines', () => {
       JSON.stringify({ requestId: 6, status: 'Downloaded' }),
       JSON.stringify({ requestId: 7, status: 'Hacked' }),
       JSON.stringify({ requestId: 7, status: 'Downloaded', reasonCode: 'x'.repeat(40) }),
-      JSON.stringify({ requestId: 7, status: 'SignatureVerified' }),
+      JSON.stringify({ requestId: 7, status: 'Installing' }),
     ].join('\n');
     expect(parseStatusLines(text, 7)).toEqual([
       { requestId: 7, status: 'Downloading' },
