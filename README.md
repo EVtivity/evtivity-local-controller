@@ -131,7 +131,7 @@ npm run test:integration -- test/integration/<file>.test.ts
 npm run test:scripts  # Shell script tests
 ```
 
-The shared packages `@evtivity/ocpp-protocol` and `@evtivity/load-rules` come from the CSMS through GitHub Packages. The `.npmrc` reads a token with `read:packages` from `NODE_AUTH_TOKEN`. Never commit a token. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+The shared packages `@evtivity/ocpp-protocol` and `@evtivity/load-rules` come from the CSMS and are bundled in `vendor/` as tarballs built from the CSMS release. `npm ci` and `docker build -f docker/Dockerfile .` need no token or registry login. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 ## Versioning and Releases
 

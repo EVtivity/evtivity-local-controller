@@ -17,7 +17,7 @@ npm run lint          # ESLint (typescript-eslint on the TypeScript 6 API)
 npm run format:check  # Prettier
 npm test              # Vitest unit tests, source guards and the requirement list check
 npm run test:integration -- test/integration/<file>.test.ts  # one integration file at a time
-npx tsx test/mutation/<offline|zone|firmware>.ts               # mutation checks of the safety tests
+npx tsx test/mutation/<offline|zone|firmware|release>.ts       # mutation checks of the safety tests
 npm run test:load     # store load test, run in the image: docker build --target loadtest
 npm run test:scripts  # shell tests of scripts/ and docker/updater/
 npm run check:node-image  # base image rule
@@ -33,7 +33,7 @@ npm run check:node-image  # base image rule
 - Every `.ts` and `.js` file starts with the BSL 1.1 header (`eslint --fix` adds it):
   `// Copyright (c) 2026 EVtivity. All rights reserved.` and `// SPDX-License-Identifier: BUSL-1.1`.
 - Prettier: single quotes, trailing commas, 100 columns, 2 spaces.
-- Shared code comes from the CSMS as `@evtivity/ocpp-protocol` and `@evtivity/load-rules` on GitHub Packages (`.npmrc`, `NODE_AUTH_TOKEN` with `read:packages`), pinned to exact versions. Never copy CSMS code into this repository.
+- Shared code comes from the CSMS as `@evtivity/ocpp-protocol` and `@evtivity/load-rules`, bundled in `vendor/` as tarballs built from a CSMS release and pinned with `file:vendor/...`. Installs and image builds need no token. `scripts/refresh-vendor.sh <csms-tag>` rebuilds them; never edit `vendor/` by hand, and never copy CSMS code into this repository.
 
 ## Layout
 
@@ -41,7 +41,7 @@ npm run check:node-image  # base image rule
 - `src/<module>/`: `station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`, plus `ocpp16/`, `zone/` (power sharing), `firmware/` (updates, resets, published files) and `lib/` (clock, ids, logger, bootstrap, keys). Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError`.
 - `test/`: integration, load, property and mutation tests, fixtures, source guards and the requirement list check (`test/README.md`).
 - `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host update helper and its systemd units).
-- `scripts/`: release, changelog, base image, commit message and smoke scripts, with their tests (`RELEASE.md`).
+- `scripts/`: release, vendor refresh, changelog, base image, commit message and smoke scripts, with their tests (`RELEASE.md`).
 - `docs/operators/`: the bootstrap file reference, updates and store sizing.
 
 ## Commits

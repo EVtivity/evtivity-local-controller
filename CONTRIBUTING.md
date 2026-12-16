@@ -38,7 +38,7 @@ Open an issue before starting work on:
 - Follow existing patterns in the codebase.
 - Write tests for all changes. Unit tests sit beside the code; integration tests live in `test/integration/`.
 - The controller controls charging power, station access and transaction data. A change to those areas needs tests of its failure cases (lost, late or refused replies, disconnects, restarts) and must fail closed.
-- Never copy CSMS code into this repository. Shared code comes from the `@evtivity/ocpp-protocol` and `@evtivity/load-rules` packages.
+- Never copy CSMS code into this repository. Shared code comes from the `@evtivity/ocpp-protocol` and `@evtivity/load-rules` packages, bundled in `vendor/` as tarballs built from a CSMS release. You need no token to install or build. Do not change `vendor/`; maintainers refresh it with `scripts/refresh-vendor.sh` for each release.
 - Every new `.ts` and `.js` file starts with the BSL 1.1 header. `npx eslint --fix` adds it.
 - Use Conventional Commit subjects. The release notes read them.
 - All tests must pass before a PR will be reviewed.
