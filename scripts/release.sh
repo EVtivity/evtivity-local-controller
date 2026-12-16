@@ -178,4 +178,4 @@ if [ "$PUSH" = false ]; then
 fi
 
 git push -q --atomic origin "HEAD:refs/heads/$PUSH_BRANCH" "refs/tags/$TAG"
-echo "Pushed the release commit to $PUSH_BRANCH and $TAG. The release workflow builds, signs and publishes the image and creates the GitHub release."
+echo "Pushed the release commit to $PUSH_BRANCH and $TAG. The release workflow builds and publishes the image and creates the GitHub release."
