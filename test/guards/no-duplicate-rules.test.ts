@@ -55,11 +55,18 @@ describe('load management rules exist once, in the pinned @evtivity/load-rules',
     expect(inventory.files.size).toBeGreaterThanOrEqual(24);
   });
 
-  it('finds no copy, redefinition or local decision code anywhere in the LC', () => {
-    expect(duplicateFindings({ distDir: DIST, files: lcFiles(), root: ROOT, inventory })).toEqual(
-      [],
-    );
-  });
+  // This case transpiles and parses every code file of the LC (about 1 s on an idle machine),
+  // so the 5 s unit test default trips while other work loads the CPU. The limit fits that work;
+  // the scan itself is unchanged.
+  it(
+    'finds no copy, redefinition or local decision code anywhere in the LC',
+    { timeout: 30_000 },
+    () => {
+      expect(duplicateFindings({ distDir: DIST, files: lcFiles(), root: ROOT, inventory })).toEqual(
+        [],
+      );
+    },
+  );
 
   describe('the guard fails on each kind of copy (mutation checks)', () => {
     it('a renamed package function pasted into load-balancer/', () => {
