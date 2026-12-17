@@ -3,6 +3,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
 import { join } from 'node:path';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryLogger } from '../testing/fakes.js';
@@ -84,6 +85,19 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
   let lcUrl: string;
   let manager: LcCertificate;
 
+  /**
+   * Signs a CSR like the operator, then sets the test clock one second after the leaf's
+   * notBefore. openssl stamps notBefore with the signing time, which can fall in a later
+   * second than the clock set in beforeEach; reading the clock from the leaf keeps every
+   * signed certificate valid at the test's now, so the validity check never decides by chance.
+   */
+  function issue(csr: string, days = 90, name = 'lc'): string {
+    const chain = signCsr(csr, days, name);
+    const leaf = new X509Certificate(chain.slice(0, chain.indexOf(pki.caCert)));
+    now = Date.parse(leaf.validFrom) + 1000;
+    return chain;
+  }
+
   beforeEach(() => {
     store = new MemoryStore();
     calls = [];
@@ -133,7 +147,7 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
 
   it('installs the signed chain, serves it, and renews at two thirds of its life', async () => {
     await manager.maybeRequest();
-    const chain = signCsr(calls[0]?.[1]['csr'] as string);
+    const chain = issue(calls[0]?.[1]['csr'] as string);
     expect(
       await manager.onCertificateSigned({
         certificateChain: chain,
@@ -153,18 +167,18 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
   it('refuses a chain for another key, another name, without the customData or without a request', async () => {
     expect(
       await manager.onCertificateSigned({
-        certificateChain: signCsr(foreignCsr(DNS), 90, 'none'),
+        certificateChain: issue(foreignCsr(DNS), 90, 'none'),
         customData: LC_CERTIFICATE_CUSTOM_DATA,
       }),
     ).toMatchObject({ status: 'Rejected', reason: 'no open request' });
     await manager.maybeRequest();
     expect(
       await manager.onCertificateSigned({
-        certificateChain: signCsr(foreignCsr(DNS), 90, 'foreign'),
+        certificateChain: issue(foreignCsr(DNS), 90, 'foreign'),
         customData: LC_CERTIFICATE_CUSTOM_DATA,
       }),
     ).toMatchObject({ status: 'Rejected', reason: 'key mismatch' });
-    const own = signCsr(calls[0]?.[1]['csr'] as string);
+    const own = issue(calls[0]?.[1]['csr'] as string);
     expect(
       await manager.onCertificateSigned({
         certificateChain: own,
@@ -185,7 +199,7 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
   it('L13 refuses a chain whose signatures do not verify or whose leaf is not for serverAuth', async () => {
     await manager.maybeRequest();
     const csr = calls[0]?.[1]['csr'] as string;
-    const own = signCsr(csr);
+    const own = issue(csr);
     const leaf = own.slice(0, own.indexOf(pki.caCert));
     // The leaf followed by a CA that did not issue it (a CSMS misconfiguration).
     const otherCa = execFileSync(
@@ -232,13 +246,13 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
     // The certificate for the replaced request no longer installs; the new one does.
     expect(
       await manager.onCertificateSigned({
-        certificateChain: signCsr(calls[0]?.[1]['csr'] as string),
+        certificateChain: issue(calls[0]?.[1]['csr'] as string),
         customData: LC_CERTIFICATE_CUSTOM_DATA,
       }),
     ).toMatchObject({ status: 'Rejected', reason: 'key mismatch' });
     expect(
       await manager.onCertificateSigned({
-        certificateChain: signCsr(calls[1]?.[1]['csr'] as string),
+        certificateChain: issue(calls[1]?.[1]['csr'] as string),
         customData: LC_CERTIFICATE_CUSTOM_DATA,
       }),
     ).toEqual({ status: 'Accepted' });
