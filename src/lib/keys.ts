@@ -19,7 +19,8 @@ export const STORE_KEY_SALT = 'evtivity-lc-store-key-v1';
 /** What the key store hands the controller: keys stay encrypted PEM with their passphrase. */
 export interface LoadedKeys {
   storeKey: Buffer;
-  csmsCa: string;
+  /** The CSMS root CA of the bootstrap file; Universal mode may store it from the admin page. */
+  csmsCa?: string;
   /**
    * `clientCa` is the station client CA of the bootstrap file. Without one the station port asks
    * for no client certificate: members sign in with a password (L12). The CSMS root CA is never
@@ -99,7 +100,10 @@ export async function loadKeys(bootstrap: Bootstrap): Promise<LoadedKeys> {
     'store key file',
   );
   const storeKey = deriveStoreKey(storeKeyObject, bootstrap.identity);
-  const csmsCa = await readText(bootstrap.csmsRootCaFile, 'CSMS root CA');
+  const csmsCa =
+    bootstrap.csmsRootCaFile === undefined
+      ? undefined
+      : await readText(bootstrap.csmsRootCaFile, 'CSMS root CA');
   const stationKey = await readText(bootstrap.stationTls.keyFile, 'station TLS key');
   openEncryptedKey(stationKey, passphrase, 'station TLS key file');
   const stationTls = {
@@ -110,13 +114,12 @@ export async function loadKeys(bootstrap: Bootstrap): Promise<LoadedKeys> {
       ? {}
       : { clientCa: await readText(bootstrap.stationTls.clientCaFile, 'station client CA') }),
   };
-  if (bootstrap.security.profile !== 3) return { storeKey, csmsCa, stationTls };
+  const base = { storeKey, ...(csmsCa === undefined ? {} : { csmsCa }), stationTls };
+  if (bootstrap.security?.profile !== 3) return base;
   const clientKey = await readText(bootstrap.security.clientKeyFile, 'LC client key');
   openEncryptedKey(clientKey, passphrase, 'LC client key file');
   return {
-    storeKey,
-    csmsCa,
-    stationTls,
+    ...base,
     lcClient: {
       cert: await readText(bootstrap.security.clientCertificateFile, 'LC client certificate'),
       key: clientKey,

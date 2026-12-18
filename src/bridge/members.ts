@@ -69,6 +69,8 @@ export interface MemberConnectionsOptions {
   cutOff?: CutOffProcedure;
   /** Reconnect jitter; Math.random by default. */
   random?: () => number;
+  /** A member's CSMS socket opened (true) or closed (false): the CSMS reachability signal. */
+  onCsmsSocket?: (stationId: string, open: boolean) => void;
 }
 
 /** What member admission tells the credentials cache (LC.051, LC.052, LC.055). */
@@ -164,6 +166,13 @@ export class MemberConnections implements MemberLinkGate {
     for (const live of [...this.#live.values()]) {
       if (live.csms === undefined) this.#end(live, CSMS_GONE_CLOSE, reason);
     }
+  }
+
+  /** How many members have their CSMS socket open now. */
+  csmsSocketsOpen(): number {
+    let n = 0;
+    for (const live of this.#live.values()) if (!live.ended && live.csms !== undefined) n++;
+    return n;
   }
 
   /** The CSMS link is back (the own connection opened): reopen every lost CSMS socket now. */
@@ -502,7 +511,10 @@ export class MemberConnections implements MemberLinkGate {
     };
     this.#live.set(stationId, live);
     if (pair.csms === undefined) this.#scheduleReopen(live);
-    else this.#watchCsms(live, pair.csms);
+    else {
+      this.#watchCsms(live, pair.csms);
+      this.#o.onCsmsSocket?.(stationId, true);
+    }
     // LC.022: the station gone closes its CSMS socket.
     station.once('close', () => {
       this.#end(live, 1000, 'station connection closed');
@@ -521,8 +533,10 @@ export class MemberConnections implements MemberLinkGate {
     live.session.stop();
     this.#o.cutOff?.forget(live.pair.stationId);
     closeSocket(live.pair.station, this.#o.scheduler, stationCode, reason);
+    const hadCsms = live.csms !== undefined;
     if (live.csms !== undefined) closeSocket(live.csms, this.#o.scheduler, 1000, reason);
     live.csms = undefined;
+    if (hadCsms) this.#o.onCsmsSocket?.(live.pair.stationId, false);
     if (this.#live.get(live.pair.stationId) === live) {
       this.#live.delete(live.pair.stationId);
       if (this.#o.states.get(live.pair.stationId) !== 'closed') {
@@ -543,6 +557,7 @@ export class MemberConnections implements MemberLinkGate {
   #csmsGone(live: Live, socket: WebSocket): void {
     if (live.ended || live.csms !== socket) return;
     live.csms = undefined;
+    this.#o.onCsmsSocket?.(live.pair.stationId, false);
     const { stationId, protocol, station } = live.pair;
     const offline = this.#o.offline;
     if (offline === undefined || offline.proxy()) {
@@ -640,6 +655,7 @@ export class MemberConnections implements MemberLinkGate {
       });
     }
     live.csms = socket;
+    this.#o.onCsmsSocket?.(stationId, true);
     this.#watchCsms(live, socket);
     this.#o.states.move(stationId, 'bridged');
     this.#o.logger.info({ stationId }, 'member CSMS socket reopened; delivering what is owed');

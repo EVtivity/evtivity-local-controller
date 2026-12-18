@@ -6,6 +6,8 @@ import type { AddressInfo } from 'node:net';
 
 /** What the health endpoint reports. */
 export interface HealthState {
+  /** The controller mode: Universal mode has no own connection to wait for. */
+  mode: 'universal' | 'evtivity';
   /** The own BootNotification state (`accepted` once the CSMS accepted the LC). */
   ownBoot: string;
   /** True while the station TLS port accepts connections. */
@@ -16,9 +18,12 @@ export interface HealthState {
 export const HEALTH_HOST = '127.0.0.1';
 export const DEFAULT_HEALTH_PORT = 8081;
 
-/** Healthy: the CSMS accepted the LC's boot and the station side listens (F6 rollback check). */
+/**
+ * Healthy (F6 rollback check): the station side listens and, in EVtivity mode, the CSMS accepted
+ * the LC's boot. Universal mode has no own connection (plan 4.3), so the station side decides.
+ */
 export function isHealthy(state: HealthState): boolean {
-  return state.ownBoot === 'accepted' && state.stationServer;
+  return state.stationServer && (state.mode === 'universal' || state.ownBoot === 'accepted');
 }
 
 /**

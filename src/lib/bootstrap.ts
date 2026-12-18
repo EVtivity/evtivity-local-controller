@@ -48,58 +48,114 @@ const keyStore = z.discriminatedUnion('provider', [
 
 /**
  * The bootstrap file (plan 7.1, D8): everything the LC needs before its first CSMS
- * connection. Everything else arrives over OCPP. There is no `ws://` switch and no way to
- * start without the CSMS root CA.
+ * connection. In EVtivity mode everything else arrives over OCPP; in Universal mode the admin
+ * page sets the rest. There is no `ws://` switch, and a CSMS URL never goes without its root CA.
  */
-export const bootstrapSchema = z.strictObject({
-  identity: z.string().regex(IDENTITY, 'must be 1 to 128 OCPP identifierString characters'),
-  csmsUrl: wssUrl,
-  csmsRootCaFile: z.string().min(1),
-  security: securityProfile,
-  stationListen: z.strictObject({
-    host: z.string().min(1),
-    port: z.int().min(1).max(65535),
-    /** URL path stations connect under, without their identity. */
-    path: z
-      .string()
-      .regex(/^\/[A-Za-z0-9._~/-]*$/, 'must be a URL path')
-      .default('/ocpp'),
-    /** The station-facing URL (`OcppLcUrl` default, LC.019); default wss://<host>:<port><path>. */
-    publicUrl: wssUrl.optional(),
-  }),
-  /**
-   * The station-side server certificate and key until the CSMS signs an LCCertificate (Phase 3,
-   * LCD-13), and the CA of station client certificates (profile 3, LC.081;
-   * default the CSMS root CA).
-   */
-  stationTls: z.strictObject({
-    certificateFile: z.string().min(1),
-    keyFile: z.string().min(1),
-    clientCaFile: z.string().min(1).optional(),
-  }),
-  /** The SQLite store on the persistent volume. */
-  storeFile: z.string().min(1).default('/data/lc.db'),
-  keys: keyStore,
-  /** Port of the loopback-only health endpoint (`GET /healthz`, plan Task 2.8). */
-  healthPort: z.int().min(1).max(65535).default(8081),
-  /**
-   * Published firmware files (L03, plan Task 6.1); default `firmware` next to the store file.
-   */
-  firmwareDir: z.string().min(1).optional(),
-  /**
-   * The LC's own updates (plan Task 6.2, F2): the spool folder shared with the host updater and
-   * the image repository updates must name (F5). Without it every UpdateFirmware is Rejected.
-   */
-  updates: z
-    .strictObject({
-      spoolDir: z.string().min(1),
-      imageRepository: z
-        .string()
-        .regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)+$/, 'must be an image repository')
-        .default('ghcr.io/evtivity/evtivity-local-controller'),
-    })
-    .optional(),
+/**
+ * The admin page listener (Universal mode plan 5.4): HTTPS only, on all interfaces by default so
+ * any browser on the site network opens it (owner decision 2026-12-18); `host` narrows it to one
+ * interface. Until an admin account exists, the page shows only the first-run form, which needs
+ * the first-run code from `firstRunCodeFile` on the host.
+ */
+const adminListen = z.strictObject({
+  enabled: z.boolean().default(true),
+  host: z.string().min(1).default('0.0.0.0'),
+  port: z.int().min(1).max(65535).default(9443),
+  /** Its own certificate and key; the station-facing server certificate by default. */
+  certificateFile: z.string().min(1).optional(),
+  keyFile: z.string().min(1).optional(),
+  /** Default `admin-first-run-code` next to the store file. */
+  firstRunCodeFile: z.string().min(1).optional(),
 });
+
+export const bootstrapSchema = z
+  .strictObject({
+    identity: z.string().regex(IDENTITY, 'must be 1 to 128 OCPP identifierString characters'),
+    /**
+     * The controller mode (Universal mode plan 4.1). Present, it fixes the mode; absent, the mode
+     * stored by the admin page decides (Universal mode on a new store).
+     */
+    mode: z.enum(['universal', 'evtivity']).optional(),
+    /** The CSMS. EVtivity mode needs it here; Universal mode may take it from the admin page. */
+    csmsUrl: wssUrl.optional(),
+    csmsRootCaFile: z.string().min(1).optional(),
+    /** The controller's own credentials: EVtivity mode only (the own connection, section 4.3). */
+    security: securityProfile.optional(),
+    admin: adminListen.optional(),
+    stationListen: z.strictObject({
+      host: z.string().min(1),
+      port: z.int().min(1).max(65535),
+      /** URL path stations connect under, without their identity. */
+      path: z
+        .string()
+        .regex(/^\/[A-Za-z0-9._~/-]*$/, 'must be a URL path')
+        .default('/ocpp'),
+      /** The station-facing URL (`OcppLcUrl` default, LC.019); default wss://<host>:<port><path>. */
+      publicUrl: wssUrl.optional(),
+    }),
+    /**
+     * The station-side server certificate and key until the CSMS signs an LCCertificate (Phase 3,
+     * LCD-13), and the CA of station client certificates (profile 3, LC.081;
+     * default the CSMS root CA).
+     */
+    stationTls: z.strictObject({
+      certificateFile: z.string().min(1),
+      keyFile: z.string().min(1),
+      clientCaFile: z.string().min(1).optional(),
+    }),
+    /** The SQLite store on the persistent volume. */
+    storeFile: z.string().min(1).default('/data/lc.db'),
+    keys: keyStore,
+    /** Port of the loopback-only health endpoint (`GET /healthz`, plan Task 2.8). */
+    healthPort: z.int().min(1).max(65535).default(8081),
+    /**
+     * Published firmware files (L03, plan Task 6.1); default `firmware` next to the store file.
+     */
+    firmwareDir: z.string().min(1).optional(),
+    /**
+     * The LC's own updates (plan Task 6.2, F2): the spool folder shared with the host updater and
+     * the image repository updates must name (F5). Without it every UpdateFirmware is Rejected.
+     */
+    updates: z
+      .strictObject({
+        spoolDir: z.string().min(1),
+        imageRepository: z
+          .string()
+          .regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)+$/, 'must be an image repository')
+          .default('ghcr.io/evtivity/evtivity-local-controller'),
+      })
+      .optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.mode === 'evtivity') {
+      for (const key of ['csmsUrl', 'csmsRootCaFile', 'security'] as const) {
+        if (value[key] === undefined) {
+          ctx.addIssue({ code: 'custom', path: [key], message: 'EVtivity mode needs it' });
+        }
+      }
+    }
+    if (value.csmsUrl !== undefined && value.csmsRootCaFile === undefined) {
+      ctx.addIssue({ code: 'custom', path: ['csmsRootCaFile'], message: 'needed with csmsUrl' });
+    }
+    const admin = value.admin;
+    if (admin?.enabled !== false) {
+      const port = admin?.port ?? 9443;
+      if (port === value.stationListen.port || port === value.healthPort) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['admin', 'port'],
+          message: 'must differ from the station port and the health port',
+        });
+      }
+      if ((admin?.certificateFile === undefined) !== (admin?.keyFile === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['admin'],
+          message: 'certificateFile and keyFile go together',
+        });
+      }
+    }
+  });
 
 export type Bootstrap = z.infer<typeof bootstrapSchema>;
 
@@ -147,15 +203,37 @@ export async function loadBootstrap(path: string): Promise<Bootstrap> {
   const toAbsolute = (file: string): string => (isAbsolute(file) ? file : resolve(base, file));
   const bootstrap: Bootstrap = {
     ...parsed.data,
-    csmsRootCaFile: toAbsolute(parsed.data.csmsRootCaFile),
-    security:
-      parsed.data.security.profile === 3
-        ? {
-            profile: 3,
-            clientCertificateFile: toAbsolute(parsed.data.security.clientCertificateFile),
-            clientKeyFile: toAbsolute(parsed.data.security.clientKeyFile),
-          }
-        : parsed.data.security,
+    ...(parsed.data.csmsRootCaFile === undefined
+      ? {}
+      : { csmsRootCaFile: toAbsolute(parsed.data.csmsRootCaFile) }),
+    ...(parsed.data.security === undefined
+      ? {}
+      : {
+          security:
+            parsed.data.security.profile === 3
+              ? {
+                  profile: 3 as const,
+                  clientCertificateFile: toAbsolute(parsed.data.security.clientCertificateFile),
+                  clientKeyFile: toAbsolute(parsed.data.security.clientKeyFile),
+                }
+              : parsed.data.security,
+        }),
+    ...(parsed.data.admin === undefined
+      ? {}
+      : {
+          admin: {
+            ...parsed.data.admin,
+            ...(parsed.data.admin.certificateFile === undefined
+              ? {}
+              : { certificateFile: toAbsolute(parsed.data.admin.certificateFile) }),
+            ...(parsed.data.admin.keyFile === undefined
+              ? {}
+              : { keyFile: toAbsolute(parsed.data.admin.keyFile) }),
+            ...(parsed.data.admin.firstRunCodeFile === undefined
+              ? {}
+              : { firstRunCodeFile: toAbsolute(parsed.data.admin.firstRunCodeFile) }),
+          },
+        }),
     stationTls: {
       certificateFile: toAbsolute(parsed.data.stationTls.certificateFile),
       keyFile: toAbsolute(parsed.data.stationTls.keyFile),
@@ -184,7 +262,9 @@ export async function loadBootstrap(path: string): Promise<Bootstrap> {
           }
         : { ...parsed.data.keys, pinFile: toAbsolute(parsed.data.keys.pinFile) },
   };
-  await requireNonEmptyFile(bootstrap.csmsRootCaFile, 'CSMS root CA');
+  if (bootstrap.csmsRootCaFile !== undefined) {
+    await requireNonEmptyFile(bootstrap.csmsRootCaFile, 'CSMS root CA');
+  }
   return bootstrap;
 }
 

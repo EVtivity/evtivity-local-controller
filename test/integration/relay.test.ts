@@ -593,6 +593,7 @@ describe('the health endpoint of a running controller (Task 2.8)', () => {
     );
     expect(await (await fetch(url)).json()).toEqual({
       healthy: true,
+      mode: 'evtivity',
       ownBoot: 'accepted',
       stationServer: true,
     });

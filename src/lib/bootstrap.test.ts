@@ -39,6 +39,78 @@ async function write(content: unknown): Promise<string> {
 }
 
 describe('loadBootstrap', () => {
+  describe('per mode (Universal mode plan, Task 2)', () => {
+    const universal = {
+      identity: 'LC01',
+      mode: 'universal',
+      stationListen: { host: '0.0.0.0', port: 8443 },
+      stationTls: { certificateFile: 'lc-server.crt', keyFile: 'lc-server.p8' },
+      keys: valid.keys,
+    };
+
+    it('loads a Universal mode file without a CSMS or own credentials, the admin page on 9443', async () => {
+      const bootstrap = await loadBootstrap(await write(universal));
+      expect(bootstrap.mode).toBe('universal');
+      expect(bootstrap.csmsUrl).toBeUndefined();
+      expect(bootstrap.security).toBeUndefined();
+      expect(bootstrap.admin).toBeUndefined();
+      const withAdmin = await loadBootstrap(
+        await write({
+          ...universal,
+          admin: { firstRunCodeFile: 'code', certificateFile: 'a.crt', keyFile: 'a.p8' },
+        }),
+      );
+      expect(withAdmin.admin).toEqual({
+        enabled: true,
+        host: '0.0.0.0',
+        port: 9443,
+        firstRunCodeFile: join(dir, 'code'),
+        certificateFile: join(dir, 'a.crt'),
+        keyFile: join(dir, 'a.p8'),
+      });
+    });
+
+    it('EVtivity mode needs the CSMS, its root CA and the own credentials', async () => {
+      for (const key of ['csmsUrl', 'csmsRootCaFile', 'security'] as const) {
+        const file = Object.fromEntries(
+          Object.entries({ ...valid, mode: 'evtivity' }).filter(([k]) => k !== key),
+        );
+        await expect(loadBootstrap(await write(file))).rejects.toThrow(
+          new RegExp(`${key}: (EVtivity mode needs it|needed with csmsUrl)`),
+        );
+      }
+      expect((await loadBootstrap(await write({ ...valid, mode: 'evtivity' }))).mode).toBe(
+        'evtivity',
+      );
+    });
+
+    it('refuses a CSMS URL without its root CA, and an unknown mode', async () => {
+      await expect(
+        loadBootstrap(await write({ ...universal, csmsUrl: 'wss://csms.example.test/ocpp' })),
+      ).rejects.toThrow(/csmsRootCaFile: needed with csmsUrl/);
+      await expect(loadBootstrap(await write({ ...universal, mode: 'generic' }))).rejects.toThrow(
+        /mode/,
+      );
+    });
+
+    it('refuses an admin port on the station or health port, and a certificate without its key', async () => {
+      await expect(
+        loadBootstrap(await write({ ...universal, admin: { port: 8443 } })),
+      ).rejects.toThrow(/admin.port: must differ/);
+      await expect(
+        loadBootstrap(await write({ ...universal, admin: { port: 8081 } })),
+      ).rejects.toThrow(/admin.port: must differ/);
+      await expect(
+        loadBootstrap(await write({ ...universal, admin: { certificateFile: 'a.crt' } })),
+      ).rejects.toThrow(/certificateFile and keyFile go together/);
+      // A disabled page needs no free port.
+      const off = await loadBootstrap(
+        await write({ ...universal, admin: { enabled: false, port: 8443 } }),
+      );
+      expect(off.admin?.enabled).toBe(false);
+    });
+  });
+
   it('loads a valid profile 2 file and resolves the CA path against its folder', async () => {
     const bootstrap = await loadBootstrap(await write(valid));
     expect(bootstrap.identity).toBe('LC01');

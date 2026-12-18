@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { startController, type Controller, type ControllerOptions } from '../controller.js';
 import type { Bootstrap } from '../lib/bootstrap.js';
 import type { Scheduler } from '../lib/scheduler.js';
+import { openStore } from '../store/index.js';
 import { memoryLogger } from './fakes.js';
 import type { TestPki } from './pki.js';
 import { freePort } from './station.js';
@@ -27,7 +28,12 @@ export interface TestController {
 /** Starts a full controller in-process against a CSMS URL, with a temporary store. */
 export async function startTestController(o: {
   pki: TestPki;
-  csmsUrl: string;
+  /** The CSMS; a Universal mode test may leave it out (set up later, or never). */
+  csmsUrl?: string;
+  /** The bootstrap `mode`: EVtivity mode by default (the existing tests); null leaves it out. */
+  mode?: 'universal' | 'evtivity' | null;
+  /** Extra internal store values written before the controller starts (a seeded store). */
+  seed?: Record<string, string>;
   members?: string[];
   profile?: 2 | 3;
   password?: string;
@@ -43,10 +49,11 @@ export async function startTestController(o: {
 }): Promise<TestController> {
   const dir = o.reuse?.dir ?? mkdtempSync(join(tmpdir(), 'lc-ctl-'));
   const port = o.stationPort ?? (await freePort());
+  const mode = o.mode === undefined ? 'evtivity' : o.mode;
   const bootstrap: Bootstrap = {
     identity: 'LC01',
-    csmsUrl: o.csmsUrl,
-    csmsRootCaFile: o.pki.files.caCert,
+    ...(mode === null ? {} : { mode }),
+    ...(o.csmsUrl === undefined ? {} : { csmsUrl: o.csmsUrl, csmsRootCaFile: o.pki.files.caCert }),
     security:
       (o.profile ?? 2) === 2
         ? { profile: 2, password: o.password ?? 'lc-commissioning-password' }
@@ -55,6 +62,7 @@ export async function startTestController(o: {
             clientCertificateFile: o.pki.files.lcClientCert,
             clientKeyFile: o.pki.files.lcClientKey,
           },
+    admin: { enabled: false, host: '127.0.0.1', port: 9443 },
     stationListen: { host: '127.0.0.1', port, path: '/ocpp' },
     stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
     storeFile: join(dir, 'lc.db'),
@@ -76,11 +84,20 @@ export async function startTestController(o: {
   const stops: string[] = [];
   const storeKey = o.reuse?.storeKey ?? randomBytes(32);
   const { logger, lines } = memoryLogger();
+  if (o.seed !== undefined) {
+    const seeded = await openStore({
+      path: bootstrap.storeFile,
+      key: storeKey,
+      onFatal: () => undefined,
+    });
+    await seeded.setConfig(o.seed);
+    await seeded.close();
+  }
   const controller = await startController({
     bootstrap,
     keys: {
       storeKey,
-      csmsCa: o.pki.caCert,
+      ...(o.csmsUrl === undefined ? {} : { csmsCa: o.pki.caCert }),
       stationTls: { cert: o.pki.lcServerCert, key: o.pki.lcServerKey, clientCa: o.pki.caCert },
       lcClient: { cert: o.pki.lcClientCert, key: o.pki.lcClientKey },
     },

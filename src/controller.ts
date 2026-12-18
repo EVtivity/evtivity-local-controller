@@ -13,6 +13,8 @@ import {
 import { LocalAuthorizer } from './auth/index.js';
 import { CredentialsCache } from './credentials-cache/index.js';
 import { CLOSE_GRACE_MS, OwnConnection, type CsmsAuth } from './csms-link/index.js';
+import { CsmsReachability } from './csms-link/reachability.js';
+import { ModeState, type ControllerMode } from './mode/index.js';
 import { DeviceModel } from './device-model/index.js';
 import { chargingMembers } from './firmware/charging.js';
 import { IdleReset } from './firmware/idle-reset.js';
@@ -51,7 +53,8 @@ export const LC_VENDOR_ID = 'com.evtivity.lc';
 /** Key material the key store hands over (Task 2.7); keys stay encrypted PEM with a passphrase. */
 export interface ControllerKeys {
   storeKey: Uint8Array;
-  csmsCa: string;
+  /** The CSMS root CA of the bootstrap file; Universal mode may store it from the admin page. */
+  csmsCa?: string;
   stationTls: { cert: string; key: string; passphrase?: string; clientCa?: string };
   /** The LC client certificate (profile 3 own connection and LC.082). */
   lcClient?: { cert: string; key: string; passphrase?: string };
@@ -70,6 +73,8 @@ export interface ControllerOptions {
 }
 
 export interface Controller {
+  /** The mode of this run (Universal mode plan 4.1). */
+  mode: ModeState;
   stationPort: number;
   healthPort: number;
   store: Store;
@@ -132,7 +137,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const deviceModel = await DeviceModel.load(
     {
       identity: bootstrap.identity,
-      securityProfile: bootstrap.security.profile,
+      securityProfile: bootstrap.security?.profile ?? 2,
       lcUrl: defaultLcUrl(bootstrap),
       lcTlsPort: bootstrap.stationListen.port,
       healthPort: bootstrap.healthPort,
@@ -143,6 +148,30 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     { queueDepth: () => queueDepth },
     store,
   );
+  // The mode of this run (Universal mode plan 4.1): fixed until the process restarts.
+  const modeState = await ModeState.load(
+    deviceModel,
+    bootstrap.mode,
+    bootstrap.security !== undefined,
+  );
+  const mode: ControllerMode = modeState.controllerMode();
+  if (mode === 'evtivity') {
+    const missing = (['csmsUrl', 'csmsRootCaFile', 'security'] as const).filter(
+      (key) => bootstrap[key] === undefined,
+    );
+    if (missing.length > 0) {
+      await store.close();
+      throw new Error(`EVtivity mode needs ${missing.join(', ')} in the bootstrap file`);
+    }
+  }
+  // The CSMS the members connect to: the bootstrap's, or in Universal mode the admin page's.
+  // Without one, every member connection waits (503) until the operator sets it up.
+  const csmsUrl =
+    bootstrap.csmsUrl ?? (mode === 'universal' ? deviceModel.internal('lc:csmsUrl') : undefined);
+  const csmsCa =
+    keys.csmsCa ?? (mode === 'universal' ? deviceModel.internal('lc:csmsRootCa') : undefined);
+  const csmsConfigured = csmsUrl !== undefined && csmsCa !== undefined;
+  logger.info({ mode, source: modeState.source(), csmsConfigured }, 'controller mode');
   let stopped = false;
   // Store quota (plan 7.9, F14): at 80 percent a security event, at 100 percent the LC.140 drops,
   // no new offline station, and the stations answered locally are closed so they queue themselves.
@@ -210,7 +239,17 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     cacheLifetimeS: () => deviceModel.integer('AuthCacheCtrlr', 'LifeTime'),
     localNow: () => scheduler.now(),
   });
-  const ownLinkUp = (): boolean => own.isOpen();
+  const reachability = new CsmsReachability({
+    mode,
+    ownOpen: () => own.isOpen(),
+    memberSocketsOpen: () => members.csmsSocketsOpen(),
+    offlineThresholdS: () => deviceModel.integer('OCPPCommCtrlr', 'OfflineThreshold'),
+    now: () => scheduler.now(),
+  });
+  /** The CSMS counts as reachable (plan 6.2): the 1.6 cut-off reads only this. */
+  const csmsReachable = (): boolean => reachability.reachable();
+  /** A new CSMS budget can arrive: only over the own connection, so EVtivity mode only. */
+  const budgetLinkUp = (): boolean => mode === 'evtivity' && own.isOpen();
   // Local power sharing (plan Phase 5): the live member state and the zone cycle.
   const zone: { balancer?: LoadBalancer } = {};
   // A session start or end also wakes a scheduled OnIdle reset and a waiting install (U2).
@@ -229,7 +268,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         deviceModel.setInternal({ 'lc:zoneConfig': json, 'lc:zoneConfigHash': hash }),
     },
     active: () => deviceModel.hasFunction('LocalLoadBalancing'),
-    linkUp: ownLinkUp,
+    linkUp: budgetLinkUp,
     call: (stationId, action, payload) => {
       const session = members.session(stationId);
       return session === undefined
@@ -256,7 +295,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   await balancer.init();
   const cutOff = new CutOffProcedure({
     limits: balancer.cutOffLimits,
-    linkUp: ownLinkUp,
+    linkUp: csmsReachable,
     scheduler,
     logger,
   });
@@ -266,8 +305,14 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
   };
   const members = new MemberConnections({
-    csmsBaseUrl: bootstrap.csmsUrl,
-    csmsCa: keys.csmsCa,
+    // Never used while `csmsConfigured` is false: the members stay blocked then (below).
+    csmsBaseUrl: csmsUrl ?? '',
+    csmsCa: csmsCa ?? '',
+    onCsmsSocket: (_stationId, open) => {
+      reachability.memberSocketChanged();
+      // Universal mode: a member reaching the CSMS shows it is back; the others reopen now.
+      if (open && mode === 'universal') members.csmsReachable();
+    },
     scheduler,
     logger,
     states,
@@ -347,17 +392,27 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
   }
 
+  if (!csmsConfigured) {
+    members.setBlocked(true);
+    logger.warn('no CSMS set up yet; stations are refused until the admin page sets one');
+  }
+  // The own connection's credentials (EVtivity mode). Universal mode never opens the own
+  // connection (plan 4.3): `own.connect()` runs only in EVtivity mode, so the empty values below
+  // are never sent.
+  const security = bootstrap.security;
   const ownAuth: CsmsAuth =
-    bootstrap.security.profile === 2
-      ? {
-          kind: 'basic',
-          header: `Basic ${Buffer.from(`${bootstrap.identity}:${bootstrap.security.password}`).toString('base64')}`,
-        }
-      : (() => {
-          if (keys.lcClient === undefined)
-            throw new Error('profile 3 needs the LC client certificate');
-          return { kind: 'certificate' as const, ...keys.lcClient };
-        })();
+    security === undefined
+      ? { kind: 'basic', header: '' }
+      : security.profile === 2
+        ? {
+            kind: 'basic',
+            header: `Basic ${Buffer.from(`${bootstrap.identity}:${security.password}`).toString('base64')}`,
+          }
+        : (() => {
+            if (keys.lcClient === undefined)
+              throw new Error('profile 3 needs the LC client certificate');
+            return { kind: 'certificate' as const, ...keys.lcClient };
+          })();
 
   // The connection, the boot flow and the handlers refer to each other; these are set below.
   const late: {
@@ -366,9 +421,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     stationServer?: StationServer;
   } = {};
   const own = new OwnConnection({
-    baseUrl: bootstrap.csmsUrl,
+    baseUrl: csmsUrl ?? '',
     identity: bootstrap.identity,
-    ca: keys.csmsCa,
+    ca: csmsCa ?? '',
     auth: ownAuth,
     scheduler,
     logger,
@@ -408,7 +463,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
   };
   const checkLcCertificate = (): void => {
-    if (stopped) return;
+    if (stopped || mode !== 'evtivity') return;
     if (bootFlow.state() === 'accepted') requestLcCertificate();
     scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
   };
@@ -575,7 +630,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
 
   // The own connection opens first, so the CSMS can always reach the LC to correct its settings,
   // whatever happens to the station port (M3).
-  own.connect();
+  if (mode === 'evtivity') own.connect();
   const stationServerOn = (port: number): StationServer =>
     new StationServer({
       host: bootstrap.stationListen.host,
@@ -629,6 +684,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   }
   let stationListening = true;
   const health = await startHealthServer(bootstrap.healthPort, () => ({
+    mode,
     ownBoot: bootFlow.state(),
     stationServer: stationListening,
   }));
@@ -638,6 +694,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   logger.info({ stationPort, members: memberList.list().length }, 'local controller running');
 
   return {
+    mode: modeState,
     stationPort,
     healthPort: health.port,
     store,
