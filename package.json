@@ -1,6 +1,6 @@
 {
   "name": "evtivity-local-controller",
-  "version": "0.1.54-beta.6",
+  "version": "0.1.54-beta.7",
   "private": true,
   "description": "EVtivity OCPP Local Controller: a site gateway container between charging stations and the EVtivity CSMS",
   "license": "SEE LICENSE IN LICENSE",
