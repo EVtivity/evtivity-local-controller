@@ -7,7 +7,7 @@
 // Prints KILLED or SURVIVED per mutation; exit 1 when one survives or no longer applies.
 // Usage: npx tsx test/mutation/universal.ts [UM1 UM2 ...]
 
-import { runMutations, type Mutation } from './runner.js';
+import { inBothModes, runMutations, type Mutation } from './runner.js';
 
 const INTEGRATION = (file: string): string[] => [
   'npm',
@@ -510,7 +510,7 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM68 the takeover releases a member it did not take over (H1)',
     file: 'src/zone/takeover.ts',
-    from: '    if (ok) {',
+    from: '    if (ok && this.#o.limits(stationId)) {',
     to: '    if (true) {',
     tests: ['src/zone/takeover.test.ts'],
   },
@@ -614,17 +614,113 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM82 a takeover outlives its limited period (review High)',
     file: 'src/zone/takeover.ts',
-    from: '      if (!this.#o.limits(id)) this.#done.delete(id);',
-    to: '      if (!this.#o.limits(id)) void 0;',
+    from: '        if (this.#done.has(id) || this.#running.has(id)) this.#endPeriod(id);',
+    to: '        void 0;',
     tests: ['src/zone/takeover.test.ts'],
   },
   {
     name: 'UM83 any 1.6 configuration key reaches a limited member (review)',
     file: 'src/zone/member-guard.ts',
-    from: "    return typeof payload['key'] === 'string' && ALLOWED_KEYS_16.has(payload['key'])",
-    to: "    return typeof payload['key'] === 'string'",
+    from: "      ALLOWED_KEYS_16.has(payload['key']) &&\n",
+    to: '',
     tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM84 a takeover run from an earlier limited period marks the new one done (review race)',
+    file: 'src/zone/takeover.ts',
+    from: '    if (!this.#current(stationId, token, epoch)) {',
+    to: '    if (false) {',
+    tests: ['src/zone/takeover.test.ts'],
+  },
+  {
+    name: 'UM85 the end of a limited period keeps its epoch (review race)',
+    file: 'src/zone/takeover.ts',
+    from: '    this.#epoch.set(stationId, (this.#epoch.get(stationId) ?? 0) + 1);',
+    to: '',
+    tests: ['src/zone/takeover.test.ts'],
+  },
+  {
+    name: 'UM86 MeterValuesSampledData without the power reading reaches a limited 1.6 member',
+    file: 'src/zone/member-guard.ts',
+    from: '      return measurands16(value)?.has(READ_MEASURAND) === true;',
+    to: '      return measurands16(value) !== null;',
+    tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM87 a 0 s MeterValueSampleInterval reaches a limited 1.6 member',
+    file: 'src/zone/member-guard.ts',
+    from: '      return seconds(value, 1, READING_INTERVAL_MAX_S);',
+    to: '      return seconds(value, 0, READING_INTERVAL_MAX_S);',
+    tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM88 a MeterValueSampleInterval above the maximum reaches a limited 1.6 member',
+    file: 'src/zone/member-guard.ts',
+    from: '      return seconds(value, 1, READING_INTERVAL_MAX_S);',
+    to: '      return seconds(value, 1, 2_147_483_647);',
+    tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM89 1.6 configuration values are not checked',
+    file: 'src/zone/member-guard.ts',
+    from: "      configValueAllowed16(payload['key'], payload['value'])",
+    to: '      true',
+    tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM90 unknown measurands reach a limited 1.6 member in the other lists',
+    file: 'src/zone/member-guard.ts',
+    from: "      return value === '' || measurands16(value) !== null;",
+    to: '      return true;',
+    tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM91 1.6 timing keys take any value',
+    file: 'src/zone/member-guard.ts',
+    from: '      return seconds(value, 0, 2_147_483_647);',
+    to: '      return true;',
+    tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM92 a stale reading counts as it is, below the ceiling (review: metering keys)',
+    file: 'src/load-balancer/zone-tree.ts',
+    from: '    currentDrawKw: stale ? Math.max(drawKw, stationMaximumKw(station)) : drawKw,',
+    to: '    currentDrawKw: drawKw,',
+    tests: ['src/load-balancer/zone-tree.test.ts'],
+  },
+  {
+    name: 'UM93 a session with no reading never turns stale',
+    file: 'src/load-balancer/zone-tree.ts',
+    from: '    const since = readings.get(s.evseNumber)?.atMs ?? s.startSeenAtMs ?? s.startedAtMs;',
+    to: '    const since = readings.get(s.evseNumber)?.atMs ?? nowMs;',
+    tests: ['src/load-balancer/zone-tree.test.ts'],
+  },
+  {
+    name: 'UM94 Universal mode holds its own update for a CSMS that never comes',
+    file: 'src/controller.ts',
+    from: "    canSend: () => !sources.ownConnection || bootFlow.state() === 'accepted',",
+    to: "    canSend: () => bootFlow.state() === 'accepted',",
+    tests: [],
+    command: INTEGRATION('firmware'),
   },
 ];
 
-runMutations(MUTATIONS, process.argv);
+/**
+ * Shared code run per mode: the guard, the takeover and the zone cycle. The rest is mode-specific
+ * (the mode itself, the admin page, the Universal wiring) and has no test in the other mode.
+ */
+const SHARED = [
+  'src/zone/member-guard.ts',
+  'src/lib/json-strict.ts',
+  'src/bridge/session.ts',
+  'src/zone/takeover.ts',
+  'src/load-balancer/',
+];
+
+runMutations(
+  inBothModes(MUTATIONS, (m) => SHARED.some((f) => m.file.startsWith(f)), {
+    modeTests: ['test/property/member-guard.test.ts'],
+    modeCommand: INTEGRATION('universal'),
+  }),
+  process.argv,
+);

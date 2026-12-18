@@ -9,7 +9,7 @@
 // No Z2: the cycle's own hold of raises beside an unaccepted cut is a second layer; the
 // package's entriesForRaises refuses the same raises (RaiseBasisChanged), so no test can tell.
 
-import { runMutations, type Mutation } from './runner.js';
+import { inBothModes, integration, runMutations, type Mutation } from './runner.js';
 
 const CYCLE = ['src/load-balancer/index.test.ts', 'test/property/zone-cycle.test.ts'];
 const START = ['src/load-balancer/zone-session-start-pause.test.ts'];
@@ -304,4 +304,11 @@ const MUTATIONS: Mutation[] = [
   },
 ];
 
-runMutations(MUTATIONS, process.argv);
+// Every zone mutation is shared code: per mode, the zone and guard tests of both modes.
+runMutations(
+  inBothModes(MUTATIONS, () => true, {
+    modeTests: ['test/property/member-guard.test.ts'],
+    modeCommand: integration('universal'),
+  }),
+  process.argv,
+);

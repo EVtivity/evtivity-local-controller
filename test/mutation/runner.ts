@@ -23,6 +23,59 @@ export interface Mutation {
   tests: string[];
   /** A command run instead of Vitest (the updater's shell test). */
   command?: string[];
+  /**
+   * Extra targets for a run in one mode (MUTATION_MODE): Vitest files and an integration command
+   * whose tests run in both modes under a `<mode> mode` describe.
+   */
+  modeTests?: string[];
+  modeCommand?: string[];
+}
+
+/** The command that runs one integration file. */
+export function integration(file: string): string[] {
+  return ['npm', 'run', 'test:integration', '--', `test/integration/${file}.test.ts`];
+}
+
+/** Gives the mutations of shared code these both-mode targets for a run in one mode. */
+export function inBothModes(
+  mutations: Mutation[],
+  shared: (m: Mutation) => boolean,
+  targets: { modeTests?: string[]; modeCommand?: string[] },
+): Mutation[] {
+  return mutations.map((m) => (shared(m) ? { ...m, ...targets } : m));
+}
+
+/** Test files whose tests run in both modes, each under a `<mode> mode` describe. */
+const MODE_FILES = [
+  'test/property/member-guard.test.ts',
+  'test/integration/relay.test.ts',
+  'test/integration/offline.test.ts',
+  'test/integration/firmware.test.ts',
+  'test/integration/process.test.ts',
+  'test/integration/profile3.test.ts',
+  'test/integration/universal.test.ts',
+];
+
+/**
+ * MUTATION_MODE=universal or evtivity runs each mutation against only the tests of that mode in
+ * MODE_FILES (owner requirement: shared code is killed in each mode). A mutation with no such
+ * test is listed as having none, not counted as a survivor.
+ */
+const MODE = process.env['MUTATION_MODE'];
+const MODE_PATTERN = MODE === undefined ? undefined : `${MODE} mode`;
+
+function inModeFiles(target: string): boolean {
+  return MODE_FILES.some((f) => target.endsWith(f));
+}
+
+/** The targets of a mutation in the mode run, or null when it has none there. */
+function modeTargets(m: Mutation): { tests: string[]; command?: string[] } | null {
+  const tests = [...m.tests.filter(inModeFiles), ...(m.modeTests ?? [])];
+  const command =
+    m.modeCommand ??
+    (m.command !== undefined && m.command.some(inModeFiles) ? m.command : undefined);
+  if (tests.length === 0 && command === undefined) return null;
+  return { tests, ...(command === undefined ? {} : { command }) };
 }
 
 const LOCK = '.mutation.lock';
@@ -32,9 +85,10 @@ type Outcome = 'passed' | 'assertion' | 'error';
 
 function runVitest(tests: string[], report: string): Outcome {
   rmSync(report, { force: true });
+  const filter = MODE_PATTERN === undefined ? [] : ['-t', MODE_PATTERN];
   const run = spawnSync(
     'npx',
-    ['vitest', 'run', ...tests, '--reporter=json', `--outputFile=${report}`],
+    ['vitest', 'run', ...tests, ...filter, '--reporter=json', `--outputFile=${report}`],
     { stdio: 'ignore', env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' } },
   );
   let failedTests: number;
@@ -73,14 +127,27 @@ export function runMutations(mutations: Mutation[], argv: string[]): never {
   }
   const work = mkdtempSync(join(tmpdir(), 'lc-mutation-'));
   const report = join(work, 'report.json');
-  const run = (m: Mutation): Outcome =>
+  const runPlain = (m: Mutation): Outcome =>
     m.command === undefined ? runVitest(m.tests, report) : runCommand(m.command);
+  /** In a mode run: killed when any of the mode's targets fails on an assertion. */
+  const runMode = (m: Mutation): Outcome => {
+    const t = modeTargets(m);
+    if (t === null) return 'passed';
+    const outcomes: Outcome[] = [];
+    if (t.tests.length > 0) outcomes.push(runVitest(t.tests, report));
+    if (t.command !== undefined)
+      outcomes.push(runCommand([...t.command, '-t', MODE_PATTERN ?? '']));
+    if (outcomes.includes('assertion')) return 'assertion';
+    return outcomes.includes('error') ? 'error' : 'passed';
+  };
+  const run = MODE === undefined ? runPlain : runMode;
+  const none = (m: Mutation): boolean => MODE !== undefined && modeTargets(m) === null;
   let failed = 0;
   try {
     // Baseline: every distinct guarding command passes unmutated.
     const seen = new Set<string>();
-    for (const m of chosen) {
-      const key = JSON.stringify(m.command ?? m.tests);
+    for (const m of chosen.filter((c) => !none(c))) {
+      const key = JSON.stringify(MODE === undefined ? (m.command ?? m.tests) : modeTargets(m));
       if (seen.has(key)) continue;
       seen.add(key);
       const outcome = run(m);
@@ -90,6 +157,10 @@ export function runMutations(mutations: Mutation[], argv: string[]): never {
       }
     }
     for (const m of failed > 0 ? [] : chosen) {
+      if (none(m)) {
+        console.log(`${m.name} NO ${String(MODE)} MODE TEST`);
+        continue;
+      }
       const original = readFileSync(m.file, 'utf8');
       if (original.split(m.from).length !== 2) {
         console.log(`${m.name} NOT APPLICABLE (source changed)`);
@@ -105,7 +176,7 @@ export function runMutations(mutations: Mutation[], argv: string[]): never {
       }
       const killed = outcome === 'assertion';
       console.log(
-        `${m.name} ${killed ? 'KILLED' : outcome === 'error' ? 'SURVIVED (error, no assertion failed)' : 'SURVIVED'}`,
+        `${m.name}${MODE === undefined ? '' : ` [${MODE}]`} ${killed ? 'KILLED' : outcome === 'error' ? 'SURVIVED (error, no assertion failed)' : 'SURVIVED'}`,
       );
       if (!killed) failed++;
     }

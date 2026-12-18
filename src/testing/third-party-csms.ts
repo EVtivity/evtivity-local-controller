@@ -16,8 +16,19 @@ export interface ThirdPartyCsmsOptions {
   stations: Record<string, string>;
   /** Subprotocols it speaks, highest first; all three by default. */
   protocols?: string[];
-  /** Overrides an answer to a station call; undefined uses the plain default answer. */
-  answer?: (identity: string, action: string, payload: Record<string, unknown>) => unknown;
+  /** Overrides an upgrade decision: a status refuses, null admits, undefined checks the password. */
+  authorize?: (
+    identity: string,
+    authorization: string | undefined,
+    certCn: string | undefined,
+  ) => number | null | undefined;
+  /** Overrides an answer to a station call; undefined uses the plain default, null none. */
+  answer?: (
+    identity: string,
+    action: string,
+    payload: Record<string, unknown>,
+    messageId: string,
+  ) => unknown;
 }
 
 /** The plain answer of a CSMS to a station call. */
@@ -41,14 +52,17 @@ export function thirdPartyCsms(o: ThirdPartyCsmsOptions): CsmsStub {
   return new CsmsStub({
     pki: o.pki,
     ...(o.protocols === undefined ? {} : { protocols: o.protocols }),
-    authorize: (identity, authorization) => {
+    authorize: (identity, authorization, certCn) => {
+      const decided = o.authorize?.(identity, authorization, certCn);
+      if (decided !== undefined) return decided;
       const password = o.stations[identity];
       if (password === undefined) return 404;
       const expected = `Basic ${Buffer.from(`${identity}:${password}`).toString('base64')}`;
       return authorization === expected ? null : 401;
     },
-    answer: (identity, action, payload) => {
-      const custom = o.answer?.(identity, action, payload);
+    answer: (identity, action, payload, messageId) => {
+      const custom = o.answer?.(identity, action, payload, messageId);
+      if (custom === null) return undefined;
       return (custom ?? defaultAnswer(action)) as Record<string, unknown>;
     },
   });

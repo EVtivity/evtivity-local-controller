@@ -627,12 +627,23 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     scheduler,
     logger,
   });
+  // Without an own connection (Universal mode) no CSMS hears the controller's own update: each
+  // status is logged and stored, and the update goes on (an install requested on the admin page
+  // waited for a CSMS that never comes; found by the both-modes firmware test).
+  const firmwareLink = sources.ownConnection
+    ? own
+    : {
+        call: (action: string, payload: Record<string, unknown>): Promise<unknown> => {
+          logger.info({ action, ...payload }, 'controller firmware status');
+          return Promise.resolve({});
+        },
+      };
   const firmwareUpdate = new FirmwareUpdate({
     spool: bootstrap.updates === undefined ? null : fileSpool(bootstrap.updates.spoolDir),
     imageRepository: bootstrap.updates?.imageRepository ?? DEFAULT_IMAGE_REPOSITORY,
     store: deviceModel,
-    link: own,
-    canSend: () => bootFlow.state() === 'accepted',
+    link: firmwareLink,
+    canSend: () => !sources.ownConnection || bootFlow.state() === 'accepted',
     charging,
     securityEvent: (type, techInfo) => {
       securityEvents.report(type, techInfo);

@@ -44,7 +44,7 @@ Lost the password: restart the controller with `LC_ADMIN_RESET` set to a value i
 - **Offline**: `AcceptConnectionWithoutAuthentication`, `LocalBootNotificationResponse`, `CredentialsCacheLifeTime` and `OfflineTxForUnknownIdEnabled`.
 - **Certificate**: the station-facing server certificate and key. It must match, be valid now and name the `OcppLcUrl` host.
 - **Held Messages**: transaction messages the CSMS refused. Retry or export them. They are never deleted.
-- **Updates**: an image `repository@sha256:digest` for the host update helper, installed when no station charges.
+- **Updates**: an image `repository@sha256:digest` for the host update helper, installed when no station charges. No CSMS hears the controller's own update in Universal mode: the controller logs each status.
 - **Mode**: switch modes. The controller restarts once no station charges, or at once when you force it.
 - **Audit Log**: the newest 10000 sign-ins and changes, each written before the change applies, and apart from them the newest 2000 failed sign-ins, one row per address every 10 minutes.
 

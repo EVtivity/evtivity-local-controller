@@ -8,7 +8,7 @@
 // Prints KILLED or SURVIVED per mutation; exit 1 when one survives or no longer applies.
 // Usage: npx tsx test/mutation/firmware.ts [F1 F2 ...]
 
-import { runMutations, type Mutation } from './runner.js';
+import { inBothModes, integration, runMutations, type Mutation } from './runner.js';
 
 const UPDATE = ['src/firmware/update.test.ts'];
 const UPDATER = 'docker/updater/evtivity-lc-updater.sh';
@@ -176,4 +176,9 @@ const MUTATIONS: Mutation[] = [
 // No mutation of the image check in write_image: install and the rollback check the same
 // reference first (valid_ref), so write_image's own check is a second layer no test can tell.
 
-runMutations(MUTATIONS, process.argv);
+// The member firmware relay, the update flow and the idle check are shared code: per mode, the
+// firmware tests of both modes. The updater shell test has no mode.
+runMutations(
+  inBothModes(MUTATIONS, (m) => m.command === undefined, { modeCommand: integration('firmware') }),
+  process.argv,
+);

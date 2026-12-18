@@ -7,7 +7,7 @@
 // Prints KILLED or SURVIVED per mutation; exit 1 when one survives or no longer applies.
 // Usage: npx tsx test/mutation/offline.ts [M1 M2 ...]
 
-import { runMutations, type Mutation } from './runner.js';
+import { inBothModes, integration, runMutations, type Mutation } from './runner.js';
 
 const MUTATIONS: Mutation[] = [
   {
@@ -166,4 +166,8 @@ const MUTATIONS: Mutation[] = [
   },
 ];
 
-runMutations(MUTATIONS, process.argv);
+// Every offline mutation is shared code: per mode, the offline tests of both modes.
+runMutations(
+  inBothModes(MUTATIONS, () => true, { modeCommand: integration('offline') }),
+  process.argv,
+);

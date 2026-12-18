@@ -115,7 +115,7 @@ Environment:
 - Indoors in the electrical room or charger cabinet, or outdoors only inside an IP54 or higher (NEMA 3R or 4X) enclosure, out of direct sun where possible.
 - A gateway rated for the site's temperature inside its enclosure, which runs warmer than the air outside.
 - Non-condensing humidity: a heater with a hygrostat and a drain vent in an outdoor enclosure.
-- A stable 24 V DC or mains supply with surge protection.
+- A stable 24 V DC or mains supply.
 - The LTE antenna outside a metal enclosure.
 
 The reference gateway, the sources and the platform priority: [docs/operators/hardware.md](docs/operators/hardware.md).

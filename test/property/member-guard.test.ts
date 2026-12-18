@@ -24,7 +24,8 @@ import { ManualScheduler } from '../../src/lib/scheduler.js';
 import { memoryLogger } from '../../src/testing/fakes.js';
 import { memberGuard } from '../../src/zone/member-guard.js';
 import { ZoneState } from '../../src/zone/state.js';
-import { evtivitySources, universalSources, type ModeSources } from '../../src/mode/sources.js';
+import { universalSources, type ModeSources } from '../../src/mode/sources.js';
+import { MODES } from '../../src/testing/modes.js';
 import { configStations, parseZoneConfig } from '../../src/zone/config.js';
 import { compileLocalLayout } from '../../src/zone/local-layout.js';
 import { TREE_LAYOUT } from '../../src/testing/layout.js';
@@ -423,10 +424,8 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
   expect(failures, `seed ${String(seed)}`).toEqual([]);
 }
 
-describe.each([
-  ['Universal mode', universalSources],
-  ['EVtivity mode', evtivitySources],
-])('member command guard property in %s (plan 6.3, U1, U5)', (_name, sources) => {
+describe.each(MODES)('$name mode member command guard property (plan 6.3, U1, U5)', (mode) => {
+  const sources = mode.sources;
   it(`holds on the flat zone and the full tree over ${String(RUNS)} random runs each`, async () => {
     const started = Date.now();
     for (let seed = 1; seed <= RUNS; seed++) {
