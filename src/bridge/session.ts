@@ -670,17 +670,16 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       deps.logger.warn({ stationId }, 'unreadable CSMS frame to a limited member dropped');
       return true;
     }
-    if (ambiguousJson(text)) {
+    // Only a call can set or clear a profile; a reply to a station's call goes on as it came.
+    if (isCall(message) && ambiguousJson(text)) {
       deps.logger.warn({ stationId }, 'ambiguous CSMS frame to a limited member refused');
-      if (isCall(message)) {
-        answerCsms(
-          createCallError(
-            message[1],
-            errorCodeForProtocol('FormatViolation', protocol),
-            'repeated key',
-          ),
-        );
-      }
+      answerCsms(
+        createCallError(
+          message[1],
+          errorCodeForProtocol('FormatViolation', protocol),
+          'a repeated key or a number form parsers read differently',
+        ),
+      );
       return true;
     }
     if (!isCall(message)) return false;

@@ -193,8 +193,6 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
       for (const criteria of [
         { chargingProfilePurpose: 'chargingstationmaxprofile' },
         { chargingProfilePurpose: 'txprofile' },
-        { stackLevel: '2' },
-        { evseId: '1' },
       ]) {
         expect(
           memberGuard(
@@ -205,9 +203,16 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
           ),
         ).toEqual({ kind: 'forwardAfterRoom' });
       }
-      expect(
-        memberGuard('ocpp2.1', 'ClearChargingProfile', { chargingProfileId: '7' }, IDS),
-      ).toEqual({ kind: 'forwardAfterRoom' });
+      // A level, EVSE or id that is not a plain integer is refused outright.
+      for (const payload of [
+        { chargingProfileId: '7' },
+        { chargingProfileCriteria: { stackLevel: '2' } },
+        { chargingProfileCriteria: { evseId: '1' } },
+      ]) {
+        expect(memberGuard('ocpp2.1', 'ClearChargingProfile', payload, IDS)).toMatchObject({
+          kind: 'refuse',
+        });
+      }
       expect(
         memberGuard(
           'ocpp1.6',
@@ -243,6 +248,72 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
       expect(memberGuard('ocpp2.1', 'SetVariables', { setVariableData: 'x' }, IDS)).toMatchObject({
         kind: 'refuse',
       });
+    });
+  });
+
+  describe('integers outside the schema or int32 range (parser differential follow-up)', () => {
+    it('refuses a profile whose id, stack level or EVSE may wrap on the station', () => {
+      // 4294967396 wraps to 100 in a 32-bit integer: the guard would see another id.
+      for (const p of [
+        { id: 4_294_967_396 },
+        { id: 2_147_483_648 },
+        { stackLevel: -1 },
+        { stackLevel: 2_147_483_648 },
+      ]) {
+        expect(
+          memberGuard(
+            'ocpp2.1',
+            'SetChargingProfile',
+            profile2x({ chargingProfilePurpose: 'TxProfile', ...p }),
+            IDS,
+          ),
+        ).toEqual(refused2x);
+      }
+      expect(
+        memberGuard(
+          'ocpp2.1',
+          'SetChargingProfile',
+          { ...profile2x({ chargingProfilePurpose: 'TxProfile' }), evseId: -1 },
+          IDS,
+        ),
+      ).toEqual(refused2x);
+      expect(
+        memberGuard(
+          'ocpp1.6',
+          'SetChargingProfile',
+          profile16({ chargingProfileId: 4_294_967_396, chargingProfilePurpose: 'TxProfile' }),
+          IDS,
+        ),
+      ).toEqual(refused16);
+      expect(
+        memberGuard(
+          'ocpp2.1',
+          'SetChargingProfile',
+          profile2x({ id: 2_147_483_647, chargingProfilePurpose: 'TxProfile' }),
+          IDS,
+        ),
+      ).toEqual({ kind: 'forward' });
+    });
+
+    it('refuses a clear whose id, stack level, EVSE or connector is outside the range', () => {
+      for (const payload of [
+        { chargingProfileId: 4_294_967_396 },
+        { chargingProfileCriteria: { stackLevel: -1 } },
+        { chargingProfileCriteria: { evseId: 4_294_967_296 } },
+      ]) {
+        expect(memberGuard('ocpp2.1', 'ClearChargingProfile', payload, IDS)).toMatchObject({
+          kind: 'refuse',
+        });
+      }
+      for (const payload of [
+        { id: 4_294_967_396 },
+        { connectorId: -1 },
+        { stackLevel: 2_147_483_648 },
+      ]) {
+        expect(memberGuard('ocpp1.6', 'ClearChargingProfile', payload, IDS)).toMatchObject({
+          kind: 'refuse',
+        });
+      }
     });
   });
 

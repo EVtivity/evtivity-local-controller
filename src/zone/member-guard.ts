@@ -80,6 +80,21 @@ function clearRemovesLimit(
   return !(otherPurpose || otherLevel || otherEvse);
 }
 
+const INT32_MAX = 2_147_483_647;
+const INT32_MIN = -2_147_483_648;
+
+/**
+ * True when an optional integer field is absent or within the OCPP schema range (`minimum`) and
+ * the int32 range firmware stores it in. A value outside it may wrap on the station (4294967396
+ * reads as 100) and name another profile than the guard saw, so the call is refused.
+ */
+function fits(value: unknown, minimum: number = INT32_MIN): boolean {
+  return (
+    value === undefined ||
+    (Number.isInteger(value) && (value as number) >= minimum && (value as number) <= INT32_MAX)
+  );
+}
+
 /** Component and variable names are case-insensitive (OCPP 2.1 Part 2, ComponentType, VariableType). */
 const sameName = (value: unknown, name: string): boolean =>
   typeof value === 'string' && value.toLowerCase() === name.toLowerCase();
@@ -105,11 +120,29 @@ export function memberGuard(
       typeof purpose !== 'string' ||
       !FORWARDED_PURPOSES.has(purpose) ||
       !Number.isInteger(id) ||
+      !fits(id) ||
+      !fits(profile?.['stackLevel'], 0) ||
+      !fits(payload[v16 ? 'connectorId' : 'evseId'], 0) ||
       controllerIds.has(id as number);
     if (refused) return { kind: 'answer', payload: v16 ? refused16 : refused2x };
     return { kind: 'forward' };
   }
   if (action === 'ClearChargingProfile') {
+    const criteria2x = obj(payload['chargingProfileCriteria']);
+    const fields: [unknown, number][] = v16
+      ? [
+          [payload['id'], INT32_MIN],
+          [payload['stackLevel'], 0],
+          [payload['connectorId'], 0],
+        ]
+      : [
+          [payload['chargingProfileId'], INT32_MIN],
+          [criteria2x?.['stackLevel'], 0],
+          [criteria2x?.['evseId'], 0],
+        ];
+    if (!fields.every(([value, minimum]) => fits(value, minimum))) {
+      return { kind: 'refuse', reason: 'an integer field is outside its range' };
+    }
     const removes = v16
       ? clearRemovesLimit(
           payload['id'],

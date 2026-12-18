@@ -1,0 +1,204 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+// The admin page (Universal mode plan 5.4, U8, Tasks 16 to 21): first run, sign-in, sessions,
+// CSRF, audit before every change, escaping, the mode switch and EVtivity mode's read-only page,
+// against a whole controller in-process.
+
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { AdminClient } from '../../src/testing/admin-client.js';
+import { waitFor } from '../../src/testing/csms-stub.js';
+import { startTestController, type TestController } from '../../src/testing/controller.js';
+import { LAYOUT } from '../../src/testing/layout.js';
+import { createTestPki, type TestPki } from '../../src/testing/pki.js';
+
+const PASSWORD = 'a-long-admin-password-1';
+let pki: TestPki;
+let lc: TestController | undefined;
+
+beforeAll(() => {
+  pki = createTestPki();
+});
+
+afterAll(() => {
+  rmSync(pki.dir, { recursive: true, force: true });
+});
+
+afterEach(async () => {
+  await lc?.stop();
+  lc = undefined;
+});
+
+async function start(
+  mode: 'universal' | 'evtivity' | null = 'universal',
+  seed: Record<string, string> = {},
+): Promise<AdminClient> {
+  lc = await startTestController({
+    pki,
+    mode,
+    seed,
+    admin: true,
+    csmsUrl: 'wss://127.0.0.1:1/ocpp',
+  });
+  const port = lc.controller.adminPort;
+  if (port === null) throw new Error('no admin page');
+  return new AdminClient(port, pki.caCert);
+}
+
+function code(): string {
+  return readFileSync(join(lc?.dir ?? '', 'admin-first-run-code'), 'utf8').trim();
+}
+
+async function setUp(client: AdminClient): Promise<void> {
+  expect((await client.send('POST', '/setup', { code: code(), password: PASSWORD })).status).toBe(
+    303,
+  );
+  const signIn = await client.send('POST', '/sign-in', { user: 'admin', password: PASSWORD });
+  expect(signIn.status).toBe(303);
+}
+
+describe('admin page first run and sign-in (plan 5.4, Task 17)', () => {
+  it('takes the first-run code once, refuses a wrong code and a weak password, removes the file', async () => {
+    const client = await start();
+    expect((await client.send('GET', '/')).body).toContain('First-run code');
+    expect(
+      (await client.send('POST', '/setup', { code: 'wrong', password: PASSWORD })).status,
+    ).toBe(400);
+    expect((await client.send('POST', '/setup', { code: code(), password: 'short' })).status).toBe(
+      400,
+    );
+    const good = code();
+    expect((await client.send('POST', '/setup', { code: good, password: PASSWORD })).status).toBe(
+      303,
+    );
+    expect(existsSync(join(lc?.dir ?? '', 'admin-first-run-code'))).toBe(false);
+    // The account exists: the setup form is gone and the code is used up.
+    expect((await client.send('GET', '/')).status).toBe(303);
+    expect((await client.send('POST', '/setup', { code: good, password: PASSWORD })).status).toBe(
+      403,
+    );
+  });
+
+  it('sets a __Host- session cookie that is Secure, HttpOnly and SameSite=Strict, with security headers', async () => {
+    const client = await start();
+    await client.send('POST', '/setup', { code: code(), password: PASSWORD });
+    const signIn = await client.send('POST', '/sign-in', { user: 'admin', password: PASSWORD });
+    const cookie = String(signIn.headers['set-cookie']?.[0]);
+    expect(cookie).toMatch(/^__Host-lc-admin=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict$/);
+    const status = await client.send('GET', '/');
+    expect(status.status).toBe(200);
+    expect(status.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+    expect(status.headers['cache-control']).toBe('no-store');
+    expect(status.headers['x-content-type-options']).toBe('nosniff');
+  });
+
+  it('answers an unknown name and a wrong password alike, and makes an address wait after 5 failures', async () => {
+    const client = await start();
+    await client.send('POST', '/setup', { code: code(), password: PASSWORD });
+    const wrongUser = await client.send('POST', '/sign-in', { user: 'root', password: PASSWORD });
+    const wrongPassword = await client.send('POST', '/sign-in', {
+      user: 'admin',
+      password: 'nope',
+    });
+    expect([wrongUser.status, wrongPassword.status]).toEqual([401, 401]);
+    expect(wrongUser.body).toBe(wrongPassword.body);
+    for (let i = 0; i < 3; i++)
+      await client.send('POST', '/sign-in', { user: 'admin', password: 'x' });
+    const locked = await client.send('POST', '/sign-in', { user: 'admin', password: PASSWORD });
+    expect(locked.status).toBe(429);
+  });
+});
+
+describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
+  it('refuses a change without the CSRF token, from another origin, or without a session', async () => {
+    const client = await start();
+    await setUp(client);
+    const csrf = await client.csrf('/members');
+    expect((await client.send('POST', '/members', { list: 'CS01' })).status).toBe(403);
+    expect(
+      (
+        await client.send(
+          'POST',
+          '/members',
+          { csrf, list: 'CS01' },
+          { origin: 'https://evil.test' },
+        )
+      ).status,
+    ).toBe(403);
+    const anonymous = new AdminClient(lc?.controller.adminPort ?? 0, pki.caCert);
+    expect((await anonymous.send('POST', '/members', { csrf, list: 'CS01' })).status).toBe(403);
+    expect(lc?.controller.memberList.list()).toEqual([]);
+    expect((await client.send('POST', '/members', { csrf, list: 'CS01\nCS02' })).status).toBe(200);
+    expect(lc?.controller.memberList.list()).toEqual(['CS01', 'CS02']);
+  });
+
+  it('writes the audit row before the change, and shows stored text escaped', async () => {
+    const client = await start();
+    await setUp(client);
+    const csrf = await client.csrf('/layout');
+    const refused = await client.send('POST', '/layout', {
+      csrf,
+      layout: '<script>alert(1)</script>',
+    });
+    expect(refused.status).toBe(400);
+    const audit = await client.send('GET', '/audit');
+    expect(audit.body).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(audit.body).not.toContain('<script>alert(1)');
+    expect(audit.body).toContain('layout_changed_refused');
+    const rows = await lc?.controller.store.listAudit(20);
+    const events = (rows ?? []).map((r) => r.event);
+    expect(events.indexOf('layout_changed_refused')).toBeLessThan(events.indexOf('layout_changed'));
+  });
+
+  it('stores a panel layout, and refuses open admission beside it (U2)', async () => {
+    const client = await start();
+    await setUp(client);
+    const csrf = await client.csrf('/layout');
+    expect(
+      (await client.send('POST', '/layout', { csrf, layout: JSON.stringify(LAYOUT) })).status,
+    ).toBe(200);
+    const open = await client.send('POST', '/members', { csrf, list: '', open: '1' });
+    expect(open.status).toBe(400);
+    expect(open.body).toContain('open admission is off while a panel layout is stored');
+    expect((await client.send('GET', '/')).body).toContain('CS01, CS02');
+  });
+
+  it('switches the mode only with the password, and restarts', async () => {
+    // The mode stored by the page (no bootstrap mode): the page may switch it.
+    const client = await start(null, { 'lc:mode': 'universal' });
+    await setUp(client);
+    const csrf = await client.csrf('/mode');
+    const refused = await client.send('POST', '/mode', {
+      csrf,
+      mode: 'evtivity',
+      password: 'wrong',
+      force: '1',
+    });
+    expect(refused.status).toBe(400);
+    expect(lc?.controller.mode.nextMode()).toBe('universal');
+    const switched = await client.send('POST', '/mode', {
+      csrf,
+      mode: 'evtivity',
+      password: PASSWORD,
+      force: '1',
+    });
+    expect(switched.status).toBe(200);
+    expect(lc?.controller.mode.nextMode()).toBe('evtivity');
+    await waitFor(() => lc?.stops.some((s) => s.startsWith('reset')) === true, 'the restart');
+  });
+});
+
+describe('admin page in EVtivity mode (decision D2, Task 21)', () => {
+  it('hides every setting and keeps status, held messages and the audit log', async () => {
+    const client = await start('evtivity');
+    await setUp(client);
+    for (const path of ['/csms', '/members', '/layout', '/offline', '/certificate', '/updates']) {
+      expect((await client.send('GET', path)).status).toBe(404);
+    }
+    for (const path of ['/', '/held', '/audit', '/mode']) {
+      expect((await client.send('GET', path)).status).toBe(200);
+    }
+  });
+});

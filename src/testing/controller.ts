@@ -32,6 +32,8 @@ export async function startTestController(o: {
   csmsUrl?: string;
   /** The bootstrap `mode`: EVtivity mode by default (the existing tests); null leaves it out. */
   mode?: 'universal' | 'evtivity' | null;
+  /** Turns the admin page on, on loopback with a free port. */
+  admin?: boolean;
   /** Extra internal store values written before the controller starts (a seeded store). */
   seed?: Record<string, string>;
   members?: string[];
@@ -62,7 +64,10 @@ export async function startTestController(o: {
             clientCertificateFile: o.pki.files.lcClientCert,
             clientKeyFile: o.pki.files.lcClientKey,
           },
-    admin: { enabled: false, host: '127.0.0.1', port: 9443 },
+    admin:
+      o.admin === true
+        ? { enabled: true, host: '127.0.0.1', port: 0 }
+        : { enabled: false, host: '127.0.0.1', port: 9443 },
     stationListen: { host: '127.0.0.1', port, path: '/ocpp' },
     stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
     storeFile: join(dir, 'lc.db'),
@@ -98,7 +103,12 @@ export async function startTestController(o: {
     keys: {
       storeKey,
       ...(o.csmsUrl === undefined ? {} : { csmsCa: o.pki.caCert }),
-      stationTls: { cert: o.pki.lcServerCert, key: o.pki.lcServerKey, clientCa: o.pki.caCert },
+      stationTls: {
+        cert: o.pki.lcServerCert,
+        key: o.pki.lcServerKey,
+        clientCa: o.pki.caCert,
+        ...(o.admin === true ? { passphrase: 'test-key-passphrase' } : {}),
+      },
       lcClient: { cert: o.pki.lcClientCert, key: o.pki.lcClientKey },
     },
     version: '0.0.0-test',

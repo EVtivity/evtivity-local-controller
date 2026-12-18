@@ -87,6 +87,7 @@ export async function main(
       keys,
       version: packageVersion(),
       logger,
+      resetAdmin: env['LC_ADMIN_RESET'] === '1',
       onStop: (reason) => {
         resolveStop({ reason, code: reason === 'store failed' ? 1 : 0 });
       },

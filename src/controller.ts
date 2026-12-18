@@ -41,6 +41,10 @@ import { openStore, type Store } from './store/index.js';
 import { ZONE_CONFIG_MESSAGE_ID, ZONE_STATUS_MESSAGE_ID } from './zone/config.js';
 import { effectiveZoneText, storeZoneText } from './zone/effective.js';
 import { Admission } from './bridge/admission.js';
+import { readFile } from 'node:fs/promises';
+import { createAdminActions } from './admin/actions.js';
+import { AdminAuth } from './admin/auth.js';
+import { AdminServer } from './admin/server.js';
 import { memberGuard } from './zone/member-guard.js';
 import { SERVER_TLS_KEY, parseStoredServerTls } from './lib/server-certificate.js';
 import { ZoneState } from './zone/state.js';
@@ -74,11 +78,15 @@ export interface ControllerOptions {
   createSession?: SessionFactory;
   /** Called when the LC must stop: a store failure, or a Reset from the CSMS. */
   onStop: (reason: string) => void;
+  /** Removes the admin page account at start (LC_ADMIN_RESET=1): a new first-run code follows. */
+  resetAdmin?: boolean;
 }
 
 export interface Controller {
   /** The mode of this run (Universal mode plan 4.1). */
   mode: ModeState;
+  /** The admin page port, or null when the bootstrap turns the page off. */
+  adminPort: number | null;
   stationPort: number;
   healthPort: number;
   store: Store;
@@ -719,12 +727,73 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     stationServer: stationListening,
   }));
   ports.station = stationPort;
+  // The admin page (plan 5.4): on by default, in both modes (EVtivity mode read-only, D2).
+  let admin: AdminServer | null = null;
+  let adminPort: number | null = null;
+  const adminListen = bootstrap.admin;
+  if (adminListen?.enabled !== false) {
+    const auth = new AdminAuth({
+      store: deviceModel,
+      now: () => scheduler.now(),
+      codeFile:
+        adminListen?.firstRunCodeFile ?? join(dirname(bootstrap.storeFile), 'admin-first-run-code'),
+      logger,
+    });
+    if (o.resetAdmin === true) await auth.reset();
+    await auth.startFirstRun();
+    const adminTls =
+      adminListen?.certificateFile !== undefined && adminListen.keyFile !== undefined
+        ? {
+            cert: await readFile(adminListen.certificateFile, 'utf8'),
+            key: await readFile(adminListen.keyFile, 'utf8'),
+            ...(keys.stationTls.passphrase === undefined
+              ? {}
+              : { passphrase: keys.stationTls.passphrase }),
+          }
+        : stationTls;
+    const actions = createAdminActions({
+      mode: modeState,
+      deviceModel,
+      store,
+      memberList,
+      admission,
+      members,
+      balancer,
+      bootstrapCsmsUrl: bootstrap.csmsUrl,
+      csmsUrl,
+      csmsReachable,
+      queueDepth: () => queueDepth,
+      keyPassphrase: keys.stationTls.passphrase,
+      certificateHost: () =>
+        URL.parse(deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap))
+          ?.hostname ?? bootstrap.stationListen.host,
+      applyServerTls: (tls) => {
+        stationTls = { ...stationTls, ...tls };
+        stationServer.setTls(tls);
+      },
+      dropCredentials,
+      retryHeld: (data) => heldMessages.retry(data),
+      updateFirmware: (req) => firmwareUpdate.onUpdateFirmware(req),
+      restart: (type) => idleReset.onReset(type),
+      now: () => clock.now(),
+    });
+    admin = new AdminServer({
+      host: adminListen?.host ?? '0.0.0.0',
+      port: adminListen?.port ?? 9443,
+      tls: adminTls,
+      auth,
+      actions,
+      logger,
+    });
+    adminPort = await admin.start();
+  }
   balancer.start();
   firmwareUpdate.start();
   logger.info({ stationPort, members: admission.list().length }, 'local controller running');
 
   return {
     mode: modeState,
+    adminPort,
     stationPort,
     healthPort: health.port,
     store,
@@ -747,6 +816,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       await members.drained(CLOSE_GRACE_MS + 500);
       stationListening = false;
       await stationServer.stop();
+      await admin?.stop();
       await health.stop();
       await store.close();
     },

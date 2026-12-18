@@ -18,4 +18,23 @@ describe('ambiguous JSON (review M3)', () => {
     expect(ambiguousJson('[{"id":1},{"id":1}]')).toBe(false);
     expect(ambiguousJson('{"k":[1,{"k":2}],"j":"{\\"k\\":1}"}')).toBe(false);
   });
+
+  it('treats keys that differ only in case or Unicode form as the same key, at any depth', () => {
+    expect(ambiguousJson('{"chargingProfile":{},"ChargingProfile":{}}')).toBe(true);
+    expect(ambiguousJson('[2,"a","X",{"x":{"Id":1,"ID":2}}]')).toBe(true);
+    // "é" composed and decomposed are one key after NFC.
+    expect(ambiguousJson('{"caf\u00e9":1,"cafe\u0301":2}')).toBe(true);
+    expect(ambiguousJson('{"a":{"id":1},"A":{"id":1}}')).toBe(true);
+  });
+
+  it('refuses numbers parsers may convert differently, and passes canonical ones', () => {
+    for (const n of ['1e9', '1E9', '1e+9', '007', '-0', '-01', '1.5e1']) {
+      expect(ambiguousJson(`{"id":${n}}`)).toBe(true);
+    }
+    for (const n of ['0', '7', '-3', '16.5', '16.0', '1000000000', '0.25']) {
+      expect(ambiguousJson(`{"id":${n}}`)).toBe(false);
+    }
+    // Numbers inside strings are text.
+    expect(ambiguousJson('{"s":"1e9 007"}')).toBe(false);
+  });
 });
