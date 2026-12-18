@@ -19,102 +19,87 @@
   <a href="https://evtivity.com"><img src="https://img.shields.io/badge/Website-evtivity.com-4ade80" alt="Website" /></a>
 </p>
 
-The EVtivity Local Controller runs as one container on a site gateway, between the charging stations of a site and the [EVtivity CSMS](https://github.com/EVtivity/evtivity-csms). It passes every OCPP 1.6, 2.0.1 and 2.1 message between each station and the CSMS unchanged. When the site loses its connection to the CSMS, the controller keeps the site running: drivers still start sessions with their RFID cards, the stations keep sharing the site's power within the last budget the CSMS sent, and every transaction message waits in the controller until the CSMS is back, so each session is billed.
+The EVtivity Local Controller runs on a site gateway, between the charging stations of a site and a CSMS. It passes every OCPP 1.6, 2.0.1 and 2.1 message between each station and the CSMS unchanged. When the site loses its connection to the CSMS, the controller keeps the site running. Drivers still start sessions with their RFID cards. The stations keep sharing the site's power. Every transaction message waits in the controller until the CSMS is back, so each session is billed.
 
-Use a Local Controller when a site must keep charging and billing through internet outages, for example a bus or truck depot, a parking garage with a weak cellular connection, or a site whose panel is smaller than the sum of its stations. A site with a reliable connection and no shared panel limit does not need one: each station connects to the CSMS directly.
+Use a Local Controller when a site must keep charging and billing through internet outages, or when its panel is smaller than the sum of its stations. Examples: a bus or truck depot, or a parking garage with a weak cellular connection.
+
+## Modes
+
+- **Universal mode** is the default. It works with any OCPP CSMS. You set the controller up on its admin page: the CSMS, the stations, the panel layout and the certificate.
+- **EVtivity mode** is the option for the [EVtivity CSMS](https://github.com/EVtivity/evtivity-csms). The CSMS sets the controller up and sends its budget and updates.
 
 ## Architecture
 
 ```mermaid
-graph TB
-    subgraph Site
-        Stations[Charging Stations]
-    end
-
-    subgraph Controller[Local Controller container]
-        Server[Station Server]
-        Bridge[Bridge]
-        Auth[Offline Authorization]
+graph LR
+    Stations[Charging Stations]
+    subgraph LC[Local Controller]
+        direction TB
+        Relay[Relay]
         Queue[Offline Queue]
-        Zone[Zone Power Sharing]
-        Store[(Encrypted SQLite Store)]
-        Link[CSMS Link]
+        Power[Power Sharing]
+        Admin[Admin Page]
     end
+    CSMS[Any OCPP CSMS]
+    EV[EVtivity CSMS]
 
-    subgraph Host[Gateway Host]
-        Spool[Update Spool Folder]
-        Updater[Update Helper]
-    end
-
-    CSMS[EVtivity CSMS]
-    Registry[(GHCR Registry)]
-
-    Stations -->|OCPP over TLS, profile 2 or 3| Server
-    Server -->|station frames| Bridge
-    Bridge -->|one connection per member| Link
-    Link <-->|OCPP over TLS, plus its own connection| CSMS
-    Link -->|member list, server certificate| Server
-    Bridge -->|offline: Authorize| Auth
-    Bridge -->|offline: TransactionEvents| Queue
-    Queue -->|replay when back| Link
-    Link -->|budget| Zone
-    Zone -->|charging limits| Bridge
-    Zone -->|zone status| Link
-    Auth --> Store
-    Queue --> Store
-    Zone --> Store
-    Link -->|update request| Spool
-    Spool -->|request| Updater
-    Updater -->|pull by digest| Registry
-    Updater -->|restart or roll back| Controller
+    Stations <-->|OCPP| LC
+    LC <-->|OCPP, Universal mode| CSMS
+    LC <-.->|OCPP, EVtivity mode| EV
 ```
 
-- **Station Server**: the TLS WebSocket server the stations connect to. It admits only the stations on the member list the CSMS sends, with security profile 2 (password) or 3 (client certificate).
-- **Bridge and CSMS Link**: each member gets its own connection to the CSMS, so the CSMS sees every member as an ordinary station. The controller also keeps its own connection, where the CSMS sends the power budget, the member list and the controller's server certificate.
-- **Offline Authorization**: the Local Authorization List and the Authorization Cache answer `Authorize` while the CSMS is unreachable.
-- **Offline Queue**: transaction messages are stored and replayed in order, per station, when the CSMS is back. A message the CSMS refuses is held, never dropped, and reported to the CSMS.
-- **Zone Power Sharing**: divides the budget of the delegated panel among the members with the same load management rules the CSMS runs (`@evtivity/load-rules`), online and offline.
-- **Encrypted SQLite Store**: limits, the offline queue and the credentials cache, encrypted at rest on the gateway's persistent volume.
-- **Update Helper**: a host service outside the container. It pulls the image the CSMS names by digest from the configured registry, waits until no member charges, restarts the controller and rolls back when the new controller is not healthy within 10 minutes.
+The module view, the modes and the member command guard: [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
-| Feature             | Description                                                                                                                                                         |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Pass-through        | Every OCPP message between a station and the CSMS passes unchanged. The CSMS stays the single authority for commands, limits and billing                            |
-| Mixed OCPP          | OCPP 1.6, 2.0.1 and 2.1 stations behind one controller                                                                                                              |
-| Offline mode        | RFID authorization from the Local Authorization List and the Authorization Cache, and transaction messages queued and replayed in order when the connection is back |
-| Local power sharing | One budget for a delegated panel, shared among the members with the CSMS load management rules, also while the CSMS is unreachable                                  |
-| Firmware serving    | Station firmware downloaded once and served to the members over the controller's TLS port                                                                           |
-| Updates             | Controller updates from the CSMS, installed by the host update helper when no member charges, with automatic rollback                                               |
-| Certificates        | The controller requests and renews its server certificate from the CSMS, signed by the operator's Local Controller CA                                               |
-| Security            | TLS on both sides, security profiles 2 and 3, rate-limited password checks, an encrypted store and keys in encrypted PKCS#8 files                                   |
+| Feature             | Description                                                                                                               |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Pass-through        | Every OCPP message between a station and the CSMS passes unchanged. The CSMS stays the authority for commands and billing |
+| Any CSMS            | Universal mode works with any OCPP CSMS. The CSMS sees each station as an ordinary station                                |
+| Mixed OCPP          | OCPP 1.6, 2.0.1 and 2.1 stations behind one controller                                                                    |
+| Offline mode        | RFID authorization from the Authorization Cache, and transaction messages queued and replayed in order                    |
+| Local power sharing | The panel's budget shared among the stations with the EVtivity load management rules, online and offline                  |
+| Limit protection    | CSMS calls that would lift the controller's limit on a station are refused or wait until there is room                    |
+| Admin page          | Setup, status, held messages, updates and an audit log in any browser on the site network                                 |
+| Updates             | Controller updates installed when no station charges, with automatic rollback                                             |
+| Security            | TLS on both sides, security profiles 2 and 3, an encrypted store and keys in encrypted PKCS#8 files                       |
 
-A controller holds up to 200 member stations.
+A controller holds up to 200 stations.
 
 ## Requirements
 
-- A site gateway that runs Linux containers (`linux/amd64` or `linux/arm64`), with industrial-grade eMMC or SSD storage. SD cards are not supported.
-- Docker and systemd on the gateway for the controller unit and the host update helper in [`docker/updater/`](docker/updater/).
-- An EVtivity CSMS with Local Controllers turned on, on the same version line as the controller.
+- A 64-bit gateway (arm64 or x64) with 2 GB RAM and 16 GB industrial-grade eMMC or SSD. SD cards are not supported.
+- Linux with glibc 2.34 or newer (Debian 12, Ubuntu 22.04, RHEL 9 or newer), and Ethernet.
+- Docker and systemd on the gateway, for the controller and the host update helper in [`docker/updater/`](docker/updater/).
 - A DNS name for the controller that the stations reach on the site network.
+- Universal mode: any OCPP CSMS. EVtivity mode: an EVtivity CSMS with Local Controllers turned on, on the same version line.
+
+The reference gateway and the platform priority: [docs/operators/hardware.md](docs/operators/hardware.md).
 
 To build from source: Node.js 26.15.0 or later on the 26 line (`.nvmrc`) and npm 11.
 
 ## Running the Controller
 
-The controller image is `ghcr.io/evtivity/evtivity-local-controller`. It reads one bootstrap file (`LC_BOOTSTRAP_FILE`) that names the CSMS, the controller's identity and security profile, the station port and the key files.
+The controller image is `ghcr.io/evtivity/evtivity-local-controller`. It reads one bootstrap file (`LC_BOOTSTRAP_FILE`): the controller's identity, the station port, the key files and, in EVtivity mode, the CSMS and the controller's credentials.
 
-- The bootstrap file reference, the update helper install and the store sizing: [docs/operators/](docs/operators/).
-- The operator guides, from turning the feature on to power sharing and updates: [Local Controllers](https://www.evtivity.com/docs/csms/local-controllers) in the EVtivity docs.
+- The bootstrap file reference, the update helper and the store sizing: [docs/operators/](docs/operators/).
+- The admin page: [docs/operators/admin-page.md](docs/operators/admin-page.md).
 
-## Working with the CSMS
+## Setting Up
 
-1. Turn on **Enable Local Controllers** in the CSMS settings. The feature is off by default.
-2. Set up the **Local Controller CA**, the certificate authority that signs the controller's server certificates.
-3. Register the controller in the CSMS before it connects, then start it with its bootstrap file.
-4. Add stations as members. The CSMS sends the member list, and each member connects to the controller instead of the CSMS.
-5. Optionally delegate a panel to the controller for local power sharing.
+Universal mode:
+
+1. Start the controller with a bootstrap file that names no CSMS.
+2. Open `https://<gateway>:9443/` in a browser on the site network.
+3. Enter the first-run code from the file the controller wrote next to its store, and choose the admin password.
+4. Set the CSMS, the stations or the panel layout, and upload the server certificate.
+5. Point the stations at the controller. They keep their identity and password at the CSMS.
+
+EVtivity mode:
+
+1. Turn on **Enable Local Controllers** in the CSMS settings and set up the **Local Controller CA**.
+2. Register the controller in the CSMS, then start it with its bootstrap file (`mode: "evtivity"`).
+3. Add stations as members. Optionally delegate a panel for local power sharing.
 
 The [EVtivity docs](https://www.evtivity.com/docs/csms/local-controllers) cover each step.
 
@@ -135,7 +120,7 @@ The shared packages `@evtivity/ocpp-protocol` and `@evtivity/load-rules` come fr
 
 ## Versioning and Releases
 
-The controller follows the CSMS version line and releases under the same tag as the CSMS release it ships with: controller `v0.1.54` ships with CSMS `v0.1.54`. The controller reports its version in its own BootNotification, and the CSMS checks that it is compatible. Stable images are tagged `X.Y.Z`, `X.Y`, `X`, `latest` and `stable`. Betas are tagged `X.Y.Z-beta.N` and `beta`. See [RELEASE.md](RELEASE.md).
+The controller follows the CSMS version line and releases under the same tag as the CSMS release it ships with: controller `v0.1.54` ships with CSMS `v0.1.54`. In EVtivity mode, the controller reports its version in its own BootNotification, and the CSMS checks that it is compatible. Stable images are tagged `X.Y.Z`, `X.Y`, `X`, `latest` and `stable`. Betas are tagged `X.Y.Z-beta.N` and `beta`. See [RELEASE.md](RELEASE.md).
 
 ## Security
 

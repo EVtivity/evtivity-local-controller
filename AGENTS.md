@@ -4,7 +4,7 @@ Guidance for AI coding agents working in the EVtivity Local Controller repositor
 
 ## Project
 
-An OCPP Local Controller that runs as one container on a site gateway between charging stations and the EVtivity CSMS. It relays OCPP 1.6, 2.0.1 and 2.1 unchanged, keeps authorization, power sharing and transaction data working while the CSMS is unreachable, and replays the queued messages when the CSMS is back. TypeScript (strict, ESM), Node.js 26.15 or later.
+An OCPP Local Controller that runs on a site gateway between charging stations and a CSMS: any OCPP CSMS in Universal mode (the default), the EVtivity CSMS in EVtivity mode. It relays OCPP 1.6, 2.0.1 and 2.1 unchanged, keeps authorization, power sharing and transaction data working while the CSMS is unreachable, and replays the queued messages when the CSMS is back. TypeScript (strict, ESM), Node.js 26.15 or later.
 
 ## Commands
 
@@ -17,7 +17,7 @@ npm run lint          # ESLint (typescript-eslint on the TypeScript 6 API)
 npm run format:check  # Prettier
 npm test              # Vitest unit tests, source guards and the requirement list check
 npm run test:integration -- test/integration/<file>.test.ts  # one integration file at a time
-npx tsx test/mutation/<offline|zone|firmware|release>.ts       # mutation checks of the safety tests
+npx tsx test/mutation/<offline|zone|firmware|release|universal>.ts  # mutation checks of the safety tests
 npm run test:load     # store load test, run in the image: docker build --target loadtest
 npm run test:scripts  # shell tests of scripts/ and docker/updater/
 npm run check:node-image  # base image rule
@@ -38,7 +38,7 @@ npm run check:node-image  # base image rule
 ## Layout
 
 - `src/main.ts`: bootstrap file, startup line, wiring. `src/controller.ts` builds the controller.
-- `src/<module>/`: `station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`, plus `ocpp16/`, `zone/` (power sharing), `firmware/` (updates, resets, published files) and `lib/` (clock, ids, logger, bootstrap, keys). Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError`.
+- `src/<module>/`: `station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`, plus `ocpp16/`, `zone/` (power sharing), `firmware/` (updates, resets, published files) `lib/` (clock, ids, logger, bootstrap, keys), `mode/` (Universal and EVtivity mode) and `admin/` (the admin page). The member command guard is `zone/member-guard.ts`; the third-party CSMS test double is `src/testing/third-party-csms.ts`. Modes and modules: `docs/architecture.md`. Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError`.
 - `test/`: integration, load, property and mutation tests, fixtures, source guards and the requirement list check (`test/README.md`).
 - `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host update helper and its systemd units).
 - `scripts/`: release, vendor refresh, changelog, base image, commit message and smoke scripts, with their tests (`RELEASE.md`).
