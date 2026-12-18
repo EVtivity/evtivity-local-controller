@@ -20,6 +20,16 @@
 - 2026-12-18, owner: no Electron. The controller stays the headless Node 26 service of the native installer plan (2026-12-17, `docs/plans/2026-12-17-lc-native-installers.md` in the CSMS repository) plus the Docker image. The controller serves the admin page, and any browser on the site network opens it (section 5.6).
 - 2026-12-18, owner: the hardware minimum and reference specs and the platform priority of section 5.7.
 
+- 2026-12-18, owner, the recommended answers to the plan's decisions:
+  - D1: the controller rejects CSMS station max profiles (`ChargingStationMaxProfile`, 1.6 `ChargePointMaxProfile`) to members locally. It never absorbs or forwards them.
+  - D2: in EVtivity mode the admin page is read-only (status, held messages, audit log), and the switch to Universal mode sits behind password re-entry.
+  - D3: held messages in Universal mode offer only retry and export. Nothing is removed.
+  - D4: this version has no opt-in own connection to a third-party CSMS.
+  - D5: Universal mode uses the Authorization Cache only. There is no Local Authorization List import.
+  - D6: on upgrade, an install whose store holds an EVtivity member list or zone configuration starts in EVtivity mode.
+- 2026-12-18, owner: the plan stays public on branch `generic-mode-plan`. The build runs on its own branch, after the F1 fix merges.
+- 2026-12-18, owner: F1 (section 3) ships now as its own fix (branch `fix-zone-config-fail-closed`), ahead of Universal mode. Task 9 then covers only the Universal mode parts.
+
 Decisions this plan takes (engineering, recorded here so the build does not stop for them):
 
 - The mode never switches by itself. Only the operator switches it, on the admin page or through the bootstrap file. The controller never detects EVtivity from CSMS replies (section 4.4).
@@ -58,7 +68,7 @@ Couplings to the own connection that Universal mode must replace (verified):
 
 - **F2, member gate**: `OwnBootFlow` blocks every member connection while its own boot is Rejected (`gate.setBlocked`, LC.015). Without an own connection the gate must start and stay open.
 - **F3, CSMS reachability**: `linkUp = own.isOpen()` drives the 1.6 cut-off procedure (`src/ocpp16/index.ts`) and the budget wait for new sessions (`awaitsBudget`). `members.csmsReachable()` runs only when the own connection opens. Universal mode needs another reachability signal (Task 6).
-- **F1, fail-open configuration read**: `loadConfig` in `src/load-balancer/index.ts` treats an unreadable stored zone configuration as none, and `cycle` then returns without sending limits. Members then charge at their own rating. That breaks the AGENTS.md rule "an unreadable limit or budget counts as the safest value". Task 9 fixes it in both modes.
+- **F1, fail-open configuration read**: `loadConfig` in `src/load-balancer/index.ts` treats an unreadable stored zone configuration as none, and `cycle` then returns without sending limits. Members then charge at their own rating. That breaks the AGENTS.md rule "an unreadable limit or budget counts as the safest value". Owner decision 2026-12-18: F1 ships as its own fix ahead of Universal mode, and Task 9 builds on it.
 - **F4, the own connection speaks only OCPP 2.1** (`protocols: ['ocpp2.1']`). A third-party CSMS on 1.6 or 2.0.1 cannot take it.
 
 ## 4. Mode design
@@ -73,22 +83,22 @@ Couplings to the own connection that Universal mode must replace (verified):
 
 ### 4.2 What each mode runs
 
-| Part                                                                                                                                                            | Universal mode                                                  | EVtivity mode                                                                                   |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Own connection, own boot flow                                                                                                                                   | Off                                                             | On (OCPP 2.1)                                                                                   |
-| Member list                                                                                                                                                     | Admin page                                                      | CSMS `MemberList`                                                                               |
-| Admission                                                                                                                                                       | Allow list, or open admission with power sharing off            | Member list                                                                                     |
-| Zone configuration and budget                                                                                                                                   | Local layout. The budget is the root node's continuous capacity | CSMS `ZoneConfig` and CSMS budget profile                                                       |
-| Zone status                                                                                                                                                     | Admin page                                                      | Admin page (read-only) and CSMS `ZoneStatus`                                                    |
-| Server certificate                                                                                                                                              | Bootstrap file or upload on the admin page                      | Bootstrap file until the CSMS signs an LCCertificate                                            |
-| Held messages                                                                                                                                                   | Admin page: view, retry, export                                 | CSMS `HeldMessages`, admin page read-only                                                       |
-| Controller updates                                                                                                                                              | Admin page: image digest, same spool, updater and rollback      | CSMS UpdateFirmware                                                                             |
-| Station firmware publishing                                                                                                                                     | Off (no CSMS call reaches the controller)                       | CSMS PublishFirmware                                                                            |
-| Local Authorization List                                                                                                                                        | Off. The Authorization Cache works                              | CSMS SendLocalList                                                                              |
-| Offline settings (`AcceptConnectionWithoutAuthentication`, `LocalBootNotificationResponse`, `CredentialsCacheLifeTime`, `OfflineTxForUnknownIdEnabled`, timers) | Admin page                                                      | CSMS SetVariables                                                                               |
-| CSMS reachability                                                                                                                                               | Member sockets (Task 6)                                         | Own connection                                                                                  |
-| Member command guard                                                                                                                                            | On                                                              | On                                                                                              |
-| Admin page                                                                                                                                                      | Full                                                            | Status, held messages and audit log read-only. Settings hidden. The mode switch stays (Task 21) |
+| Part                                                                                                                                                            | Universal mode                                                  | EVtivity mode                                                                                                |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Own connection, own boot flow                                                                                                                                   | Off                                                             | On (OCPP 2.1)                                                                                                |
+| Member list                                                                                                                                                     | Admin page                                                      | CSMS `MemberList`                                                                                            |
+| Admission                                                                                                                                                       | Allow list, or open admission with power sharing off            | Member list                                                                                                  |
+| Zone configuration and budget                                                                                                                                   | Local layout. The budget is the root node's continuous capacity | CSMS `ZoneConfig` and CSMS budget profile                                                                    |
+| Zone status                                                                                                                                                     | Admin page                                                      | Admin page (read-only) and CSMS `ZoneStatus`                                                                 |
+| Server certificate                                                                                                                                              | Bootstrap file or upload on the admin page                      | Bootstrap file until the CSMS signs an LCCertificate                                                         |
+| Held messages                                                                                                                                                   | Admin page: view, retry, export                                 | CSMS `HeldMessages`, admin page read-only                                                                    |
+| Controller updates                                                                                                                                              | Admin page: image digest, same spool, updater and rollback      | CSMS UpdateFirmware                                                                                          |
+| Station firmware publishing                                                                                                                                     | Off (no CSMS call reaches the controller)                       | CSMS PublishFirmware                                                                                         |
+| Local Authorization List                                                                                                                                        | Off. The Authorization Cache works                              | CSMS SendLocalList                                                                                           |
+| Offline settings (`AcceptConnectionWithoutAuthentication`, `LocalBootNotificationResponse`, `CredentialsCacheLifeTime`, `OfflineTxForUnknownIdEnabled`, timers) | Admin page                                                      | CSMS SetVariables                                                                                            |
+| CSMS reachability                                                                                                                                               | Member sockets (Task 6)                                         | Own connection                                                                                               |
+| Member command guard                                                                                                                                            | On                                                              | On                                                                                                           |
+| Admin page                                                                                                                                                      | Full                                                            | Status, held messages and audit log read-only. Settings hidden. The mode switch stays (Task 21, decision D2) |
 
 ### 4.3 Own connection in Universal mode
 
@@ -166,11 +176,11 @@ Security:
 
 Settings persist in the encrypted SQLite store: the device model internal values (`lc:` keys) for members, layout and mode, and new tables `admin_account`, `admin_session` and `audit_log` (store schema migration, Task 3). Nothing leaves the gateway.
 
-EVtivity mode: the page shows status, held messages and the audit log read-only, and hides every setting the CSMS owns. The mode switch to Universal mode stays, behind password re-entry, so a site can leave the CSMS without host access (open decision D2).
+EVtivity mode: the page shows status, held messages and the audit log read-only, and hides every setting the CSMS owns. The mode switch to Universal mode stays, behind password re-entry, so a site can leave the CSMS without host access (decision D2, section 1).
 
 ### 5.5 Held messages and updates in Universal mode
 
-- Held messages: a TransactionEvent the CSMS refuses stays held, never dropped (offline queue rule). The page lists held messages per member with the refusal. It offers Retry (the same `HeldMessages.retry` path the CSMS triggers in EVtivity mode) and Export (a JSON download for the operator to settle with the CSMS by hand). There is no Discard in the first version (open decision D3).
+- Held messages: a TransactionEvent the CSMS refuses stays held, never dropped (offline queue rule). The page lists held messages per member with the refusal. It offers Retry (the same `HeldMessages.retry` path the CSMS triggers in EVtivity mode) and Export (a JSON download for the operator to settle with the CSMS by hand). There is no Discard in the first version (decision D3, section 1).
 - Controller updates: the page takes an image reference `<repository>@sha256:<digest>`. The same check runs as for UpdateFirmware: the repository is pinned by the bootstrap and the digest is required. The request goes through the same spool, host updater, wait-until-idle (U2) and rollback. The page shows the updater status lines that the CSMS gets in EVtivity mode. The page also links the release notes of the running and the latest release (a static link, no outbound check by default).
 - Station firmware publishing (L03, L04) is off in Universal mode: stations take firmware from their CSMS directly.
 - Native installs: the native installer plan adds a second update kind (`updates.kind` `native`, a release archive URL under the pinned release base and the host's platform). The update page takes a release version for that kind and builds the same location the CSMS would send. The same native updater, idle rule and switch-back apply. The page offers only the kind the install reports.
@@ -284,7 +294,7 @@ Each task: write the failing tests, run them and see them fail, implement, run t
 
 ### Phase A: mode foundation
 
-**Task 1: Mode reader and bootstrap field.** Create `src/mode/index.ts` and its test. Modify `src/lib/bootstrap.ts` (optional `mode`), `test/guards/state-model-guard.ts`. Tests: default Universal mode on a new store, the bootstrap value wins over the stored one, the stored value is used without a bootstrap value, the guard fails on a direct read. Done: `npm test -- src/mode src/lib test/guards` passes.
+**Task 1: Mode reader and bootstrap field.** Create `src/mode/index.ts` and its test. Modify `src/lib/bootstrap.ts` (optional `mode`), `test/guards/state-model-guard.ts`. Includes D6: on the first start of this version, a store with no stored mode that holds an EVtivity member list or zone configuration is stamped EVtivity mode. Tests: default Universal mode on a new store, D6 stamping on an existing EVtivity store, the bootstrap value wins over the stored one, the stored value is used without a bootstrap value, the guard fails on a direct read. Done: `npm test -- src/mode src/lib test/guards` passes.
 
 **Task 2: Bootstrap per mode.** Modify `src/lib/bootstrap.ts` and its test, `test/fixtures/`. In Universal mode `security` (own credentials) is optional and `csmsUrl` may come from the store. New `admin` block (`enabled`, `host` default `0.0.0.0`, `port` default 9443, optional `certificateFile`, `keyFile`, `firstRunCodeFile`). The admin port must differ from the station port and the health port. EVtivity mode keeps today's required fields. Tests: each mode's required and optional fields, and a clear error per missing field.
 
@@ -302,7 +312,7 @@ Each task: write the failing tests, run them and see them fail, implement, run t
 
 **Task 8: Admission per mode.** Modify `src/bridge/member-list.ts`, `src/station-server/index.ts`, `src/controller.ts`. Universal mode takes the allow list from the page, or open admission. U2: with power sharing on, admission is the layout's station set, and open admission cannot be stored. Tests: U2 both ways, removal disconnects and drops credentials, the 200 limit in open admission. Mutation-check U2.
 
-**Task 9: Effective zone.** Create `src/zone/effective.ts`. Modify `src/load-balancer/index.ts` (replace `loadConfig` and the direct budget reads), `src/load-balancer/zone-budget.ts`, `test/guards/state-model-guard.ts`. U4 hold in both modes (fixes F1), and the U3 min rule during a switch. Tests: an unreadable stored configuration in EVtivity mode and an invalid local layout in Universal mode both send 0 kW to every connected member, the budget never rises across a switch, and the guard rejects other readers. Mutation-check U3 and U4. Run `test/integration/zone.test.ts` in both modes.
+**Task 9: Effective zone.** Create `src/zone/effective.ts`. Modify `src/load-balancer/index.ts` (replace `loadConfig` and the direct budget reads), `src/load-balancer/zone-budget.ts`, `test/guards/state-model-guard.ts`. The EVtivity mode hold for an unreadable stored configuration ships first as the separate F1 fix. This task carries that representation into `effectiveZone()`, adds the U4 hold for the local layout, and adds the U3 min rule during a switch. Tests: an invalid local layout in Universal mode sends 0 kW to every connected member (the F1 tests cover EVtivity mode), the budget never rises across a switch, and the guard rejects other readers. Mutation-check U3 and U4. Run `test/integration/zone.test.ts` in both modes.
 
 **Task 10: Server certificate upload.** Create `src/lib/server-certificate.ts` and its test. Modify `src/controller.ts` (the station server's `setTls` takes the uploaded certificate). Tests: key match, validity, SAN for the `OcppLcUrl` host, encrypted key storage, size limit, the station server serving the new certificate without a restart.
 
@@ -366,10 +376,10 @@ Patterns: one socket per station is the norm. The budget and topology are set on
 
 ## 12. Not in this version
 
-- The opt-in own connection to a third-party CSMS ("report the controller as a station", Part 1, 8.3, K03 budget profile). See D4.
+- The opt-in own connection to a third-party CSMS ("report the controller as a station", Part 1, 8.3, K03 budget profile). Decision D4, section 1.
 - Unit boxes, phase connections and per-phase capacity in the local layout.
 - Several admin accounts and roles, and an import and export of the settings file.
-- A Local Authorization List import on the admin page. The Authorization Cache covers returning drivers. See D5.
+- A Local Authorization List import on the admin page. The Authorization Cache covers returning drivers. Decision D5, section 1.
 - Telling the CSMS about the controller's limits through NotifyChargingLimit on member sockets. The controller would send it under the station's identity, which the CSMS cannot tell apart from the station.
 - A meter or Modbus input for a dynamic budget.
 
@@ -381,11 +391,6 @@ Patterns: one socket per station is the norm. The budget and topology are set on
 - The grant does not address a hardware vendor shipping the controller pre-installed on gateways sold to many customers. The grant points such cases to the licensor contact. Contributions go through the CLA, which assigns copyright to EVtivity and allows relicensing.
 - Business questions (pricing, a commercial license for vendors, whether Universal mode changes the grant) are the owner's to decide.
 
-## 14. Open decisions for the owner (each with a recommended option)
+## 14. Open decisions for the owner
 
-- **D1, CSMS station max profiles to members.** (a) Reject them locally (Recommended: simple, honest to the CSMS, the same as TMH ChargePilot). (b) Accept them locally and use the limit as a per-station ceiling in the zone (keeps the CSMS's intent but the CSMS's GetChargingProfiles view no longer matches). (c) Forward them (breaks U1, not offered).
-- **D2, admin page in EVtivity mode.** (a) Read-only status, held messages and audit, plus the switch to Universal mode behind the password (Recommended: a site can leave the CSMS without host access). (b) Status only, no switch (the switch needs the bootstrap file). (c) Hidden.
-- **D3, held messages in Universal mode.** (a) Retry and export only, nothing removed (Recommended: "held, never dropped" stays true in both modes). (b) Also Discard after an export, with an audit row.
-- **D4, opt-in own connection to a third-party CSMS.** (a) Not in this version (Recommended: no third-party CSMS is known to support the controller as a station, and it adds an empty station on most). (b) Build it now as an opt-in for 2.0.1 and 2.1 CSMSs with K03 budgets.
-- **D5, Local Authorization List in Universal mode.** (a) Authorization Cache only in this version (Recommended). (b) A CSV import of idTokens on the admin page.
-- **D6, upgrade of existing installs.** Existing installs have no stored mode and would start in Universal mode, which cuts them off from their EVtivity CSMS. (a) On the first start of the new version, a store that holds an EVtivity member list or zone configuration is stamped EVtivity mode (Recommended: no existing site changes behavior). (b) Require `mode: "evtivity"` in the bootstrap file before the upgrade, stated in the release notes.
+None. The owner accepted the recommended option of D1 to D6 on 2026-12-18 (section 1).
