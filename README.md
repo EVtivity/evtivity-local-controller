@@ -110,7 +110,15 @@ A controller holds up to 200 stations.
 - A DNS name for the controller that the stations reach on the site network.
 - Universal mode: any OCPP CSMS. EVtivity mode: an EVtivity CSMS with Local Controllers turned on, on the same version line.
 
-The reference gateway and the platform priority: [docs/operators/hardware.md](docs/operators/hardware.md).
+Environment:
+
+- Indoors in the electrical room or charger cabinet, or outdoors only inside an IP54 or higher (NEMA 3R or 4X) enclosure, out of direct sun where possible.
+- A gateway rated for the site's temperature inside its enclosure, which runs warmer than the air outside.
+- Non-condensing humidity: a heater with a hygrostat and a drain vent in an outdoor enclosure.
+- A stable 24 V DC or mains supply with surge protection.
+- The LTE antenna outside a metal enclosure.
+
+The reference gateway, the sources and the platform priority: [docs/operators/hardware.md](docs/operators/hardware.md).
 
 To build from source: Node.js 26.15.0 or later on the 26 line (`.nvmrc`) and npm 11.
 
