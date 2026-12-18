@@ -256,6 +256,7 @@ describe('local power sharing through a controller (plan 13, safety spec 10.6)',
     ).toEqual({ status: 'Accepted' });
     // 20 A per phase on the 230 V three-phase zone root.
     expect(await csmsCall('SetChargingProfile', budget(20))).toEqual({ status: 'Accepted' });
+    // Each station answers from the moment it connects (the takeover calls it at once).
     const one = await connectStation({
       port: lc?.controller.stationPort ?? 0,
       id: 'CS01',
@@ -263,6 +264,8 @@ describe('local power sharing through a controller (plan 13, safety spec 10.6)',
       password: PASSWORD,
       protocols: ['ocpp2.1'],
     });
+    if (!one.ok) throw new Error('CS01 did not connect');
+    const limits1 = limitsOf(one.socket, () => 'Accepted');
     const two = await connectStation({
       port: lc?.controller.stationPort ?? 0,
       id: 'CS02',
@@ -270,8 +273,7 @@ describe('local power sharing through a controller (plan 13, safety spec 10.6)',
       password: PASSWORD,
       protocols: ['ocpp2.1'],
     });
-    if (!one.ok || !two.ok) throw new Error('stations did not connect');
-    const limits1 = limitsOf(one.socket, () => 'Accepted');
+    if (!two.ok) throw new Error('CS02 did not connect');
     const limits2 = limitsOf(two.socket, () => 'Accepted');
     // I5: idle members hold 0 first.
     await waitFor(() => limits1.length > 0 && limits2.length > 0, 'the idle limits', 15_000);
