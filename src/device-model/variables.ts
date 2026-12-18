@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { DataEnum, MutabilityEnum } from '@evtivity/ocpp-protocol';
+import { readStoredZone, validZone } from '../load-balancer/stored-zone.js';
 
 /** Values the device model reads from the bootstrap file and the build. */
 export interface DeviceModelContext {
@@ -412,7 +413,9 @@ const RAW: RawDef[] = [
     variable: 'ZoneConfigHash',
     dataType: 'string',
     mutability: 'ReadOnly',
-    value: (_c, v) => v.get('lc:zoneConfigHash') ?? '',
+    // The hash of the configuration the zone runs: none while the stored one is unreadable (U4),
+    // so the CSMS sees the controller has no current configuration.
+    value: (_c, v) => validZone(readStoredZone(() => v.get('lc:zoneConfig')))?.hash ?? '',
   },
   {
     component: 'EVtivityLocalController',

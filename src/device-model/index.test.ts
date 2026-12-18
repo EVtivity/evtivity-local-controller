@@ -84,6 +84,44 @@ describe('the LC device model reports (plan 7.5)', () => {
     depth = 17;
     expect(get('EVtivityLocalController', 'QueueDepth')).toBe('17');
   });
+
+  it('U4: ZoneConfigHash names the hash of a readable configuration only', async () => {
+    const hash = 'c'.repeat(64);
+    const zone = {
+      schemaVersion: 1,
+      hash,
+      strategy: 'equal_share',
+      root: {
+        type: 'panel',
+        id: 'pnl',
+        name: 'Zone',
+        maxContinuousKw: 50,
+        safetyMarginKw: 0,
+        unmanagedLoadKw: 0,
+        supplyLoadKw: 0,
+        supplySinglePhaseLoadKw: 0,
+        localGenerationKw: 0,
+        phases: 3,
+        breakerRatingAmps: 80,
+        voltageV: 230,
+        oversubscriptionRatio: 1,
+        phaseConnections: null,
+        perPhaseCapacityKw: null,
+        stations: [],
+        children: [],
+      },
+    };
+    expect(get('EVtivityLocalController', 'ZoneConfigHash')).toBe('');
+    await model.setInternal({ 'lc:zoneConfig': JSON.stringify(zone), 'lc:zoneConfigHash': hash });
+    expect(get('EVtivityLocalController', 'ZoneConfigHash')).toBe(hash);
+    for (const unreadable of [
+      '{"schemaVersion":1,',
+      JSON.stringify({ ...zone, schemaVersion: 2 }),
+    ]) {
+      await model.setInternal({ 'lc:zoneConfig': unreadable, 'lc:zoneConfigHash': hash });
+      expect(get('EVtivityLocalController', 'ZoneConfigHash')).toBe('');
+    }
+  });
 });
 
 describe('functions and the controller variables (LC01, LC02, LC03)', () => {

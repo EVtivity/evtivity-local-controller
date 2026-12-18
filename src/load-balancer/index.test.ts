@@ -5,12 +5,15 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   buildLoadManagementProfile,
   LOAD_MANAGEMENT_PROFILE_ID,
+  LOAD_MANAGEMENT_REFRESH_MS,
   profileLimitKw,
 } from '@evtivity/load-rules/load-management-profiles';
+import { REFUSAL_BACKOFF_FIRST_MS } from '@evtivity/load-rules/load-limit-state';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger } from '../testing/fakes.js';
 import { ZoneState } from '../zone/state.js';
 import { createLoadBalancer, type LoadBalancer } from './index.js';
+import { HOLD_FALLBACK_PROFILE_ID } from './zone-hold.js';
 
 class MemoryZoneStore {
   records = { version: 0, value: '[]' as string | null };
@@ -299,7 +302,8 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
         expect(statuses.at(-1)).toMatchObject({
           configHash: null,
           budgetKw: 0,
-          bounded: true,
+          // L3: a held zone is never bounded, even with every member at 0 kW.
+          bounded: false,
           countedKw: 0,
         });
         expect(await lb.onBudget(budgetRequest(20))).toBe('Rejected');
@@ -347,6 +351,90 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
       state.connected('CS2');
       await run(1_000);
       expect(held()).toEqual([['CS2', 0, 'W']]);
+    });
+
+    /** The unit and profile id of a sent limit. */
+    function unitAndId(payload: Record<string, unknown> | undefined): [unknown, unknown] {
+      const profile = payload?.['chargingProfile'] as
+        { id: unknown; chargingSchedule: { chargingRateUnit: unknown }[] } | undefined;
+      return [profile?.chargingSchedule[0]?.chargingRateUnit, profile?.id];
+    }
+
+    it('M1: a hold refused in W goes out in A next, and stays in A once accepted', async () => {
+      replyOf = () => (unitAndId(sent.at(-1)?.payload)[0] === 'W' ? 'Rejected' : 'Accepted');
+      await restartHeld(() => 'not json');
+      await run();
+      expect(held()).toEqual([
+        ['CS1', 0, 'W'],
+        ['CS2', 0, 'W'],
+      ]);
+      sent = [];
+      await run(REFUSAL_BACKOFF_FIRST_MS + 1_000);
+      expect(held()).toEqual([
+        ['CS1', 0, 'A'],
+        ['CS2', 0, 'A'],
+      ]);
+      expect(statuses.at(-1)).toMatchObject({ countedKw: 0 });
+      sent = [];
+      await run(LOAD_MANAGEMENT_REFRESH_MS);
+      expect(held()).toEqual([
+        ['CS1', 0, 'A'],
+        ['CS2', 0, 'A'],
+      ]);
+    });
+
+    it('M1: a hold refused under its profile id in both units goes out under the fallback id', async () => {
+      replyOf = () =>
+        unitAndId(sent.at(-1)?.payload)[1] === LOAD_MANAGEMENT_PROFILE_ID ? 'Rejected' : 'Accepted';
+      state.disconnected('CS2');
+      await restartHeld(() => 'not json');
+      await run();
+      await run(REFUSAL_BACKOFF_FIRST_MS + 1_000);
+      await run(2 * REFUSAL_BACKOFF_FIRST_MS + 1_000);
+      expect(sent.map((s) => unitAndId(s.payload))).toEqual([
+        ['W', LOAD_MANAGEMENT_PROFILE_ID],
+        ['A', LOAD_MANAGEMENT_PROFILE_ID],
+        ['A', HOLD_FALLBACK_PROFILE_ID],
+      ]);
+      expect(statuses.at(-1)).toMatchObject({ countedKw: 0 });
+      sent = [];
+      await run(LOAD_MANAGEMENT_REFRESH_MS);
+      expect(sent.map((s) => unitAndId(s.payload))).toEqual([['A', HOLD_FALLBACK_PROFILE_ID]]);
+    });
+
+    it('L1: a valid configuration carries a held record over from the OCPP id', async () => {
+      await restartHeld(() => 'not json');
+      await run();
+      const zone = zoneConfig('d'.repeat(64));
+      const circuit = (zone['root'] as { children: { stations: Record<string, unknown>[] }[] })
+        .children[0];
+      for (const s of circuit?.stations ?? []) {
+        s['profileId'] = 2_000_000_000;
+        s['profileIdReported'] = true;
+      }
+      expect(await lb.onZoneConfig(zone)).toBe('Accepted');
+      startSession('CS1', 'T1');
+      await run(10_000);
+      const rows = JSON.parse(store.records.value ?? '[]') as {
+        stationDbId: string;
+        limit: { sentProfileIds?: number[] };
+      }[];
+      expect(rows.map((r) => r.stationDbId).sort()).toEqual(['sta_1', 'sta_2']);
+      expect(rows.find((r) => r.stationDbId === 'sta_1')?.limit.sentProfileIds).toEqual([
+        LOAD_MANAGEMENT_PROFILE_ID,
+        2_000_000_000,
+      ]);
+    });
+
+    it('L2: a 1.6 member cut off while held is in force only once its hold is accepted', async () => {
+      replyOf = () => 'Rejected';
+      await restartHeld(() => 'not json');
+      expect(await lb.cutOffLimits.putInForce('CS1')).toBe('pending');
+      await run();
+      expect(await lb.cutOffLimits.putInForce('CS1')).toBe('pending');
+      replyOf = () => 'Accepted';
+      await run(REFUSAL_BACKOFF_FIRST_MS + 1_000);
+      expect(await lb.cutOffLimits.putInForce('CS1')).toBe('in_force');
     });
 
     it('I3: each hold is recorded before it is sent, and a failed write sends nothing', async () => {

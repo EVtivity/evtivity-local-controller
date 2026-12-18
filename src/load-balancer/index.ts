@@ -17,7 +17,6 @@ import {
   limitInBackoff,
   limitTransition,
   UNKNOWN_LIMIT,
-  type LimitRecord,
 } from '@evtivity/load-rules/load-limit-state';
 import { cutsBeforeRaises, stationProfileWatts } from '@evtivity/load-rules/load-management-rules';
 import {
@@ -37,6 +36,8 @@ import type { ZoneState } from '../zone/state.js';
 import { ZoneBudget, type BudgetStore } from './zone-budget.js';
 import { ZoneRecords, type ZoneRecordStore } from './zone-records.js';
 import { readStoredZone, validZone, type StoredZone } from './stored-zone.js';
+import { entryAfterReply } from './limit-replies.js';
+import { carryHeldRecords, holdRate } from './zone-hold.js';
 import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
 
 /**
@@ -158,30 +159,21 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     o.state.setCeilings(ceilings);
   };
 
+  /** Each member's entry after the replies to its commands (`entryAfterReply`). */
   const withReplies = (
     entries: readonly AppliedAllocation[],
     commands: readonly StationCommand[],
     replies: readonly LimitReply[],
     atMs: number,
   ): AppliedAllocation[] => {
-    const byStation = new Map<string, LimitRecord>();
-    for (const entry of entries) byStation.set(entry.stationDbId, entry.limit);
+    const byStation = new Map(entries.map((e) => [e.stationDbId, e]));
     commands.forEach((c, i) => {
-      const record = byStation.get(c.stationDbId) ?? UNKNOWN_LIMIT;
-      const reply = replies[i] ?? 'timeout';
-      byStation.set(
-        c.stationDbId,
-        limitTransition(
-          record,
-          reply === 'accepted'
-            ? { type: 'accepted', commandId: c.commandId, atMs }
-            : reply === 'rejected'
-              ? { type: 'rejected', commandId: c.commandId, atMs }
-              : { type: 'timeout', commandId: c.commandId, atMs },
-        ),
-      );
+      const entry = byStation.get(c.stationDbId);
+      if (entry != null) {
+        byStation.set(c.stationDbId, entryAfterReply(entry, c, replies[i] ?? 'timeout', atMs));
+      }
     });
-    return entries.map((e) => ({ ...e, limit: byStation.get(e.stationDbId) ?? e.limit }));
+    return entries.map((e) => byStation.get(e.stationDbId) ?? e);
   };
 
   const send = (commands: readonly StationCommand[]): Promise<LimitReply[]> =>
@@ -217,7 +209,8 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       schemaVersion: 1,
       configHash: zone?.hash ?? null,
       budgetKw,
-      bounded: countedKw != null && countedKw <= budgetKw + EPSILON_KW,
+      // U4: a held zone is never bounded; a member it has no record of may be missing.
+      bounded: stored.kind === 'valid' && countedKw != null && countedKw <= budgetKw + EPSILON_KW,
       countedKw,
       members: list,
     };
@@ -231,10 +224,10 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     let version = read.version;
     const booted = new Set(o.state.takeBooted());
     // R7: a reboot may have dropped every profile; the record counts at the rating again.
-    const previous = expireWaits(read.entries, nowMs).map((e) =>
+    const ids = new Map(configStations(zone.root).map((s) => [s.stationId, s.id]));
+    const previous = carryHeldRecords(expireWaits(read.entries, nowMs), ids).map((e) =>
       booted.has(e.stationId) ? { ...e, limit: limitTransition(e.limit, { type: 'boot' }) } : e,
     );
-    const ids = new Map(configStations(zone.root).map((s) => [s.stationId, s.id]));
     const reserveIds = new Set(
       [...reserve.keys()].flatMap((stationId) => {
         const id = ids.get(stationId);
@@ -377,18 +370,11 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     o.reportStatus(statusOf(entries, o.scheduler.now()));
   };
 
-  /** The unit a held member gets: the one its record last went out in, A after a W refusal. */
-  const holdUnit = (entry: AppliedAllocation | undefined): 'A' | 'W' => {
-    if (entry?.rejectedUnits?.includes('W') === true) return 'A';
-    if (entry?.rejectedUnits?.includes('A') === true) return 'W';
-    return entry?.limit.sentKw != null && entry.limit.sentInW !== true ? 'A' : 'W';
-  };
-
   /**
    * U4 (F1): the stored configuration is unreadable, so the zone tree is unknown and its budget
-   * counts as 0. Every connected member is held at 0 kW under the profile id and in the unit its
-   * record shows (a member without a record: the default id, in W), each limit recorded before it
-   * is sent (I3). The members keep their records, so a valid configuration starts from them.
+   * counts as 0. Every connected member is held at 0 kW in the unit and under the profile id of
+   * `holdRate`, each limit recorded before it is sent (I3). A member without a record gets one
+   * under its OCPP id; the next valid configuration carries it over (`carryHeldRecords`).
    */
   const hold = async (nowMs: number): Promise<void> => {
     const read = await records.read();
@@ -425,11 +411,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       ) {
         continue;
       }
-      const unit = holdUnit(prev);
-      const profileId =
-        record?.sentProfileIds != null && record.sentProfileIds.length > 0
-          ? Math.min(...record.sentProfileIds)
-          : LOAD_MANAGEMENT_PROFILE_ID;
+      const { rateUnit: unit, profileId } = holdRate(prev);
       const previousKw = mightEnforceKw(prev, { nowMs });
       commands.push({
         stationDbId: entry.stationDbId,
