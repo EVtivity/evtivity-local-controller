@@ -41,6 +41,7 @@ import { openStore, type Store } from './store/index.js';
 import { ZONE_CONFIG_MESSAGE_ID, ZONE_STATUS_MESSAGE_ID } from './zone/config.js';
 import { effectiveZoneText, storeZoneText } from './zone/effective.js';
 import { Admission } from './bridge/admission.js';
+import { memberGuard } from './zone/member-guard.js';
 import { SERVER_TLS_KEY, parseStoredServerTls } from './lib/server-certificate.js';
 import { ZoneState } from './zone/state.js';
 
@@ -329,6 +330,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     pingIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'WebSocketPingInterval'),
     credentials,
     isMember: (id) => admission.has(id),
+    hasRoom: (id) => admission.hasRoom(id),
     ...(keys.lcClient === undefined ? {} : { lcClient: keys.lcClient }),
     offline: {
       owed: async (stationId) =>
@@ -390,6 +392,18 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         },
       },
       onBootRefused: dropCredentials,
+      // The member command guard runs in both modes (plan 7, U5) on every member the controller
+      // limits, whatever any CSMS sends; calls to other members pass unchanged (LCD-39).
+      guard: {
+        decide: (stationId, protocol, action, payload) =>
+          balancer.limitsMember(stationId)
+            ? memberGuard(protocol, action, payload, balancer.controllerProfileIds(stationId))
+            : { kind: 'forward' },
+        makeRoom: (stationId, deadlineMs) => balancer.makeRoom(stationId, deadlineMs),
+        clearDone: (stationId) => {
+          balancer.clearDone(stationId);
+        },
+      },
       observe: {
         call: (stationId, action, payload) => {
           zoneState.observeCall(stationId, action, payload, scheduler.now());

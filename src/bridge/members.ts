@@ -69,6 +69,11 @@ export interface MemberConnectionsOptions {
   cutOff?: CutOffProcedure;
   /** Reconnect jitter; Math.random by default. */
   random?: () => number;
+  /**
+   * Whether one more station may take a member slot (open admission's MAX_MEMBERS). Checked in the
+   * same synchronous step that takes the slot (`#pending`), so concurrent upgrades cannot all pass.
+   */
+  hasRoom?: (stationId: string) => boolean;
   /** A member's CSMS socket opened (true) or closed (false): the CSMS reachability signal. */
   onCsmsSocket?: (stationId: string, open: boolean) => void;
 }
@@ -168,9 +173,14 @@ export class MemberConnections implements MemberLinkGate {
     }
   }
 
-  /** The stations connected now (live pairs). */
+  /**
+   * The stations holding a member slot: live pairs and admissions still waiting on their CSMS
+   * side. A slot is taken when the admission starts and freed when it fails, is aborted or the
+   * pair ends.
+   */
   stationIds(): string[] {
-    return [...this.#live.values()].filter((l) => !l.ended).map((l) => l.pair.stationId);
+    const live = [...this.#live.values()].filter((l) => !l.ended).map((l) => l.pair.stationId);
+    return [...new Set([...live, ...this.#pending.keys()])];
   }
 
   /** How many members have their CSMS socket open now. */
@@ -252,6 +262,10 @@ export class MemberConnections implements MemberLinkGate {
     }
     const auth = this.#authFor(request);
     if (auth === null) return { accept: false, status: 401, reason: 'no credentials to relay' };
+    // The room check and the slot (`#pending`) are one synchronous step: no await in between.
+    if (this.#o.hasRoom?.(stationId) === false) {
+      return { accept: false, status: 503, reason: 'member limit reached', replaced };
+    }
     this.#o.states.move(stationId, 'pending_csms');
     // A profile 3 station relays no password, so nothing is cached for it (LC.052 is profile 2).
     const basic = auth.kind === 'basic' ? request.credentials.basic : undefined;

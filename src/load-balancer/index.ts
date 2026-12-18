@@ -37,7 +37,8 @@ import { ZoneBudget, type BudgetStore } from './zone-budget.js';
 import { ZoneRecords, type ZoneRecordStore } from './zone-records.js';
 import { readStoredZone, validZone, type StoredZone } from './stored-zone.js';
 import { entryAfterReply } from './limit-replies.js';
-import { carryHeldRecords, holdRate } from './zone-hold.js';
+import { HOLD_FALLBACK_PROFILE_ID, carryHeldRecords, holdRate } from './zone-hold.js';
+import { roomForRating } from './clear-room.js';
 import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
 
 /**
@@ -75,6 +76,24 @@ export interface LoadBalancer {
   onBudgetClear(request: Record<string, unknown>): Promise<'Accepted' | 'Unknown'>;
   /** A cycle soon (a session started or ended, a member booted or connected). */
   trigger(): void;
+  /**
+   * The member command guard (Universal mode plan 6.3, U5): counts the member at its rating from
+   * now on (pinned, like a boot every cycle) and resolves true once a finished cycle has every cut
+   * accepted and room for it at its rating on every node of its path; false at the deadline, or at
+   * once while the zone holds every member at 0 kW. Without a zone it resolves true: the
+   * controller holds no limit on the member.
+   */
+  makeRoom(stationId: string, deadlineMs: number): Promise<boolean>;
+  /** The CSMS clear went out: the member stays pinned until its limit is accepted again. */
+  clearDone(stationId: string): void;
+  /** Every profile id the controller may hold on a member (the guard's refusals). */
+  controllerProfileIds(stationId: string): Set<number>;
+  /**
+   * True while the controller limits the member: power sharing is on and the member is in the
+   * zone, or the zone holds every member at 0 kW. The guard protects only such a limit; calls to
+   * any other member pass unchanged (LCD-39).
+   */
+  limitsMember(stationId: string): boolean;
   /** Resolves once the running cycle, if any, ended. */
   idle(): Promise<void>;
   /** The 1.6 cut-off limits of plan 7.8 (the hook of LCD-47). */
@@ -135,6 +154,43 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   let again = false;
   let closed = false;
   let timer: TimerHandle | undefined;
+  /** Members counted at their rating while a CSMS clear of their limit waits or runs (U5). */
+  const pinned = new Set<string>();
+  /** Pinned members whose clear went out: unpinned once their limit is accepted again. */
+  const afterClear = new Set<string>();
+  const roomWaiters = new Map<string, { deadlineMs: number; resolve: (room: boolean) => void }>();
+  /** The records of the last finished cycle, for the guard's profile ids. */
+  let lastEntries: readonly AppliedAllocation[] = [];
+  /** After a finished cycle: answer the room waiters, unpin the members whose limit holds again. */
+  const afterCycle = (
+    entries: readonly AppliedAllocation[],
+    cutsPending: boolean,
+    nowMs: number,
+  ): void => {
+    lastEntries = entries;
+    const zone = validZone(stored);
+    for (const [stationId, waiter] of roomWaiters) {
+      const room =
+        zone != null &&
+        !cutsPending &&
+        roomForRating(zone.root, stationId, entries, zoneKw(), nowMs);
+      if (room) {
+        roomWaiters.delete(stationId);
+        waiter.resolve(true);
+      } else if (nowMs >= waiter.deadlineMs) {
+        roomWaiters.delete(stationId);
+        pinned.delete(stationId);
+        waiter.resolve(false);
+      }
+    }
+    for (const stationId of afterClear) {
+      const entry = entries.find((e) => e.stationId === stationId);
+      if (entry?.limit.state === 'accepted') {
+        afterClear.delete(stationId);
+        pinned.delete(stationId);
+      }
+    }
+  };
   /** 1.6 members held in a cut-off reserve (OCPP ids): whether their reserve limit holds. */
   const reserve = new Map<string, boolean>();
 
@@ -227,7 +283,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     const zone = stored.zone;
     const read = await records.read();
     let version = read.version;
-    const booted = new Set(o.state.takeBooted());
+    const booted = new Set([...o.state.takeBooted(), ...pinned]);
     // R7: a reboot may have dropped every profile; the record counts at the rating again.
     const ids = new Map(configStations(zone.root).map((s) => [s.stationId, s.id]));
     const previous = carryHeldRecords(expireWaits(read.entries, nowMs), ids).map((e) =>
@@ -365,6 +421,11 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       }
     }
     if (!raisesSent) for (const c of raised) pending.add(c.stationDbId);
+    afterCycle(
+      entries,
+      loweredReplies.some((reply) => reply !== 'accepted'),
+      o.scheduler.now(),
+    );
     // A reserved 1.6 member is closed only once the limit computed with its reserve holds.
     const byId = new Map(entries.map((e) => [e.stationDbId, e]));
     for (const stationId of reserve.keys()) {
@@ -384,7 +445,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   const hold = async (nowMs: number): Promise<void> => {
     const read = await records.read();
     let version = read.version;
-    const booted = new Set(o.state.takeBooted());
+    const booted = new Set([...o.state.takeBooted(), ...pinned]);
     const previous = expireWaits(read.entries, nowMs).map((e) =>
       booted.has(e.stationId) ? { ...e, limit: limitTransition(e.limit, { type: 'boot' }) } : e,
     );
@@ -450,6 +511,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
         record?.state === 'accepted' && record.sentKw != null && record.sentKw <= EPSILON_KW,
       );
     }
+    afterCycle(entries, true, o.scheduler.now());
     o.reportStatus(statusOf(entries, o.scheduler.now()));
   };
 
@@ -548,6 +610,45 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       return 'Accepted';
     },
     trigger: soon,
+    makeRoom(stationId, deadlineMs) {
+      if (!o.active() || stored.kind === 'none') return Promise.resolve(true);
+      if (stored.kind === 'unreadable' || closed) return Promise.resolve(false);
+      roomWaiters.get(stationId)?.resolve(false);
+      pinned.add(stationId);
+      const decided = new Promise<boolean>((resolve) => {
+        roomWaiters.set(stationId, { deadlineMs, resolve });
+      });
+      // A deadline with no cycle finishing after it still answers.
+      o.scheduler.after(Math.max(0, deadlineMs - o.scheduler.now()), () => {
+        const waiter = roomWaiters.get(stationId);
+        if (waiter === undefined) return;
+        roomWaiters.delete(stationId);
+        pinned.delete(stationId);
+        waiter.resolve(false);
+      });
+      soon();
+      return decided;
+    },
+    clearDone(stationId) {
+      if (!pinned.has(stationId)) return;
+      afterClear.add(stationId);
+      soon();
+    },
+    limitsMember(stationId) {
+      if (!o.active() || stored.kind === 'none') return false;
+      if (stored.kind === 'unreadable') return true;
+      return configStations(stored.zone.root).some((s) => s.stationId === stationId);
+    },
+    controllerProfileIds(stationId) {
+      const ids = new Set<number>([LOAD_MANAGEMENT_PROFILE_ID, HOLD_FALLBACK_PROFILE_ID]);
+      const zone = validZone(stored);
+      for (const s of zone == null ? [] : configStations(zone.root)) {
+        if (s.stationId === stationId) ids.add(s.profileId);
+      }
+      const entry = lastEntries.find((e) => e.stationId === stationId);
+      for (const id of entry?.limit.sentProfileIds ?? []) ids.add(id);
+      return ids;
+    },
     idle: () => running ?? Promise.resolve(),
     cutOffLimits: {
       putInForce(stationId: string): Promise<CutOffLimitState> {

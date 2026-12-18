@@ -9,7 +9,8 @@ import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger } from '../testing/fakes.js';
 import type { AdmitRequest } from '../station-server/index.js';
 import { ConnectionStates, IllegalTransition, connectionTransition } from './connection-state.js';
-import { MemberList, parseMemberList } from './member-list.js';
+import { Admission } from './admission.js';
+import { MAX_MEMBERS, MemberList, parseMemberList } from './member-list.js';
 import { MemberConnections } from './members.js';
 
 const request: AdmitRequest = {
@@ -358,5 +359,86 @@ describe('admission rechecked after the CSMS handshake (L4)', () => {
     accepted.onAbandon();
     expect(csms.closes).toEqual([1000]);
     expect(states.get('CS01')).toBe('closed');
+  });
+});
+
+describe('open admission slots (Universal mode plan 5.1, MAX_MEMBERS)', () => {
+  function openAdmission() {
+    const states = new ConnectionStates(
+      { setConnectionState: () => Promise.resolve() },
+      memoryLogger().logger,
+    );
+    const releases: ((r: CsmsConnectResult) => void)[] = [];
+    const slots: { members?: MemberConnections } = {};
+    const admission = new Admission({
+      mode: 'universal',
+      store: { internal: (key) => (key === 'lc:admission' ? 'open' : undefined) },
+      memberList: new MemberList({
+        internal: () => undefined,
+        setInternal: () => Promise.resolve(),
+      }),
+      connected: () => slots.members?.stationIds() ?? [],
+    });
+    const members = new MemberConnections({
+      csmsBaseUrl: 'wss://csms.test/ocpp',
+      csmsCa: 'ca',
+      scheduler: new ManualScheduler(),
+      logger: memoryLogger().logger,
+      states,
+      handshakeTimeoutS: () => 30,
+      pingIntervalS: () => 0,
+      isMember: (id) => admission.has(id),
+      hasRoom: (id) => admission.hasRoom(id),
+      createSession: () => ({
+        stop: () => undefined,
+        callStation: () => Promise.reject(new Error('none')),
+        mode: () => 'online',
+        csmsLost: () => undefined,
+        csmsBack: () => Promise.resolve('online'),
+        resumeDrain: () => undefined,
+      }),
+      connect: () =>
+        new Promise((resolve) => {
+          releases.push(resolve);
+        }),
+    });
+    slots.members = members;
+    const admit = (id: string) =>
+      members.admit({
+        ...request,
+        stationId: id,
+        credentials: { basic: { header: 'Basic x', username: id, password: 'p' } },
+      });
+    return { members, releases, admit };
+  }
+
+  it('concurrent upgrades with MAX_MEMBERS - 1 slots taken admit exactly one', async () => {
+    const { members, releases, admit } = openAdmission();
+    for (let i = 0; i < MAX_MEMBERS - 1; i++) void admit(`S${String(i)}`);
+    expect(members.stationIds()).toHaveLength(MAX_MEMBERS - 1);
+    const racing = ['N1', 'N2', 'N3', 'N4', 'N5'].map((id) => admit(id));
+    expect(releases).toHaveLength(MAX_MEMBERS);
+    const refused = await Promise.all(racing.slice(1));
+    for (const decision of refused) {
+      expect(decision).toMatchObject({
+        accept: false,
+        status: 503,
+        reason: 'member limit reached',
+      });
+    }
+    expect(members.stationIds()).toHaveLength(MAX_MEMBERS);
+    expect(members.stationIds()).toContain('N1');
+  });
+
+  it('a failed admission frees its slot', async () => {
+    const { members, releases, admit } = openAdmission();
+    const first: Promise<unknown>[] = [];
+    for (let i = 0; i < MAX_MEMBERS; i++) first.push(admit(`S${String(i)}`));
+    expect(await admit('LATE')).toMatchObject({ accept: false, status: 503 });
+    releases[0]?.({ ok: false, reason: 'unauthorized', status: 401 });
+    expect(await first[0]).toMatchObject({ accept: false, status: 401 });
+    expect(members.stationIds()).toHaveLength(MAX_MEMBERS - 1);
+    void admit('LATE');
+    expect(releases).toHaveLength(MAX_MEMBERS + 1);
   });
 });

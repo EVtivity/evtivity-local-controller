@@ -14,7 +14,7 @@ import { waitFor } from '../../src/testing/csms-stub.js';
 import { startTestController, type TestController } from '../../src/testing/controller.js';
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
 import { connectStation } from '../../src/testing/station.js';
-import { thirdPartyCsms } from '../../src/testing/third-party-csms.js';
+import { callMember, thirdPartyCsms } from '../../src/testing/third-party-csms.js';
 import { LAYOUT } from '../../src/testing/layout.js';
 import { compileLocalLayout } from '../../src/zone/local-layout.js';
 
@@ -209,5 +209,166 @@ describe('Universal mode power sharing on the local layout (plan 5.2, U1, U2, U4
     startTx(one.socket, 'TX1');
     await waitFor(() => limits.length > 0, 'the hold', 15_000);
     expect(limits.every((l) => l === 0)).toBe(true);
+  });
+});
+
+/** Every CALL any station got, in arrival order across stations. */
+const timeline: { stationId: string; action: string; payload: Record<string, unknown> }[] = [];
+
+/** Every CALL a station got, by action, answered by `answer` (Accepted by default). */
+function callsOf(
+  socket: WebSocket,
+  stationId: string,
+  answer: (action: string, payload: Record<string, unknown>) => unknown = () => ({
+    status: 'Accepted',
+  }),
+): { action: string; payload: Record<string, unknown> }[] {
+  const calls: { action: string; payload: Record<string, unknown> }[] = [];
+  socket.on('message', (raw: Buffer) => {
+    const msg = JSON.parse(raw.toString()) as unknown[];
+    if (msg[0] !== 2) return;
+    const action = String(msg[2]);
+    const payload = msg[3] as Record<string, unknown>;
+    calls.push({ action, payload });
+    timeline.push({ stationId, action, payload });
+    socket.send(JSON.stringify([3, msg[1], answer(action, payload)]));
+  });
+  return calls;
+}
+
+function limitA(payload: Record<string, unknown>): number {
+  const profile = payload['chargingProfile'] as Record<string, unknown>;
+  const schedule = (profile['chargingSchedule'] as Record<string, unknown>[])[0];
+  return (schedule?.['chargingSchedulePeriod'] as { limit: number }[])[0]?.limit ?? Number.NaN;
+}
+
+describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, Tasks 12 and 13)', () => {
+  async function zoneWithTwo() {
+    lc = await startTestController({
+      pki,
+      csmsUrl: csms.url,
+      mode: 'universal',
+      seed: { ...FUNCTIONS, 'lc:localZone': localZone() },
+    });
+    const one = await station('CS01');
+    const two = await station('CS02');
+    if (!one.ok || !two.ok) throw new Error('stations refused');
+    const calls1 = callsOf(one.socket, 'CS01', (action) =>
+      action === 'SetVariables'
+        ? {
+            setVariableResult: [
+              {
+                attributeStatus: 'Accepted',
+                component: { name: 'OCPPCommCtrlr' },
+                variable: { name: 'HeartbeatInterval' },
+              },
+            ],
+          }
+        : { status: 'Accepted' },
+    );
+    const calls2 = callsOf(two.socket, 'CS02');
+    const csms1 = await csms.waitForConnection('CS01');
+    await csms.waitForConnection('CS02');
+    return { one, two, calls1, calls2, csms1 };
+  }
+
+  it('refuses a CSMS station maximum profile and never lets the station see it', async () => {
+    const { calls1, csms1 } = await zoneWithTwo();
+    const reply = await callMember(csms1, 'SetChargingProfile', {
+      evseId: 0,
+      chargingProfile: {
+        id: 5,
+        stackLevel: 9,
+        chargingProfilePurpose: 'ChargingStationMaxProfile',
+        chargingProfileKind: 'Absolute',
+        chargingSchedule: [
+          { id: 1, chargingRateUnit: 'A', chargingSchedulePeriod: [{ startPeriod: 0, limit: 63 }] },
+        ],
+      },
+    });
+    expect(reply[0]).toBe(3);
+    expect(reply[2]).toEqual({
+      status: 'Rejected',
+      statusInfo: { reasonCode: 'LocalControllerLimit' },
+    });
+    expect(
+      calls1.some(
+        (c) =>
+          c.action === 'SetChargingProfile' &&
+          (c.payload['chargingProfile'] as { id: number }).id === 5,
+      ),
+    ).toBe(false);
+  });
+
+  it('a clear of the controller limit goes out only after the others make room, then the limit comes back', async () => {
+    const { one, two, calls1, calls2, csms1 } = await zoneWithTwo();
+    startTx(one.socket, 'TX1');
+    startTx(two.socket, 'TX2');
+    await waitFor(
+      () => calls2.some((c) => c.action === 'SetChargingProfile' && limitA(c.payload) > 18.6),
+      'CS02 above the room CS01 needs',
+      20_000,
+    );
+    const reply = callMember(csms1, 'ClearChargingProfile', {}, 30_000);
+    await waitFor(
+      () => calls1.some((c) => c.action === 'ClearChargingProfile'),
+      'the clear at CS01',
+      30_000,
+    );
+    const clearAt = calls1.findIndex((c) => c.action === 'ClearChargingProfile');
+    // When the clear reached CS01, CS02's last limit (accepted at once) left CS01's 22 kW rating
+    // free on the circuit: (34.776 - 22) kW over 230 V x 3 is 18.5 A.
+    const clearInTimeline = timeline.findIndex(
+      (t) => t.stationId === 'CS01' && t.action === 'ClearChargingProfile',
+    );
+    const before = timeline
+      .slice(0, clearInTimeline)
+      .filter((t) => t.stationId === 'CS02' && t.action === 'SetChargingProfile');
+    expect(limitA(before.at(-1)?.payload ?? {})).toBeLessThanOrEqual(18.6);
+    expect((await reply)[2]).toEqual({ status: 'Accepted' });
+    await waitFor(
+      () => calls1.slice(clearAt + 1).some((c) => c.action === 'SetChargingProfile'),
+      'the controller limit sent again',
+      20_000,
+    );
+  });
+
+  it('forwards only the SetVariables items that keep smart charging on, merging the reply', async () => {
+    const { calls1, csms1 } = await zoneWithTwo();
+    const reply = await callMember(csms1, 'SetVariables', {
+      setVariableData: [
+        {
+          component: { name: 'SmartChargingCtrlr' },
+          variable: { name: 'Enabled' },
+          attributeValue: 'false',
+        },
+        {
+          component: { name: 'OCPPCommCtrlr' },
+          variable: { name: 'HeartbeatInterval' },
+          attributeValue: '60',
+        },
+      ],
+    });
+    const results = (reply[2] as { setVariableResult: { attributeStatus: string }[] })
+      .setVariableResult;
+    expect(results.map((r) => r.attributeStatus)).toEqual(['Rejected', 'Accepted']);
+    const forwarded = calls1.find((c) => c.action === 'SetVariables');
+    expect((forwarded?.payload['setVariableData'] as unknown[]).length).toBe(1);
+  });
+
+  it('refuses a clear while the zone holds every member at 0 kW (no room)', async () => {
+    lc = await startTestController({
+      pki,
+      csmsUrl: csms.url,
+      mode: 'universal',
+      seed: { ...FUNCTIONS, 'lc:localZone': '{"schemaVersion":1,', 'lc:memberList': '["CS01"]' },
+    });
+    const one = await station('CS01');
+    if (!one.ok) throw new Error('CS01 refused');
+    const calls = callsOf(one.socket, 'CS01');
+    const csms1 = await csms.waitForConnection('CS01');
+    const reply = await callMember(csms1, 'ClearChargingProfile', {});
+    expect(reply[0]).toBe(4);
+    expect(calls.some((c) => c.action === 'ClearChargingProfile')).toBe(false);
   });
 });

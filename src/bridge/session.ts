@@ -26,6 +26,7 @@ import type { LcFunction } from '../device-model/index.js';
 import { droppableWhenFull, type OfflineQueue } from '../offline-queue/index.js';
 import type { StatusRow } from '../store/core.js';
 import type { MemberPair } from './members.js';
+import { mergeSetVariablesResult, type GuardDecision } from '../zone/member-guard.js';
 
 /** What the bridge persists (the store's FULL connection). */
 export interface BridgeStore {
@@ -97,6 +98,11 @@ export interface BridgeDeps {
    * Reads the member's messages for the zone state (plan 10.2 inputs): every CALL the station
    * sends, relayed or answered locally, and the CSMS's result to a relayed one. Reading only.
    */
+  /**
+   * The member command guard (Universal mode plan 7, U5): decides each CSMS call to the member,
+   * and makes room in the zone before a clear that removes the controller's limit goes out.
+   */
+  guard?: MemberGuardHooks;
   observe?: {
     call(stationId: string, action: string, payload: Record<string, unknown>): void;
     result(
@@ -107,6 +113,23 @@ export interface BridgeDeps {
     ): void;
   };
 }
+
+/** What the bridge needs of the member command guard. */
+export interface MemberGuardHooks {
+  decide(
+    stationId: string,
+    protocol: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): GuardDecision;
+  /** Resolves true once the zone counts the member at its rating within every limit. */
+  makeRoom(stationId: string, deadlineMs: number): Promise<boolean>;
+  /** The station answered (or never answered) the clear: the controller sends its limit again. */
+  clearDone(stationId: string): void;
+}
+
+/** Time kept from the CSMS's MessageTimeout for the reply after a clear waited for room. */
+export const GUARD_REPLY_MARGIN_MS = 5_000;
 
 /** How a pair handles station calls now (plan 12, table 7.4). */
 export type SessionMode = 'online' | 'offline' | 'draining';
@@ -305,6 +328,13 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     }
   };
   const proxy = (): boolean => deps.functions().includes('Proxy');
+  /** CSMS SetVariables calls forwarded with refused items left out: merged on the reply. */
+  const guardMerges = new Map<
+    string,
+    { forwarded: number[]; refused: Map<number, Record<string, unknown>> }
+  >();
+  /** Clears that may remove the controller's limit, forwarded after room was made. */
+  const guardClears = new Map<string, TimerHandle>();
   /** The zone state reads only: an error there is logged and never stops the relay. */
   /** 1.6 StartTransaction calls relayed in Proxy mode, until the CSMS's reply (U2). */
   const proxyStarts = new Map<string, Record<string, unknown>>();
@@ -567,6 +597,21 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       // LC.130: a reply to a CSMS call that arrives while the CSMS is away is neither stored
       // nor forwarded later.
       if (mode === 'offline' || csms === undefined) return;
+      const merge = guardMerges.get(message[1]);
+      guardMerges.delete(message[1]);
+      endGuardClear(message[1]);
+      if (merge !== undefined && isCallResult(message)) {
+        csms.send(
+          JSON.stringify(
+            createCallResult(
+              message[1],
+              mergeSetVariablesResult(message[2], merge.forwarded, merge.refused),
+            ),
+          ),
+          { binary: false },
+        );
+        return;
+      }
       csms.send(data, { binary: false });
       return;
     }
@@ -592,9 +637,90 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     if (mode !== 'offline') csms?.send(data, { binary: false });
   };
 
+  const endGuardClear = (id: string): void => {
+    const timer = guardClears.get(id);
+    if (timer === undefined) return;
+    timer.cancel();
+    guardClears.delete(id);
+    deps.guard?.clearDone(stationId);
+  };
+
+  /** Answers a CSMS call on the member's CSMS socket without the station (the guard). */
+  const answerCsms = (frame: unknown[]): void => {
+    if (csms?.readyState === csms?.OPEN) csms?.send(JSON.stringify(frame), { binary: false });
+  };
+
+  /** The member command guard on a CSMS call; true when the guard took the frame over. */
+  const guarded = (data: Buffer): boolean => {
+    const guard = deps.guard;
+    if (guard === undefined) return false;
+    const message = parseFrame(data.toString('utf8'));
+    if (message === null || !isCall(message)) return false;
+    const [, id, action, payload] = message;
+    let decision: GuardDecision;
+    try {
+      decision = guard.decide(stationId, protocol, action, payload);
+    } catch (err) {
+      // Fail closed: a guard that cannot decide refuses the call (U5).
+      deps.logger.error({ err, stationId, action }, 'member command guard failed; call refused');
+      answerCsms(createCallError(id, errorCodeForProtocol('InternalError', protocol), 'refused'));
+      return true;
+    }
+    switch (decision.kind) {
+      case 'forward':
+        return false;
+      case 'answer':
+        deps.logger.info({ stationId, action }, 'CSMS call refused by the member command guard');
+        answerCsms(createCallResult(id, decision.payload));
+        return true;
+      case 'forwardItems':
+        guardMerges.set(id, { forwarded: decision.forwarded, refused: decision.refused });
+        toStation(JSON.stringify([2, id, action, decision.payload]));
+        return true;
+      case 'forwardAfterRoom': {
+        const deadline =
+          deps.scheduler.now() + deps.messageTimeoutS() * 1000 - GUARD_REPLY_MARGIN_MS;
+        guard.makeRoom(stationId, deadline).then(
+          (room) => {
+            if (stopped) return;
+            if (!room) {
+              deps.logger.warn({ stationId, action }, 'no room to clear the controller limit');
+              answerCsms(
+                createCallError(
+                  id,
+                  errorCodeForProtocol('GenericError', protocol),
+                  'local controller limit in force; no room to clear it now',
+                ),
+              );
+              guard.clearDone(stationId);
+              return;
+            }
+            // The limit goes out again once the station answered the clear, or after the timeout.
+            guardClears.set(
+              id,
+              deps.scheduler.after(deps.messageTimeoutS() * 1000, () => {
+                endGuardClear(id);
+              }),
+            );
+            toStation(data);
+          },
+          (err: unknown) => {
+            deps.logger.error({ err, stationId }, 'room for a clear not made; clear refused');
+            answerCsms(
+              createCallError(id, errorCodeForProtocol('InternalError', protocol), 'refused'),
+            );
+            guard.clearDone(stationId);
+          },
+        );
+        return true;
+      }
+    }
+  };
+
   const fromCsms = (raw: RawData, isBinary: boolean): void => {
     if (isBinary) return;
     const data = asBuffer(raw);
+    if (guarded(data)) return;
     if (proxy()) {
       if (proxyStarts.size > 0) {
         const reply = parseFrame(data.toString('utf8'));

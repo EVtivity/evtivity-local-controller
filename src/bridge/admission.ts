@@ -18,7 +18,10 @@ export interface AdmissionOptions {
   mode: ControllerMode;
   store: AdmissionStore;
   memberList: MemberList;
-  /** The stations connected now (open admission counts them against MAX_MEMBERS). */
+  /**
+   * The stations holding a member slot now, live or still waiting on their CSMS side (open
+   * admission counts them against MAX_MEMBERS).
+   */
   connected: () => string[];
 }
 
@@ -62,6 +65,16 @@ export class Admission {
         return connected.includes(stationId) || connected.length < MAX_MEMBERS;
       }
     }
+  }
+
+  /**
+   * Open admission's slot check, run by the member connections in the step that takes the slot:
+   * a station already holding one keeps it, another needs fewer than MAX_MEMBERS taken.
+   */
+  hasRoom(stationId: string): boolean {
+    if (this.kind() !== 'open') return true;
+    const taken = this.#o.connected();
+    return taken.includes(stationId) || taken.length < MAX_MEMBERS;
   }
 
   /** The admitted stations: the list, the layout's, or (open) the ones connected now. */

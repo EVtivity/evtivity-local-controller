@@ -91,7 +91,7 @@ function liveStation(
   };
 }
 
-function subtreeFixedKw(node: HierarchyNode): number {
+export function subtreeFixedKw(node: HierarchyNode): number {
   return node.children.reduce((sum, child) => sum + subtreeFixedKw(child), ownFixedKw(node));
 }
 
