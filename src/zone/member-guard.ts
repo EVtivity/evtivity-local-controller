@@ -41,13 +41,15 @@ export const GUARD_REASON = 'LocalControllerLimit';
  * the schema enumerates them; any other value, in any spelling, is refused (fail closed).
  */
 const FORWARDED_PURPOSES = new Set(['TxProfile', 'TxDefaultProfile', 'PriorityCharging']);
-/** Purposes a clear may name and still leave the controller's limit (exact schema spelling). */
+/**
+ * Purposes a clear may name and still leave the controller's limit (exact schema spelling). Any
+ * other value counts as one that may remove it, so the clear waits for room.
+ */
 const OTHER_PURPOSES = new Set([
   'TxProfile',
   'TxDefaultProfile',
   'PriorityCharging',
   'LocalGeneration',
-  'ChargingStationExternalConstraints',
 ]);
 /** The stack level of the controller's limit profile (`LOAD_MANAGEMENT_STACK_LEVEL`). */
 const LIMIT_STACK_LEVEL = 1;
