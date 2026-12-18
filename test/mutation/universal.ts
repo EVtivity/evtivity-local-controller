@@ -429,6 +429,34 @@ const MUTATIONS: Mutation[] = [
     tests: [],
     command: INTEGRATION('mode-switch'),
   },
+  {
+    name: 'UM57 property: a station maximum profile reaches a member (U5)',
+    file: 'src/zone/member-guard.ts',
+    from: "    if (refused) return { kind: 'answer', payload: v16 ? refused16 : refused2x };\n",
+    to: '',
+    tests: ['test/property/member-guard.test.ts'],
+  },
+  {
+    name: 'UM58 property: a clear waits for no room (U1, U5)',
+    file: 'src/load-balancer/index.ts',
+    from: '      const token = randomUUID();\n      const pin = pins.get(stationId)',
+    to: '      return Promise.resolve(randomUUID());\n      const token = randomUUID();\n      const pin = pins.get(stationId)',
+    tests: ['test/property/member-guard.test.ts'],
+  },
+  {
+    name: 'UM59 property: the room check leaves out the rating (U1)',
+    file: 'src/load-balancer/clear-room.ts',
+    from: '    let counted = ratingKw + subtreeFixedKw(node);',
+    to: '    let counted = subtreeFixedKw(node);',
+    tests: ['test/property/member-guard.test.ts'],
+  },
+  {
+    name: 'UM60 property: smart charging off reaches a member (U5)',
+    file: 'src/zone/member-guard.ts',
+    from: '      const disablesLimits =',
+    to: '      const disablesLimits = false &&',
+    tests: ['test/property/member-guard.test.ts'],
+  },
 ];
 
 runMutations(MUTATIONS, process.argv);
