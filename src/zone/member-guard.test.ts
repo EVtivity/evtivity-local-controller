@@ -7,6 +7,7 @@ import {
   memberGuard,
   mergeSetVariablesResult,
   profileRefused,
+  READING_INTERVAL_MAX_S,
   type GuardDecision,
 } from './member-guard.js';
 
@@ -297,6 +298,54 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
           reaches(memberGuard('ocpp1.6', 'ChangeConfiguration', { key, value: '1' }, IDS)),
         ).toBe(false);
       }
+    });
+  });
+
+  describe('ocpp1.6 metering key values (review)', () => {
+    const decide = (key: string, value: string) =>
+      reaches(memberGuard('ocpp1.6', 'ChangeConfiguration', { key, value }, IDS));
+    it('MeterValuesSampledData must keep the power the zone cycle reads', () => {
+      expect(
+        decide('MeterValuesSampledData', 'Energy.Active.Import.Register,Power.Active.Import'),
+      ).toBe(true);
+      expect(decide('MeterValuesSampledData', 'Power.Active.Import')).toBe(true);
+      expect(decide('MeterValuesSampledData', 'Energy.Active.Import.Register')).toBe(false);
+      expect(decide('MeterValuesSampledData', '')).toBe(false);
+      expect(decide('MeterValuesSampledData', 'Power.Active.Import,Bogus')).toBe(false);
+      expect(decide('MeterValuesSampledData', 'power.active.import')).toBe(false);
+    });
+    it('MeterValueSampleInterval must stay from 1 s to the maximum', () => {
+      expect(decide('MeterValueSampleInterval', '1')).toBe(true);
+      expect(decide('MeterValueSampleInterval', String(READING_INTERVAL_MAX_S))).toBe(true);
+      expect(decide('MeterValueSampleInterval', '0')).toBe(false);
+      expect(decide('MeterValueSampleInterval', String(READING_INTERVAL_MAX_S + 1))).toBe(false);
+      expect(decide('MeterValueSampleInterval', '-5')).toBe(false);
+      expect(decide('MeterValueSampleInterval', '1.5')).toBe(false);
+      expect(decide('MeterValueSampleInterval', '1e1')).toBe(false);
+    });
+    it('MeterValuesAlignedData, StopTxnSampledData and StopTxnAlignedData need valid measurands', () => {
+      for (const key of ['MeterValuesAlignedData', 'StopTxnSampledData', 'StopTxnAlignedData']) {
+        expect(decide(key, 'Energy.Active.Import.Register')).toBe(true);
+        expect(decide(key, '')).toBe(true);
+        expect(decide(key, 'Energy.Active.Import.Register,Nope')).toBe(false);
+      }
+    });
+    it('ClockAlignedDataInterval and MinimumStatusDuration need whole seconds', () => {
+      for (const key of ['ClockAlignedDataInterval', 'MinimumStatusDuration']) {
+        expect(decide(key, '0')).toBe(true);
+        expect(decide(key, '900')).toBe(true);
+        expect(decide(key, '2147483647')).toBe(true);
+        expect(decide(key, '2147483648')).toBe(false);
+        expect(decide(key, '-1')).toBe(false);
+        expect(decide(key, 'x')).toBe(false);
+      }
+    });
+    it('refuses a missing or non-string value', () => {
+      expect(
+        reaches(
+          memberGuard('ocpp1.6', 'ChangeConfiguration', { key: 'MeterValueSampleInterval' }, IDS),
+        ),
+      ).toBe(false);
     });
   });
 

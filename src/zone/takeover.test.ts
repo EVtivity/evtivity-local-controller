@@ -16,6 +16,7 @@ function station(protocol = 'ocpp2.1') {
     refuseClear: false,
     timeout: false,
     calls: [] as string[],
+    gates: [] as Promise<void>[],
     pinned: new Set<string>(),
   };
   const scheduler = new ManualScheduler(0);
@@ -23,8 +24,10 @@ function station(protocol = 'ocpp2.1') {
     limits: () => limited.value,
     connected: () => true,
     protocolOf: () => protocol,
-    call: (_id, action, payload) => {
+    call: async (_id, action, payload) => {
       state.calls.push(`${action} ${JSON.stringify(payload)}`);
+      const gate = state.gates.shift();
+      if (gate !== undefined) await gate;
       if (state.timeout) return Promise.reject(new Error('timeout'));
       if (action === 'ClearChargingProfile') {
         if (state.refuseClear) return Promise.resolve({ status: 'Rejected' });
@@ -138,6 +141,38 @@ describe('member takeover (review H1)', () => {
     await settle();
     expect(state.foreignMax).toBe(false);
     expect(state.enabled).toBe('true');
+    expect(state.pinned.has('CS1')).toBe(false);
+  });
+
+  it('a run from an earlier limited period never marks the new one done (review race)', async () => {
+    const { state, takeover } = station();
+    const gate = (): [Promise<void>, () => void] => {
+      let open: () => void = () => undefined;
+      const p = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      return [p, open];
+    };
+    // The first period's run waits on its clear.
+    // Each run's first call (its clear) takes the next gate.
+    const [first, openFirst] = gate();
+    const [second, openSecond] = gate();
+    state.gates.push(first, second);
+    takeover.check('CS1');
+    // The member stops being limited, then is limited again: a new period with its own run.
+    state.limited.value = false;
+    takeover.sweep(['CS1']);
+    state.limited.value = true;
+    takeover.sweep(['CS1']);
+    // The old run finishes first: the new period has had no clear confirmed yet.
+    openFirst();
+    await settle();
+    expect(takeover.confirmed('CS1')).toBe(false);
+    expect(state.pinned.has('CS1')).toBe(true);
+    // The new period's own run completes it.
+    openSecond();
+    await settle();
+    expect(takeover.confirmed('CS1')).toBe(true);
     expect(state.pinned.has('CS1')).toBe(false);
   });
 });

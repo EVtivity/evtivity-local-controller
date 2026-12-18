@@ -14,10 +14,19 @@ import {
   ownFixedKw,
   withCutOffReserve,
 } from '@evtivity/load-rules/load-management-rules';
+import { stationMaximumKw } from '@evtivity/load-rules/load-limit-might';
+import { READING_INTERVAL_MAX_S } from '../zone/member-guard.js';
 import type { ZoneSession, ZoneState } from '../zone/state.js';
 
 /** The rating an EVSE without one in the configuration counts at, A per phase (22 kW Type 2). */
 const UNRATED_A = 32;
+
+/**
+ * The oldest power reading a session counts by, ms: three sample intervals at the longest the
+ * guard allows. A session with an older reading, or none this long after it started, counts its
+ * station at its ceiling (`stationMaximumKw`): a missing or stale reading never lowers a count.
+ */
+export const READING_MAX_AGE_MS = 3 * READING_INTERVAL_MAX_S * 1000;
 
 /** The longest a new session waits for a CSMS budget that knows it (LCD-76, owner 2026-12-16). */
 export const SESSION_BUDGET_WAIT_MS = 30_000;
@@ -46,8 +55,13 @@ function liveStation(
   station: StationPowerInfo,
   state: ZoneState,
   waiting: (session: ZoneSession) => boolean,
+  nowMs: number,
 ): StationPowerInfo {
   const readings = state.readings(station.stationId);
+  const stale = state.sessions(station.stationId).some((s) => {
+    const since = readings.get(s.evseNumber)?.atMs ?? s.startSeenAtMs ?? s.startedAtMs;
+    return nowMs - since > READING_MAX_AGE_MS;
+  });
   const evses = new Map((station.stationEvses ?? []).map((e) => [e.evseNumber, e]));
   const live = state.sessions(station.stationId).filter((s) => !waiting(s));
   const sessions: EvseSessionInfo[] = live.map((s) => {
@@ -80,7 +94,7 @@ function liveStation(
   }
   return {
     ...station,
-    currentDrawKw: drawKw,
+    currentDrawKw: stale ? Math.max(drawKw, stationMaximumKw(station)) : drawKw,
     phasePowerKw: null,
     isOnline: state.isOnline(station.stationId),
     hasActiveSession: sessions.length > 0,
@@ -130,7 +144,7 @@ export function liveZoneTree(
 ): HierarchyNode[] {
   const live = (node: HierarchyNode): HierarchyNode => {
     const stations = withCutOffReserve(
-      node.stations.map((s) => liveStation(s, state, waiting)),
+      node.stations.map((s) => liveStation(s, state, waiting, nowMs)),
       reserve,
       nowMs,
     );

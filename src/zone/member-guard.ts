@@ -163,6 +163,85 @@ export function profileRefused(
  * reporting and timing keys of OCPP 1.6 edition 2, section 9.1, compared exactly. Every other key
  * (limits, security, authorization, URLs, vendor keys) is refused.
  */
+/**
+ * The longest sample interval a limited 1.6 member may get, seconds. The zone cycle counts a
+ * session whose latest power reading is older than READING_MAX_AGE_MS at its station's ceiling.
+ */
+export const READING_INTERVAL_MAX_S = 60;
+
+/** The measurand the zone cycle reads from MeterValues and TransactionEvent (`powerKw`). */
+export const READ_MEASURAND = 'Power.Active.Import';
+
+/** OCPP 1.6 edition 2, section 7.31: the Measurand values. */
+const MEASURANDS_16 = new Set([
+  'Energy.Active.Export.Register',
+  'Energy.Active.Import.Register',
+  'Energy.Reactive.Export.Register',
+  'Energy.Reactive.Import.Register',
+  'Energy.Active.Export.Interval',
+  'Energy.Active.Import.Interval',
+  'Energy.Reactive.Export.Interval',
+  'Energy.Reactive.Import.Interval',
+  'Power.Active.Export',
+  'Power.Active.Import',
+  'Power.Offered',
+  'Power.Reactive.Export',
+  'Power.Reactive.Import',
+  'Power.Factor',
+  'Current.Import',
+  'Current.Export',
+  'Current.Offered',
+  'Voltage',
+  'Frequency',
+  'Temperature',
+  'SoC',
+  'RPM',
+]);
+
+/** A comma separated list of 1.6 measurands, or null when any item is not one. */
+function measurands16(value: string): Set<string> | null {
+  const items = value.split(',').map((v) => v.trim());
+  return items.every((v) => MEASURANDS_16.has(v)) ? new Set(items) : null;
+}
+
+/** A whole number of seconds from `min` to `max`, written as plain decimal digits. */
+function seconds(value: string, min: number, max: number): boolean {
+  if (!/^[0-9]{1,10}$/.test(value)) return false;
+  const n = Number(value);
+  return n >= min && n <= max;
+}
+
+/**
+ * Whether a limited 1.6 member may get this value for an allowed key (review: metering keys).
+ * MeterValuesSampledData must keep READ_MEASURAND, the reading the zone cycle uses during a
+ * session, and MeterValueSampleInterval must stay from 1 to READING_INTERVAL_MAX_S seconds. The
+ * other measurand lists need only valid measurands: the cycle reads no aligned or stop data. The
+ * other timing keys need a whole number of seconds within the int32 range.
+ */
+export function configValueAllowed16(key: string, value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  switch (key) {
+    case 'MeterValuesSampledData':
+      return measurands16(value)?.has(READ_MEASURAND) === true;
+    case 'MeterValuesAlignedData':
+    case 'StopTxnAlignedData':
+    case 'StopTxnSampledData':
+      return value === '' || measurands16(value) !== null;
+    case 'MeterValueSampleInterval':
+      return seconds(value, 1, READING_INTERVAL_MAX_S);
+    case 'ClockAlignedDataInterval':
+    case 'ConnectionTimeOut':
+    case 'HeartbeatInterval':
+    case 'MinimumStatusDuration':
+    case 'TransactionMessageAttempts':
+    case 'TransactionMessageRetryInterval':
+    case 'WebSocketPingInterval':
+      return seconds(value, 0, 2_147_483_647);
+    default:
+      return true;
+  }
+}
+
 export const ALLOWED_KEYS_16 = new Set([
   'BlinkRepeat',
   'ClockAlignedDataInterval',
@@ -199,7 +278,9 @@ export function memberGuard(
     return { kind: 'answer', payload: refused2x };
   }
   if (action === 'ChangeConfiguration') {
-    return typeof payload['key'] === 'string' && ALLOWED_KEYS_16.has(payload['key'])
+    return typeof payload['key'] === 'string' &&
+      ALLOWED_KEYS_16.has(payload['key']) &&
+      configValueAllowed16(payload['key'], payload['value'])
       ? { kind: 'forwardCanonical' }
       : { kind: 'answer', payload: refused16 };
   }

@@ -40,6 +40,8 @@ export class MemberTakeover {
   readonly #o: TakeoverOptions;
   readonly #done = new Set<string>();
   readonly #running = new Map<string, string>();
+  /** The limited period of each member: a run counts only for the period it started in. */
+  readonly #epoch = new Map<string, number>();
 
   constructor(options: TakeoverOptions) {
     this.#o = options;
@@ -51,7 +53,16 @@ export class MemberTakeover {
   }
 
   disconnected(stationId: string): void {
+    this.#endPeriod(stationId);
+  }
+
+  /** The member's limited period ended: its takeover and any run in flight no longer count. */
+  #endPeriod(stationId: string): void {
     this.#done.delete(stationId);
+    this.#epoch.set(stationId, (this.#epoch.get(stationId) ?? 0) + 1);
+    const token = this.#running.get(stationId);
+    this.#running.delete(stationId);
+    if (token !== undefined) this.#o.release(stationId, token);
   }
 
   /**
@@ -61,8 +72,9 @@ export class MemberTakeover {
    */
   sweep(stationIds: readonly string[]): void {
     for (const id of stationIds) {
-      if (!this.#o.limits(id)) this.#done.delete(id);
-      else this.check(id);
+      if (!this.#o.limits(id)) {
+        if (this.#done.has(id) || this.#running.has(id)) this.#endPeriod(id);
+      } else this.check(id);
     }
   }
 
@@ -72,17 +84,27 @@ export class MemberTakeover {
     if (!this.#o.connected(stationId) || !this.#o.limits(stationId)) return;
     const token = this.#o.pin(stationId);
     this.#running.set(stationId, token);
-    void this.#run(stationId, token);
+    void this.#run(stationId, token, this.#epoch.get(stationId) ?? 0);
   }
 
-  async #run(stationId: string, token: string): Promise<void> {
+  /** True while the run that started in `epoch` still belongs to the member's current period. */
+  #current(stationId: string, token: string, epoch: number): boolean {
+    return (this.#epoch.get(stationId) ?? 0) === epoch && this.#running.get(stationId) === token;
+  }
+
+  async #run(stationId: string, token: string, epoch: number): Promise<void> {
     let ok = false;
     try {
       ok = await this.#takeOver(stationId);
     } catch (err) {
       this.#o.logger.warn({ err, stationId }, 'member takeover failed; counted at its rating');
     }
-    if (ok) {
+    // A run from an earlier limited period never marks the current one done (review race).
+    if (!this.#current(stationId, token, epoch)) {
+      this.check(stationId);
+      return;
+    }
+    if (ok && this.#o.limits(stationId)) {
       this.#done.add(stationId);
       this.#running.delete(stationId);
       this.#o.release(stationId, token);
@@ -91,12 +113,13 @@ export class MemberTakeover {
     }
     // Still pinned at its rating: try again later while it stays connected and limited.
     this.#o.scheduler.after(TAKEOVER_RETRY_MS, () => {
+      if (!this.#current(stationId, token, epoch)) return;
       if (!this.#o.connected(stationId) || !this.#o.limits(stationId)) {
         this.#running.delete(stationId);
         this.#o.release(stationId, token);
         return;
       }
-      void this.#run(stationId, token);
+      void this.#run(stationId, token, epoch);
     });
   }
 
