@@ -309,7 +309,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     scheduler,
     logger,
     onConfigChange: () => {
-      for (const id of zoneState.online()) takeoverRef.current?.check(id);
+      takeoverRef.current?.sweep(zoneState.online());
     },
     reportStatus: (status) => {
       if (bootFlow.state() !== 'accepted') return;
@@ -455,6 +455,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     },
     scheduler,
     logger,
+  });
+  // Power sharing turned on or off changes which members the controller limits.
+  deviceModel.onChange(() => {
+    takeoverRef.current?.sweep(zoneState.online());
   });
   if (!csmsConfigured) {
     members.setBlocked(true);

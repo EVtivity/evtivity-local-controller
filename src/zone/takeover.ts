@@ -54,6 +54,18 @@ export class MemberTakeover {
     this.#done.delete(stationId);
   }
 
+  /**
+   * A takeover belongs to one limited period (review High): a member the controller stops
+   * limiting loses it, so the next limited period starts with clear and confirm again, the member
+   * counted at its rating until then. Call on every change of what the controller limits.
+   */
+  sweep(stationIds: readonly string[]): void {
+    for (const id of stationIds) {
+      if (!this.#o.limits(id)) this.#done.delete(id);
+      else this.check(id);
+    }
+  }
+
   /** Starts the takeover of a connected member the controller limits and has not taken over. */
   check(stationId: string): void {
     if (this.#done.has(stationId) || this.#running.has(stationId)) return;

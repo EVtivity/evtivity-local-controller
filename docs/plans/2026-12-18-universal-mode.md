@@ -35,6 +35,8 @@
 
 - 2026-12-18, owner, on the independent review of 8ab4526: H1 "clear and confirm" (the takeover of a newly limited member, 6.2), M2 "schema allowlist" (every guarded call is checked against the generated OCPP schema of its version, and component and variable names must be plain printable ASCII), M5 "require password" (the CSMS, certificate and update pages ask for the password again). A second independent review runs before the merge.
 
+- 2026-12-18, security review of the review fixes: a takeover belongs to one limited period (a member that stops being limited and is limited again is taken over again), and OCPP 1.6 ChangeConfiguration to a limited member is an allowlist, compared exactly, from OCPP 1.6 edition 2 section 9.1: BlinkRepeat, ClockAlignedDataInterval, ConnectionTimeOut, HeartbeatInterval, LightIntensity, MeterValuesAlignedData, MeterValuesSampledData, MeterValueSampleInterval, MinimumStatusDuration, StopTxnAlignedData, StopTxnSampledData, TransactionMessageAttempts, TransactionMessageRetryInterval, WebSocketPingInterval. Every other key is refused.
+
 Accepted deviations from this plan (build of 2026-12-18):
 
 - The member command guard runs only on members the controller limits (power sharing on and the member in the zone, or the zone held at 0 kW). Calls to other members pass unchanged, as the existing pass-through rule (LCD-39) requires.

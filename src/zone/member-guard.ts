@@ -158,8 +158,27 @@ export function profileRefused(
   );
 }
 
-/** 1.6 configuration keys a limited member keeps as they are (limits, profiles, power). */
-const GUARDED_KEYS_16 = /profile|charg|limit|current|power|phase/i;
+/**
+ * 1.6 configuration keys a limited member may get from the CSMS (review, allowlist like M2):
+ * reporting and timing keys of OCPP 1.6 edition 2, section 9.1, compared exactly. Every other key
+ * (limits, security, authorization, URLs, vendor keys) is refused.
+ */
+export const ALLOWED_KEYS_16 = new Set([
+  'BlinkRepeat',
+  'ClockAlignedDataInterval',
+  'ConnectionTimeOut',
+  'HeartbeatInterval',
+  'LightIntensity',
+  'MeterValuesAlignedData',
+  'MeterValuesSampledData',
+  'MeterValueSampleInterval',
+  'MinimumStatusDuration',
+  'StopTxnAlignedData',
+  'StopTxnSampledData',
+  'TransactionMessageAttempts',
+  'TransactionMessageRetryInterval',
+  'WebSocketPingInterval',
+]);
 
 /**
  * Decides a CSMS call to a member. `controllerIds` holds every profile id the controller may have
@@ -180,9 +199,9 @@ export function memberGuard(
     return { kind: 'answer', payload: refused2x };
   }
   if (action === 'ChangeConfiguration') {
-    return GUARDED_KEYS_16.test(String(payload['key']))
-      ? { kind: 'answer', payload: refused16 }
-      : { kind: 'forwardCanonical' };
+    return typeof payload['key'] === 'string' && ALLOWED_KEYS_16.has(payload['key'])
+      ? { kind: 'forwardCanonical' }
+      : { kind: 'answer', payload: refused16 };
   }
   if (action === 'RequestStartTransaction' || action === 'RemoteStartTransaction') {
     const profile = obj(payload[v16 ? 'chargingProfile' : 'chargingProfile']);

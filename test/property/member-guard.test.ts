@@ -24,6 +24,7 @@ import { ManualScheduler } from '../../src/lib/scheduler.js';
 import { memoryLogger } from '../../src/testing/fakes.js';
 import { memberGuard } from '../../src/zone/member-guard.js';
 import { ZoneState } from '../../src/zone/state.js';
+import { evtivitySources, universalSources, type ModeSources } from '../../src/mode/sources.js';
 import { configStations, parseZoneConfig } from '../../src/zone/config.js';
 import { compileLocalLayout } from '../../src/zone/local-layout.js';
 import { TREE_LAYOUT } from '../../src/testing/layout.js';
@@ -175,6 +176,8 @@ function clearRemoves(payload: Record<string, unknown>, ids: ReadonlySet<number>
 /** A zone body and the limits to check: every node at most its continuous capacity (U1). */
 interface ZoneCase {
   body: Record<string, unknown>;
+  /** The mode whose zone source the controller reads (ModeSources). */
+  sources?: ModeSources;
 }
 
 const TREE = (() => {
@@ -184,6 +187,20 @@ const TREE = (() => {
 })();
 
 async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promise<void> {
+  // The zone is stored under the key of the mode, as the controller stores it.
+  const zoneValues = new Map<string, string>();
+  const zoneStore = {
+    internal: (key: `lc:${string}`) => zoneValues.get(key),
+    setInternal: (entries: Record<`lc:${string}`, string>) => {
+      for (const [k, v] of Object.entries(entries)) zoneValues.set(k, v);
+      return Promise.resolve();
+    },
+  };
+  await (zoneCase.sources ?? universalSources).storeZone(
+    zoneStore,
+    JSON.stringify(zoneCase.body),
+    String(zoneCase.body['hash']),
+  );
   const parsedZone = parseZoneConfig(zoneCase.body);
   if (parsedZone == null) throw new Error('zone');
   const stationInfo = configStations(parsedZone.root);
@@ -226,7 +243,11 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
   const lb = createLoadBalancer({
     store,
     state,
-    config: { read: () => JSON.stringify(zoneCase.body), write: () => Promise.resolve() },
+    config: {
+      read: () => (zoneCase.sources ?? universalSources).zoneText(zoneStore),
+      write: (json, hash) =>
+        (zoneCase.sources ?? universalSources).storeZone(zoneStore, json, hash),
+    },
     active: () => true,
     linkUp: () => true,
     call: (stationId, _action, payload) => {
@@ -402,16 +423,16 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
   expect(failures, `seed ${String(seed)}`).toEqual([]);
 }
 
-describe('member command guard property (plan 6.3, U1, U5)', () => {
-  it(`holds on the full tree (transformer, sub-panels, phases) over ${String(RUNS)} random runs`, async () => {
+describe.each([
+  ['Universal mode', universalSources],
+  ['EVtivity mode', evtivitySources],
+])('member command guard property in %s (plan 6.3, U1, U5)', (_name, sources) => {
+  it(`holds on the flat zone and the full tree over ${String(RUNS)} random runs each`, async () => {
     const started = Date.now();
-    for (let seed = 1; seed <= RUNS; seed++) await runOnce(seed, { body: TREE });
-    expect(Date.now() - started).toBeLessThan(BUDGET_MS);
-  }, 120_000);
-
-  it(`keeps the controller limit and the zone bound over ${String(RUNS)} random runs`, async () => {
-    const started = Date.now();
-    for (let seed = 1; seed <= RUNS; seed++) await runOnce(seed);
-    expect(Date.now() - started).toBeLessThan(BUDGET_MS);
-  }, 120_000);
+    for (let seed = 1; seed <= RUNS; seed++) {
+      await runOnce(seed, { body: ZONE, sources });
+      await runOnce(seed, { body: TREE, sources });
+    }
+    expect(Date.now() - started).toBeLessThan(2 * BUDGET_MS);
+  }, 180_000);
 });

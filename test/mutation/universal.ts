@@ -611,6 +611,20 @@ const MUTATIONS: Mutation[] = [
     tests: [],
     command: INTEGRATION('admin'),
   },
+  {
+    name: 'UM82 a takeover outlives its limited period (review High)',
+    file: 'src/zone/takeover.ts',
+    from: '      if (!this.#o.limits(id)) this.#done.delete(id);',
+    to: '      if (!this.#o.limits(id)) void 0;',
+    tests: ['src/zone/takeover.test.ts'],
+  },
+  {
+    name: 'UM83 any 1.6 configuration key reaches a limited member (review)',
+    file: 'src/zone/member-guard.ts',
+    from: "    return typeof payload['key'] === 'string' && ALLOWED_KEYS_16.has(payload['key'])",
+    to: "    return typeof payload['key'] === 'string'",
+    tests: ['src/zone/member-guard.test.ts'],
+  },
 ];
 
 runMutations(MUTATIONS, process.argv);

@@ -8,7 +8,9 @@ import { MemberTakeover, TAKEOVER_RETRY_MS } from './takeover.js';
 
 /** A station with a foreign station maximum at stack 3 and smart charging off. */
 function station(protocol = 'ocpp2.1') {
+  const limited = { value: true };
   const state = {
+    limited,
     foreignMax: true,
     enabled: 'false',
     refuseClear: false,
@@ -18,7 +20,7 @@ function station(protocol = 'ocpp2.1') {
   };
   const scheduler = new ManualScheduler(0);
   const takeover = new MemberTakeover({
-    limits: () => true,
+    limits: () => limited.value,
     connected: () => true,
     protocolOf: () => protocol,
     call: (_id, action, payload) => {
@@ -116,5 +118,26 @@ describe('member takeover (review H1)', () => {
     takeover.check('CS1');
     await settle();
     expect(state.foreignMax).toBe(false);
+  });
+
+  it('takes a member over again in each limited period (review High)', async () => {
+    const { state, takeover } = station();
+    takeover.check('CS1');
+    await settle();
+    expect(takeover.confirmed('CS1')).toBe(true);
+    // No longer limited: a CSMS may now set a station maximum and turn smart charging off.
+    state.limited.value = false;
+    takeover.sweep(['CS1']);
+    expect(takeover.confirmed('CS1')).toBe(false);
+    state.foreignMax = true;
+    state.enabled = 'false';
+    // Limited again: counted at its rating until both are confirmed again.
+    state.limited.value = true;
+    takeover.sweep(['CS1']);
+    expect(state.pinned.has('CS1')).toBe(true);
+    await settle();
+    expect(state.foreignMax).toBe(false);
+    expect(state.enabled).toBe('true');
+    expect(state.pinned.has('CS1')).toBe(false);
   });
 });

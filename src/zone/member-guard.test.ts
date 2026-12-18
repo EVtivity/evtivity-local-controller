@@ -274,6 +274,32 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
     });
   });
 
+  describe('ocpp1.6 ChangeConfiguration allowlist (review)', () => {
+    it('forwards only the listed reporting keys, compared exactly', () => {
+      expect(
+        memberGuard(
+          'ocpp1.6',
+          'ChangeConfiguration',
+          { key: 'MeterValueSampleInterval', value: '60' },
+          IDS,
+        ),
+      ).toEqual({ kind: 'forwardCanonical' });
+      for (const key of [
+        'MaxChargingCurrent',
+        'SecurityProfile',
+        'AuthorizationKey',
+        'CentralSystemUrl',
+        'VendorX_PowerLimit',
+        'heartbeatinterval',
+        'AllowOfflineTxForUnknownId',
+      ]) {
+        expect(
+          reaches(memberGuard('ocpp1.6', 'ChangeConfiguration', { key, value: '1' }, IDS)),
+        ).toBe(false);
+      }
+    });
+  });
+
   describe('ocpp1.6', () => {
     it('refuses a ChargePointMaxProfile and the controller ids, forwards Tx profiles', () => {
       expect(
