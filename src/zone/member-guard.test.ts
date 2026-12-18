@@ -149,6 +149,103 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
     });
   }
 
+  describe('fail closed on names, values and forms a station may read otherwise (review M2)', () => {
+    it('refuses every purpose not spelled as a forwarded schema value, and ids that are not plain integers', () => {
+      for (const purpose of [
+        'chargingstationmaxprofile',
+        'CHARGINGSTATIONMAXPROFILE',
+        'txprofile',
+        'ChargingStationExternalConstraints',
+        'Other',
+        7,
+        undefined,
+      ]) {
+        expect(
+          memberGuard(
+            'ocpp2.1',
+            'SetChargingProfile',
+            profile2x({ chargingProfilePurpose: purpose }),
+            IDS,
+          ),
+        ).toEqual(refused2x);
+      }
+      for (const id of ['7', 7.5, null, undefined]) {
+        expect(
+          memberGuard(
+            'ocpp2.1',
+            'SetChargingProfile',
+            profile2x({ id, chargingProfilePurpose: 'TxProfile' }),
+            IDS,
+          ),
+        ).toEqual(refused2x);
+      }
+      expect(
+        memberGuard(
+          'ocpp1.6',
+          'SetChargingProfile',
+          profile16({ chargingProfilePurpose: 'chargepointmaxprofile' }),
+          IDS,
+        ),
+      ).toEqual(refused16);
+    });
+
+    it('holds a clear whose purpose, level, EVSE or id it cannot match exactly', () => {
+      for (const criteria of [
+        { chargingProfilePurpose: 'chargingstationmaxprofile' },
+        { chargingProfilePurpose: 'txprofile' },
+        { stackLevel: '2' },
+        { evseId: '1' },
+      ]) {
+        expect(
+          memberGuard(
+            'ocpp2.1',
+            'ClearChargingProfile',
+            { chargingProfileCriteria: criteria },
+            IDS,
+          ),
+        ).toEqual({ kind: 'forwardAfterRoom' });
+      }
+      expect(
+        memberGuard('ocpp2.1', 'ClearChargingProfile', { chargingProfileId: '7' }, IDS),
+      ).toEqual({ kind: 'forwardAfterRoom' });
+      expect(
+        memberGuard(
+          'ocpp1.6',
+          'ClearChargingProfile',
+          { chargingProfilePurpose: 'txprofile' },
+          IDS,
+        ),
+      ).toEqual({ kind: 'forwardAfterRoom' });
+    });
+
+    it('matches SmartChargingCtrlr Enabled in any case, instance or EVSE, and keeps only exactly "true"', () => {
+      const item = (c: Record<string, unknown>, v: Record<string, unknown>, value: unknown) => ({
+        component: c,
+        variable: v,
+        attributeValue: value,
+      });
+      const refusedItems = [
+        item({ name: 'smartchargingctrlr' }, { name: 'ENABLED' }, 'false'),
+        item(
+          { name: 'SmartChargingCtrlr', instance: 'x', evse: { id: 1 } },
+          { name: 'Enabled', instance: 'y' },
+          'false',
+        ),
+        item({ name: 'SmartChargingCtrlr' }, { name: 'Enabled' }, 'True'),
+        item({ name: 'SmartChargingCtrlr' }, { name: 'Enabled' }, ' true'),
+        item({ name: 'SmartChargingCtrlr' }, { name: 'Enabled' }, true),
+      ];
+      for (const data of refusedItems) {
+        expect(
+          memberGuard('ocpp2.1', 'SetVariables', { setVariableData: [data] }, IDS),
+        ).toMatchObject({ kind: 'answer' });
+      }
+      expect(memberGuard('ocpp2.1', 'SetVariables', { setVariableData: 'x' }, IDS)).toMatchObject({
+        kind: 'refuse',
+      });
+    });
+  });
+
   describe('ocpp1.6', () => {
     it('refuses a ChargePointMaxProfile and the controller ids, forwards Tx profiles', () => {
       expect(

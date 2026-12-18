@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualScheduler } from '../lib/scheduler.js';
-import { StoreCore, migrate } from './core.js';
+import { StoreCore, migrate, AUDIT_LOG_MAX } from './core.js';
 import {
   StaleWriterError,
   StoreError,
@@ -499,5 +499,29 @@ describe('store tables', () => {
     const write = core.setConnectionState('CS01', 'open' as never);
     core.flush();
     await expect(write).rejects.toThrow(/CHECK constraint/);
+  });
+});
+
+describe('admin page audit log (Universal mode plan 5.4, Task 3)', () => {
+  it('keeps the newest AUDIT_LOG_MAX rows, newest first', async () => {
+    const core = openCore();
+    const writes: Promise<void>[] = [];
+    for (let i = 0; i < AUDIT_LOG_MAX + 5; i++) {
+      writes.push(
+        core.appendAudit({
+          address: '10.0.0.1',
+          account: 'admin',
+          event: 'test',
+          detail: String(i),
+        }),
+      );
+    }
+    scheduler.advance(50);
+    await settle();
+    await Promise.all(writes);
+    const rows = core.listAudit(AUDIT_LOG_MAX + 10);
+    expect(rows).toHaveLength(AUDIT_LOG_MAX);
+    expect(rows[0]?.detail).toBe(String(AUDIT_LOG_MAX + 4));
+    expect(rows.at(-1)?.detail).toBe('5');
   });
 });

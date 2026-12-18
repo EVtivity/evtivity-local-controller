@@ -27,6 +27,7 @@ import { droppableWhenFull, type OfflineQueue } from '../offline-queue/index.js'
 import type { StatusRow } from '../store/core.js';
 import type { MemberPair } from './members.js';
 import { mergeSetVariablesResult, type GuardDecision } from '../zone/member-guard.js';
+import { ambiguousJson } from '../lib/json-strict.js';
 
 /** What the bridge persists (the store's FULL connection). */
 export interface BridgeStore {
@@ -116,16 +117,21 @@ export interface BridgeDeps {
 
 /** What the bridge needs of the member command guard. */
 export interface MemberGuardHooks {
+  /** True while the controller limits the member: the guard and its strict framing apply. */
+  limits(stationId: string): boolean;
   decide(
     stationId: string,
     protocol: string,
     action: string,
     payload: Record<string, unknown>,
   ): GuardDecision;
-  /** Resolves true once the zone counts the member at its rating within every limit. */
-  makeRoom(stationId: string, deadlineMs: number): Promise<boolean>;
-  /** The station answered (or never answered) the clear: the controller sends its limit again. */
-  clearDone(stationId: string): void;
+  /**
+   * Resolves a token once the zone counts the member at its rating within every limit, or null
+   * at the deadline (the hold then ends by itself).
+   */
+  makeRoom(stationId: string, deadlineMs: number): Promise<string | null>;
+  /** The station answered (or never answered) the clear of `token`: the limit goes out again. */
+  clearDone(stationId: string, token: string): void;
 }
 
 /** Time kept from the CSMS's MessageTimeout for the reply after a clear waited for room. */
@@ -334,7 +340,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     { forwarded: number[]; refused: Map<number, Record<string, unknown>> }
   >();
   /** Clears that may remove the controller's limit, forwarded after room was made. */
-  const guardClears = new Map<string, TimerHandle>();
+  const guardClears = new Map<string, { timer: TimerHandle; token: string }>();
   /** The zone state reads only: an error there is logged and never stops the relay. */
   /** 1.6 StartTransaction calls relayed in Proxy mode, until the CSMS's reply (U2). */
   const proxyStarts = new Map<string, Record<string, unknown>>();
@@ -638,11 +644,11 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
   };
 
   const endGuardClear = (id: string): void => {
-    const timer = guardClears.get(id);
-    if (timer === undefined) return;
-    timer.cancel();
+    const clear = guardClears.get(id);
+    if (clear === undefined) return;
+    clear.timer.cancel();
     guardClears.delete(id);
-    deps.guard?.clearDone(stationId);
+    deps.guard?.clearDone(stationId, clear.token);
   };
 
   /** Answers a CSMS call on the member's CSMS socket without the station (the guard). */
@@ -653,9 +659,31 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
   /** The member command guard on a CSMS call; true when the guard took the frame over. */
   const guarded = (data: Buffer): boolean => {
     const guard = deps.guard;
-    if (guard === undefined) return false;
-    const message = parseFrame(data.toString('utf8'));
-    if (message === null || !isCall(message)) return false;
+    if (guard === undefined || !guard.limits(stationId)) return false;
+    // A member the controller limits gets only frames the guard read as the station will (fail
+    // closed, review M3): unreadable or non-OCPP frames are dropped, and a frame two parsers may
+    // read differently (a repeated key, a byte order mark) is refused. Accepted frames still go
+    // on byte for byte (LC03.FR.020): nothing is re-serialized.
+    const text = data.toString('utf8');
+    const message = parseFrame(text);
+    if (message === null) {
+      deps.logger.warn({ stationId }, 'unreadable CSMS frame to a limited member dropped');
+      return true;
+    }
+    if (ambiguousJson(text)) {
+      deps.logger.warn({ stationId }, 'ambiguous CSMS frame to a limited member refused');
+      if (isCall(message)) {
+        answerCsms(
+          createCallError(
+            message[1],
+            errorCodeForProtocol('FormatViolation', protocol),
+            'repeated key',
+          ),
+        );
+      }
+      return true;
+    }
+    if (!isCall(message)) return false;
     const [, id, action, payload] = message;
     let decision: GuardDecision;
     try {
@@ -669,6 +697,11 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     switch (decision.kind) {
       case 'forward':
         return false;
+      case 'refuse':
+        answerCsms(
+          createCallError(id, errorCodeForProtocol('FormatViolation', protocol), decision.reason),
+        );
+        return true;
       case 'answer':
         deps.logger.info({ stationId, action }, 'CSMS call refused by the member command guard');
         answerCsms(createCallResult(id, decision.payload));
@@ -681,9 +714,12 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
         const deadline =
           deps.scheduler.now() + deps.messageTimeoutS() * 1000 - GUARD_REPLY_MARGIN_MS;
         guard.makeRoom(stationId, deadline).then(
-          (room) => {
-            if (stopped) return;
-            if (!room) {
+          (token) => {
+            if (stopped) {
+              if (token !== null) guard.clearDone(stationId, token);
+              return;
+            }
+            if (token === null) {
               deps.logger.warn({ stationId, action }, 'no room to clear the controller limit');
               answerCsms(
                 createCallError(
@@ -692,16 +728,16 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
                   'local controller limit in force; no room to clear it now',
                 ),
               );
-              guard.clearDone(stationId);
+
               return;
             }
             // The limit goes out again once the station answered the clear, or after the timeout.
-            guardClears.set(
-              id,
-              deps.scheduler.after(deps.messageTimeoutS() * 1000, () => {
+            guardClears.set(id, {
+              token,
+              timer: deps.scheduler.after(deps.messageTimeoutS() * 1000, () => {
                 endGuardClear(id);
               }),
-            );
+            });
             toStation(data);
           },
           (err: unknown) => {
@@ -709,7 +745,6 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
             answerCsms(
               createCallError(id, errorCodeForProtocol('InternalError', protocol), 'refused'),
             );
-            guard.clearDone(stationId);
           },
         );
         return true;

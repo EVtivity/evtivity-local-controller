@@ -18,6 +18,8 @@
  */
 export type GuardDecision =
   | { kind: 'forward' }
+  /** A call the guard cannot read: refused with a CALLERROR FormatViolation. */
+  | { kind: 'refuse'; reason: string }
   | { kind: 'answer'; payload: Record<string, unknown> }
   | { kind: 'forwardAfterRoom' }
   | {
@@ -33,7 +35,20 @@ export type GuardDecision =
 /** The statusInfo reason the controller gives for a refused call (at most 20 characters). */
 export const GUARD_REASON = 'LocalControllerLimit';
 
-const MAX_PURPOSES = new Set(['ChargingStationMaxProfile', 'ChargePointMaxProfile']);
+/**
+ * The profile purposes a CSMS may send a member the controller limits: the station takes the
+ * lowest limit across purposes, so these never lift the controller's limit. Matched exactly, as
+ * the schema enumerates them; any other value, in any spelling, is refused (fail closed).
+ */
+const FORWARDED_PURPOSES = new Set(['TxProfile', 'TxDefaultProfile', 'PriorityCharging']);
+/** Purposes a clear may name and still leave the controller's limit (exact schema spelling). */
+const OTHER_PURPOSES = new Set([
+  'TxProfile',
+  'TxDefaultProfile',
+  'PriorityCharging',
+  'LocalGeneration',
+  'ChargingStationExternalConstraints',
+]);
 /** The stack level of the controller's limit profile (`LOAD_MANAGEMENT_STACK_LEVEL`). */
 const LIMIT_STACK_LEVEL = 1;
 
@@ -43,31 +58,31 @@ function obj(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function num(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-
 const refused2x = { status: 'Rejected', statusInfo: { reasonCode: GUARD_REASON } };
 const refused16 = { status: 'Rejected' };
 
 /**
- * True when a clear with these criteria removes the controller's limit: by one of its ids, or with
- * no id, a purpose of none or the station maximum, a stack level of none or 1, and EVSE 0 or none.
+ * True when a clear with these criteria may remove the controller's limit (fail closed): by one of
+ * its ids or an id that is not a plain integer, or with no id, unless it names another purpose,
+ * another stack level or another EVSE in the exact form the schema gives them.
  */
 function clearRemovesLimit(
-  id: number | undefined,
+  id: unknown,
   purpose: unknown,
-  stackLevel: number | undefined,
-  evse: number | undefined,
+  stackLevel: unknown,
+  evse: unknown,
   controllerIds: ReadonlySet<number>,
 ): boolean {
-  if (id !== undefined) return controllerIds.has(id);
-  return (
-    (purpose === undefined || (typeof purpose === 'string' && MAX_PURPOSES.has(purpose))) &&
-    (stackLevel === undefined || stackLevel === LIMIT_STACK_LEVEL) &&
-    (evse === undefined || evse === 0)
-  );
+  if (id !== undefined) return !Number.isInteger(id) || controllerIds.has(id as number);
+  const otherPurpose = typeof purpose === 'string' && OTHER_PURPOSES.has(purpose);
+  const otherLevel = Number.isInteger(stackLevel) && stackLevel !== LIMIT_STACK_LEVEL;
+  const otherEvse = Number.isInteger(evse) && evse !== 0;
+  return !(otherPurpose || otherLevel || otherEvse);
 }
+
+/** Component and variable names are case-insensitive (OCPP 2.1 Part 2, ComponentType, VariableType). */
+const sameName = (value: unknown, name: string): boolean =>
+  typeof value === 'string' && value.toLowerCase() === name.toLowerCase();
 
 /**
  * Decides a CSMS call to a member. `controllerIds` holds every profile id the controller may have
@@ -82,31 +97,34 @@ export function memberGuard(
   const v16 = protocol === 'ocpp1.6';
   if (action === 'SetChargingProfile') {
     const profile = obj(v16 ? payload['csChargingProfiles'] : payload['chargingProfile']);
-    const id = num(profile?.[v16 ? 'chargingProfileId' : 'id']);
+    const id = profile?.[v16 ? 'chargingProfileId' : 'id'];
     const purpose = profile?.['chargingProfilePurpose'];
+    // Forwarded only with an exact schema purpose that cannot lift the limit and a plain integer
+    // id that is not the controller's (K01.FR.05 would replace its profile).
     const refused =
-      (typeof purpose === 'string' && MAX_PURPOSES.has(purpose)) ||
-      purpose === 'LocalGeneration' ||
-      (id !== undefined && controllerIds.has(id));
+      typeof purpose !== 'string' ||
+      !FORWARDED_PURPOSES.has(purpose) ||
+      !Number.isInteger(id) ||
+      controllerIds.has(id as number);
     if (refused) return { kind: 'answer', payload: v16 ? refused16 : refused2x };
     return { kind: 'forward' };
   }
   if (action === 'ClearChargingProfile') {
     const removes = v16
       ? clearRemovesLimit(
-          num(payload['id']),
+          payload['id'],
           payload['chargingProfilePurpose'],
-          num(payload['stackLevel']),
-          num(payload['connectorId']),
+          payload['stackLevel'],
+          payload['connectorId'],
           controllerIds,
         )
       : (() => {
           const criteria = obj(payload['chargingProfileCriteria']);
           return clearRemovesLimit(
-            num(payload['chargingProfileId']),
+            payload['chargingProfileId'],
             criteria?.['chargingProfilePurpose'],
-            num(criteria?.['stackLevel']),
-            num(criteria?.['evseId']),
+            criteria?.['stackLevel'],
+            criteria?.['evseId'],
             controllerIds,
           );
         })();
@@ -114,18 +132,20 @@ export function memberGuard(
   }
   if (action === 'SetVariables' && !v16) {
     const items = payload['setVariableData'];
-    if (!Array.isArray(items)) return { kind: 'forward' };
+    // Fail closed: a SetVariables the guard cannot read item by item never reaches the station.
+    if (!Array.isArray(items)) return { kind: 'refuse', reason: 'setVariableData is not a list' };
     const refused = new Map<number, Record<string, unknown>>();
     const forwarded: number[] = [];
     items.forEach((raw, index) => {
       const item = obj(raw);
       const component = obj(item?.['component']);
       const variable = obj(item?.['variable']);
-      // A station with smart charging turned off ignores every limit (SmartChargingCtrlr.Enabled).
+      // A station with smart charging turned off ignores every limit: any SmartChargingCtrlr
+      // Enabled item (any instance, EVSE or attribute type) that is not exactly "true" is refused.
       const disablesLimits =
-        component?.['name'] === 'SmartChargingCtrlr' &&
-        variable?.['name'] === 'Enabled' &&
-        String(item?.['attributeValue']).toLowerCase() !== 'true';
+        sameName(component?.['name'], 'SmartChargingCtrlr') &&
+        sameName(variable?.['name'], 'Enabled') &&
+        item?.['attributeValue'] !== 'true';
       if (disablesLimits) {
         refused.set(index, {
           attributeType: item?.['attributeType'] ?? 'Actual',

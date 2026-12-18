@@ -179,6 +179,20 @@ export const MIGRATIONS: readonly Migration[] = [
       `ALTER TABLE offline_queue_v5 RENAME TO offline_queue`,
     ],
   },
+  {
+    // v6 (Universal mode plan 5.4): the admin page audit log, newest 10000 rows kept.
+    version: 6,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        address TEXT NOT NULL,
+        account TEXT NOT NULL,
+        event TEXT NOT NULL,
+        detail TEXT NOT NULL
+      )`,
+    ],
+  },
 ];
 
 /** The schema version the newest migration produces. */

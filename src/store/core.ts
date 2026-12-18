@@ -24,6 +24,18 @@ export const FULL_COMMIT_WINDOW_MS = 50;
 /** Batch window of the NORMAL connection: readings and status, one transaction per second (7.9). */
 export const NORMAL_COMMIT_WINDOW_MS = 1000;
 
+/** Rows the admin page audit log keeps (Universal mode plan 5.4). */
+export const AUDIT_LOG_MAX = 10_000;
+
+export interface AuditRow {
+  id: number;
+  at: number;
+  address: string;
+  account: string;
+  event: string;
+  detail: string;
+}
+
 export interface StoreCoreOptions {
   /** Path of the SQLite file on the persistent volume. */
   path: string;
@@ -627,6 +639,35 @@ export class StoreCore {
           )
           .run(cutoffMs, batch).changes,
     );
+  }
+
+  // Admin page audit log (Universal mode plan 5.4): FULL, written before the change applies.
+
+  /** Appends one audit row and keeps the newest AUDIT_LOG_MAX rows. */
+  appendAudit(row: {
+    address: string;
+    account: string;
+    event: string;
+    detail: string;
+  }): Promise<void> {
+    const now = this.#now();
+    return this.#fullCommit.submit((db) => {
+      db.prepare(
+        'INSERT INTO audit_log (at, address, account, event, detail) VALUES (?, ?, ?, ?, ?)',
+      ).run(now, row.address, row.account, row.event, row.detail);
+      db.prepare(
+        'DELETE FROM audit_log WHERE id <= (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?)',
+      ).run(AUDIT_LOG_MAX);
+    });
+  }
+
+  /** The newest audit rows first. */
+  listAudit(limit: number): AuditRow[] {
+    return this.#full
+      .prepare(
+        'SELECT id, at, address, account, event, detail FROM audit_log ORDER BY id DESC LIMIT ?',
+      )
+      .all(limit) as AuditRow[];
   }
 
   allocationLogSize(): number {

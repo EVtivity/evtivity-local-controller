@@ -148,6 +148,8 @@ let config: string | undefined;
 /** How the balancer reads the stored configuration; a test may make it throw. */
 let readConfig: () => string | undefined;
 let log: ReturnType<typeof memoryLogger>;
+/** While set, every member call waits for it before its reply (a cycle in flight). */
+let replyGate: Promise<void> | undefined;
 
 /** The kW a sent station limit holds (A per phase on 230 V, three phases). */
 function sentKw(payload: Record<string, unknown> | undefined): number {
@@ -208,6 +210,12 @@ function build(): LoadBalancer {
       store.log.push(`send ${stationId}`);
       sent.push({ stationId, payload });
       const reply = replyOf(stationId);
+      if (replyGate !== undefined) {
+        const gate = replyGate;
+        return gate.then(() =>
+          reply === 'none' ? Promise.reject(new Error('timeout')) : { status: reply },
+        );
+      }
       return reply === 'none'
         ? Promise.reject(new Error('timeout'))
         : Promise.resolve({ status: reply });
@@ -228,6 +236,7 @@ beforeEach(async () => {
   replyOf = () => 'Accepted';
   statuses = [];
   config = undefined;
+  replyGate = undefined;
   readConfig = () => config;
   log = memoryLogger();
   lb = build();
@@ -455,6 +464,87 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
       await run();
       expect(sent).toEqual([]);
       expect(statuses).toEqual([]);
+    });
+  });
+
+  describe('member command guard pins (U5, review M1)', () => {
+    /** CS1's limit sends since `from`. */
+    const cs1Sends = (from: number): number =>
+      sent.slice(from).filter((s) => s.stationId === 'CS1').length;
+
+    it('keeps a member pinned until every clear completed and its limit was accepted after the last', async () => {
+      await lb.onZoneConfig(zoneConfig());
+      await run();
+      const first = lb.makeRoom('CS1', scheduler.now() + 60_000);
+      const second = lb.makeRoom('CS1', scheduler.now() + 60_000);
+      await run(10_000);
+      const [t1, t2] = await Promise.all([first, second]);
+      if (t1 === null || t2 === null) throw new Error('no room');
+      expect(t1).not.toBe(t2);
+      lb.clearDone('CS1', t1);
+      // The second clear is still out: CS1 is counted at its rating and resent every cycle.
+      for (let i = 0; i < 2; i++) {
+        const from = sent.length;
+        await run(10_000);
+        expect(cs1Sends(from)).toBeGreaterThan(0);
+      }
+      lb.clearDone('CS1', t2);
+      let from = sent.length;
+      await run(10_000);
+      expect(cs1Sends(from)).toBeGreaterThan(0);
+      // Accepted after the last clear: the pin ended, an accepted 0 kW limit is not resent.
+      from = sent.length;
+      await run(10_000);
+      expect(cs1Sends(from)).toBe(0);
+    });
+
+    it('a limit accepted by a cycle that started before the clear went out keeps the pin', async () => {
+      await lb.onZoneConfig(zoneConfig());
+      await run();
+      const room = lb.makeRoom('CS1', scheduler.now() + 60_000);
+      await run(10_000);
+      const token = await room;
+      if (token === null) throw new Error('no room');
+      // A cycle starts and waits on its replies; the clear goes out meanwhile.
+      let open: () => void = () => undefined;
+      replyGate = new Promise((resolve) => {
+        open = resolve;
+      });
+      lb.trigger();
+      scheduler.advance(0);
+      lb.clearDone('CS1', token);
+      open();
+      replyGate = undefined;
+      await lb.idle();
+      // That cycle's accepted limit predates the clear: CS1 stays pinned and is sent again.
+      const from = sent.length;
+      await run(10_000);
+      expect(cs1Sends(from)).toBeGreaterThan(0);
+      await run(10_000);
+      const after = sent.length;
+      await run(10_000);
+      expect(cs1Sends(after)).toBe(0);
+    });
+
+    it('a request past its deadline answers null and releases only its own hold', async () => {
+      await lb.onZoneConfig(zoneConfig());
+      await run();
+      const late = lb.makeRoom('CS1', scheduler.now() + 1);
+      const other = lb.makeRoom('CS1', scheduler.now() + 60_000);
+      scheduler.advance(2);
+      expect(await late).toBeNull();
+      await run(10_000);
+      const token = await other;
+      expect(token).not.toBeNull();
+      // The other request still holds the pin: CS1 is still counted at its rating and resent.
+      const from = sent.length;
+      await run(10_000);
+      expect(cs1Sends(from)).toBeGreaterThan(0);
+      if (token !== null) lb.clearDone('CS1', token);
+      await run(10_000);
+      const after = sent.length;
+      await run(10_000);
+      expect(cs1Sends(after)).toBe(0);
     });
   });
 

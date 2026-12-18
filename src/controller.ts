@@ -395,13 +395,12 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       // The member command guard runs in both modes (plan 7, U5) on every member the controller
       // limits, whatever any CSMS sends; calls to other members pass unchanged (LCD-39).
       guard: {
+        limits: (stationId) => balancer.limitsMember(stationId),
         decide: (stationId, protocol, action, payload) =>
-          balancer.limitsMember(stationId)
-            ? memberGuard(protocol, action, payload, balancer.controllerProfileIds(stationId))
-            : { kind: 'forward' },
+          memberGuard(protocol, action, payload, balancer.controllerProfileIds(stationId)),
         makeRoom: (stationId, deadlineMs) => balancer.makeRoom(stationId, deadlineMs),
-        clearDone: (stationId) => {
-          balancer.clearDone(stationId);
+        clearDone: (stationId, token) => {
+          balancer.clearDone(stationId, token);
         },
       },
       observe: {

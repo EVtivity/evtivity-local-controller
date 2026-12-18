@@ -48,6 +48,8 @@ export const STORE_METHODS = [
   'getLocalListEntry',
   'setConnectionState',
   'connectionStates',
+  'appendAudit',
+  'listAudit',
 ] as const satisfies readonly (keyof StoreCore)[];
 
 export type StoreMethod = (typeof STORE_METHODS)[number];

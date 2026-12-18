@@ -356,6 +356,26 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
     expect((forwarded?.payload['setVariableData'] as unknown[]).length).toBe(1);
   });
 
+  it('fails closed on frames a station may read otherwise, and relays the others byte for byte (review M3)', async () => {
+    const { one, csms1 } = await zoneWithTwo();
+    const seen: string[] = [];
+    one.socket.on('message', (raw: Buffer) => seen.push(raw.toString()));
+    const repeated =
+      '[2,"dup-1","SetChargingProfile",{"evseId":1,"chargingProfile":{"id":7,"stackLevel":0,"chargingProfilePurpose":"TxProfile","chargingProfilePurpose":"ChargingStationMaxProfile","chargingProfileKind":"Absolute","chargingSchedule":[]}}]';
+    csms1.socket.send(repeated);
+    await waitFor(
+      () => csms1.frames.some((f) => f.startsWith('[4,"dup-1"')),
+      'the refusal of the repeated key',
+    );
+    expect(csms1.frames.find((f) => f.startsWith('[4,"dup-1"'))).toContain('FormatViolation');
+    csms1.socket.send('[2,"bad-1","Reset"');
+    const plain =
+      '[2, "ok-1", "SetChargingProfile", {"evseId": 1, "chargingProfile": {"id": 7, "stackLevel": 0, "chargingProfilePurpose": "TxProfile", "chargingProfileKind": "Absolute", "chargingSchedule": []}}]';
+    csms1.socket.send(plain);
+    await waitFor(() => seen.includes(plain), 'the plain call relayed unchanged');
+    expect(seen.some((f) => f.includes('dup-1') || f.includes('bad-1'))).toBe(false);
+  });
+
   it('refuses a clear while the zone holds every member at 0 kW (no room)', async () => {
     lc = await startTestController({
       pki,
