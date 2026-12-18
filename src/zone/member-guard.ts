@@ -17,7 +17,14 @@
  *   replies are merged in request order.
  */
 export type GuardDecision =
+  /** Not a call the guard inspects: the frame goes on byte for byte (LC03.FR.020). */
   | { kind: 'forward' }
+  /**
+   * A call the guard inspected and allows: the station gets the message the guard read,
+   * re-serialized as canonical JSON, so the station cannot read it otherwise (owner decision
+   * 2026-12-18, the one exception to relaying bytes unchanged).
+   */
+  | { kind: 'forwardCanonical' }
   /** A call the guard cannot read: refused with a CALLERROR FormatViolation. */
   | { kind: 'refuse'; reason: string }
   | { kind: 'answer'; payload: Record<string, unknown> }
@@ -127,7 +134,7 @@ export function memberGuard(
       !fits(payload[v16 ? 'connectorId' : 'evseId'], 0) ||
       controllerIds.has(id as number);
     if (refused) return { kind: 'answer', payload: v16 ? refused16 : refused2x };
-    return { kind: 'forward' };
+    return { kind: 'forwardCanonical' };
   }
   if (action === 'ClearChargingProfile') {
     const criteria2x = obj(payload['chargingProfileCriteria']);
@@ -163,7 +170,7 @@ export function memberGuard(
             controllerIds,
           );
         })();
-    return removes ? { kind: 'forwardAfterRoom' } : { kind: 'forward' };
+    return removes ? { kind: 'forwardAfterRoom' } : { kind: 'forwardCanonical' };
   }
   if (action === 'SetVariables' && !v16) {
     const items = payload['setVariableData'];
@@ -191,7 +198,12 @@ export function memberGuard(
         });
       } else forwarded.push(index);
     });
-    if (refused.size === 0) return { kind: 'forward' };
+    if (refused.size === 0) {
+      const touchesSmartCharging = items.some((raw) =>
+        sameName(obj(obj(raw)?.['component'])?.['name'], 'SmartChargingCtrlr'),
+      );
+      return touchesSmartCharging ? { kind: 'forwardCanonical' } : { kind: 'forward' };
+    }
     if (forwarded.length === 0) {
       return {
         kind: 'answer',

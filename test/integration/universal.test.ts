@@ -356,7 +356,7 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
     expect((forwarded?.payload['setVariableData'] as unknown[]).length).toBe(1);
   });
 
-  it('fails closed on frames a station may read otherwise, and relays the others byte for byte (review M3)', async () => {
+  it('fails closed on frames a station may read otherwise, re-serializes inspected calls, relays the others byte for byte', async () => {
     const { one, csms1 } = await zoneWithTwo();
     const seen: string[] = [];
     one.socket.on('message', (raw: Buffer) => seen.push(raw.toString()));
@@ -372,7 +372,15 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
     const plain =
       '[2, "ok-1", "SetChargingProfile", {"evseId": 1, "chargingProfile": {"id": 7, "stackLevel": 0, "chargingProfilePurpose": "TxProfile", "chargingProfileKind": "Absolute", "chargingSchedule": []}}]';
     csms1.socket.send(plain);
-    await waitFor(() => seen.includes(plain), 'the plain call relayed unchanged');
+    // A call the guard inspected goes on as the canonical serialization of what it read.
+    const canonical = JSON.stringify(JSON.parse(plain));
+    expect(canonical).not.toBe(plain);
+    await waitFor(() => seen.includes(canonical), 'the inspected call re-serialized');
+    expect(seen.includes(plain)).toBe(false);
+    // A call the guard does not inspect goes on byte for byte (LC03.FR.020).
+    const other = '[2, "ok-2", "GetVariables", {"getVariableData": [ ]}]';
+    csms1.socket.send(other);
+    await waitFor(() => seen.includes(other), 'the other call relayed unchanged');
     expect(seen.some((f) => f.includes('dup-1') || f.includes('bad-1'))).toBe(false);
   });
 

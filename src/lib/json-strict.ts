@@ -1,11 +1,6 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-/**
- * JSON number text every parser reads the same: no exponent and no leading zero. A fraction may
- * end in zero (`16.0`, common from CSMS encoders) in a decimal field such as a limit.
- */
-const CANONICAL_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?$/;
 /** An integer field's number: digits only, no fraction (not even `.0`) and no exponent. */
 const CANONICAL_INTEGER = /^-?(0|[1-9]\d*)$/;
 /**
@@ -30,20 +25,19 @@ interface Container {
 }
 
 /**
- * Whether JSON text may be read differently by two parsers (Universal mode plan 7 and its
- * reviews), at every nesting level:
- * - a byte order mark;
+ * Whether a call to a member the controller limits must be refused because its meaning depends
+ * on the parser (Universal mode plan 7 and its reviews). The guard forwards an inspected call
+ * re-serialized, which settles number forms and spacing; these remain, at every nesting level:
  * - an object key with a character outside ASCII (OCPP field names are ASCII; Unicode case rules
  *   such as U+017F or the Kelvin sign fold into ASCII letters in some bindings);
  * - one object with the same key twice, compared after escape decoding and ASCII lower-casing
  *   (JSON.parse keeps the last; other parsers keep the first, and case-insensitive bindings read
  *   `chargingProfile` and `ChargingProfile` as one key);
- * - a number with an exponent, a leading zero or `-0`, and in an integer field (INTEGER_FIELDS,
- *   also inside an array under it) any fraction.
+ * - in an integer field (INTEGER_FIELDS, also inside an array under it) a number with a fraction
+ *   or an exponent: JSON.parse would round `100.9999999999999999` to 101 before the guard saw it.
  * The text must already parse as JSON; this scanner only reads it.
  */
 export function ambiguousJson(text: string): boolean {
-  if (text.charCodeAt(0) === 0xfeff) return true;
   const stack: Container[] = [];
   /** Whether the next string in the innermost object is a key. */
   let expectKey = false;
@@ -77,9 +71,7 @@ export function ambiguousJson(text: string): boolean {
       const top = stack.at(-1);
       const field = valueKey ?? (top?.keys === null ? top.key : null);
       const integer = field !== null && INTEGER_FIELDS.has(field);
-      if (token === '-0' || !(integer ? CANONICAL_INTEGER : CANONICAL_NUMBER).test(token)) {
-        return true;
-      }
+      if (integer && !CANONICAL_INTEGER.test(token)) return true;
       valueKey = null;
       i = end;
       continue;

@@ -170,8 +170,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM22 a clear of the controller limit goes out at once (U5)',
     file: 'src/zone/member-guard.ts',
-    from: "    return removes ? { kind: 'forwardAfterRoom' } : { kind: 'forward' };",
-    to: "    return { kind: 'forward' };",
+    from: "    return removes ? { kind: 'forwardAfterRoom' } : { kind: 'forwardCanonical' };",
+    to: "    return { kind: 'forwardCanonical' };",
     tests: ['src/zone/member-guard.test.ts'],
   },
   {
@@ -279,10 +279,10 @@ const MUTATIONS: Mutation[] = [
     tests: ['src/lib/json-strict.test.ts'],
   },
   {
-    name: 'UM37 non-canonical numbers pass (parser differential)',
+    name: 'UM37 an integer field with an exponent passes (parser differential)',
     file: 'src/lib/json-strict.ts',
-    from: "      if (token === '-0' || !(integer ? CANONICAL_INTEGER : CANONICAL_NUMBER).test(token)) {",
-    to: '      if (false) {',
+    from: '      if (integer && !CANONICAL_INTEGER.test(token)) return true;',
+    to: '',
     tests: ['src/lib/json-strict.test.ts'],
   },
   {
@@ -388,6 +388,22 @@ const MUTATIONS: Mutation[] = [
     from: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });\n    this.#sessions.clear();",
     to: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });",
     tests: ['src/admin/auth.test.ts'],
+  },
+  {
+    name: 'UM52 an inspected call goes on as the original bytes (owner decision 2026-12-18)',
+    file: 'src/bridge/session.ts',
+    from: "      case 'forwardCanonical':\n        toStation(JSON.stringify([2, id, action, payload]));",
+    to: "      case 'forwardCanonical':\n        toStation(data);",
+    tests: [],
+    command: INTEGRATION('universal'),
+  },
+  {
+    name: 'UM53 every call to a limited member is re-serialized (LC03.FR.020)',
+    file: 'src/bridge/session.ts',
+    from: "      case 'forward':\n        return false;",
+    to: "      case 'forward':\n        toStation(JSON.stringify([2, id, action, payload]));\n        return true;",
+    tests: [],
+    command: INTEGRATION('universal'),
   },
 ];
 

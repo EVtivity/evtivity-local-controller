@@ -68,7 +68,7 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
               profile2x({ chargingProfilePurpose: purpose }),
               IDS,
             ),
-          ).toEqual({ kind: 'forward' });
+          ).toEqual({ kind: 'forwardCanonical' });
         }
         expect(memberGuard(protocol, 'RequestStartTransaction', { idToken: {} }, IDS)).toEqual({
           kind: 'forward',
@@ -97,7 +97,7 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
         ];
         for (const payload of keeping) {
           expect(memberGuard(protocol, 'ClearChargingProfile', payload, IDS)).toEqual({
-            kind: 'forward',
+            kind: 'forwardCanonical',
           });
         }
       });
@@ -114,9 +114,13 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
           attributeValue: '60',
         };
         const on = { ...off, attributeValue: 'true' };
+        // Touching SmartChargingCtrlr: re-serialized; anything else: byte for byte.
         expect(
           memberGuard(protocol, 'SetVariables', { setVariableData: [on, other] }, IDS),
-        ).toEqual({ kind: 'forward' });
+        ).toEqual({ kind: 'forwardCanonical' });
+        expect(memberGuard(protocol, 'SetVariables', { setVariableData: [other] }, IDS)).toEqual({
+          kind: 'forward',
+        });
         const all = memberGuard(protocol, 'SetVariables', { setVariableData: [off] }, IDS);
         expect(all).toMatchObject({
           kind: 'answer',
@@ -292,7 +296,7 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
           profile2x({ id: 2_147_483_647, chargingProfilePurpose: 'TxProfile' }),
           IDS,
         ),
-      ).toEqual({ kind: 'forward' });
+      ).toEqual({ kind: 'forwardCanonical' });
     });
 
     it('refuses a clear whose id, stack level, EVSE or connector is outside the range', () => {
@@ -345,7 +349,7 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
           profile16({ chargingProfilePurpose: 'TxProfile' }),
           IDS,
         ),
-      ).toEqual({ kind: 'forward' });
+      ).toEqual({ kind: 'forwardCanonical' });
     });
 
     it('holds a clear of everything, of the station maximum or of the controller id; forwards the others', () => {
@@ -366,7 +370,7 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
         { stackLevel: 3 },
       ]) {
         expect(memberGuard('ocpp1.6', 'ClearChargingProfile', payload, IDS)).toEqual({
-          kind: 'forward',
+          kind: 'forwardCanonical',
         });
       }
     });

@@ -661,9 +661,9 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     const guard = deps.guard;
     if (guard === undefined || !guard.limits(stationId)) return false;
     // A member the controller limits gets only frames the guard read as the station will (fail
-    // closed, review M3): unreadable or non-OCPP frames are dropped, and a frame two parsers may
-    // read differently (a repeated key, a byte order mark) is refused. Accepted frames still go
-    // on byte for byte (LC03.FR.020): nothing is re-serialized.
+    // closed): unreadable frames are dropped, and a call two parsers may read differently is
+    // refused. A call the guard inspects goes on re-serialized (owner decision 2026-12-18); every
+    // other frame goes on byte for byte (LC03.FR.020).
     const text = data.toString('utf8');
     const message = parseFrame(text);
     if (message === null) {
@@ -696,6 +696,9 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     switch (decision.kind) {
       case 'forward':
         return false;
+      case 'forwardCanonical':
+        toStation(JSON.stringify([2, id, action, payload]));
+        return true;
       case 'refuse':
         answerCsms(
           createCallError(id, errorCodeForProtocol('FormatViolation', protocol), decision.reason),
@@ -737,7 +740,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
                 endGuardClear(id);
               }),
             });
-            toStation(data);
+            toStation(JSON.stringify([2, id, action, payload]));
           },
           (err: unknown) => {
             deps.logger.error({ err, stationId }, 'room for a clear not made; clear refused');
