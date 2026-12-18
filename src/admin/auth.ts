@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { rm, writeFile } from 'node:fs/promises';
+import { chmod, rm, writeFile } from 'node:fs/promises';
 import { hashPassword, verifyPassword } from '../credentials-cache/index.js';
 import type { Logger } from '../lib/logger.js';
 
@@ -10,6 +10,8 @@ import type { Logger } from '../lib/logger.js';
 export const ADMIN_ACCOUNT_KEY = 'lc:adminAccountEnc';
 /** The admin account name: one local account in this version (plan 5.4). */
 export const ADMIN_USER = 'admin';
+/** Store key of the last LC_ADMIN_RESET value acted on (one reset per value). */
+export const ADMIN_RESET_KEY = 'lc:adminResetValue';
 export const SESSION_IDLE_MS = 15 * 60_000;
 export const SESSION_ABSOLUTE_MS = 8 * 60 * 60_000;
 export const FIRST_RUN_CODE_TTL_MS = 24 * 60 * 60_000;
@@ -103,7 +105,21 @@ export class AdminAuth {
     return stored !== undefined && stored !== '';
   }
 
-  /** Removes the account (a restart with LC_ADMIN_RESET=1, host access): a new first run follows. */
+  /**
+   * A reset requested by a restart with LC_ADMIN_RESET=<value> (host access), once per value
+   * (review L5): the value is stored, so a variable left in the environment never wipes the
+   * account again. True when the account was removed.
+   */
+  async resetOnce(value: string | undefined): Promise<boolean> {
+    if (value === undefined || value === '' || this.#store.internal(ADMIN_RESET_KEY) === value) {
+      return false;
+    }
+    await this.#store.setInternal({ [ADMIN_RESET_KEY]: value });
+    await this.reset();
+    return true;
+  }
+
+  /** Removes the account: a new first run follows. */
   async reset(): Promise<void> {
     await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });
     this.#sessions.clear();
@@ -117,11 +133,16 @@ export class AdminAuth {
     if (this.hasAccount()) return;
     const value = randomBytes(16).toString('base64url');
     await writeFile(this.#codeFile, `${value}\n`, { mode: 0o600 });
+    // The mode applies only to a new file: an older one is made owner-only too.
+    await chmod(this.#codeFile, 0o600);
     this.#code = { value, createdAtMs: this.#now() };
     this.#logger.warn({ file: this.#codeFile }, 'admin page first-run code written');
   }
 
-  /** Sets up the admin account with the first-run code; the code is used up either way. */
+  /**
+   * Sets up the admin account with the first-run code. A wrong or expired code changes nothing; a
+   * good code with a refused password stays valid; a setup that succeeds uses the code up.
+   */
   async setup(
     code: string,
     password: string,

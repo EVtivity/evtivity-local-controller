@@ -224,6 +224,18 @@ export function compileLocalLayout(input: unknown): CompileResult {
       problems.push(`${c.id}: phase connections need a three-phase panel`);
     }
     const conductors = circuitConductorPhases(c.phaseConnections ?? null, panelPhases);
+    // An EVSE may draw its rating on the circuit's phases whatever the station maximum says (the
+    // cycle's ceilings), so a station maximum below it would undercount the station (review L2).
+    for (const s of c.stations) {
+      for (const e of s.evses) {
+        const evseKw = (e.ratingA * volts * conductors) / 1000;
+        if (s.maxPowerKw + 1e-9 < evseKw) {
+          problems.push(
+            `${s.stationId}: max ${String(s.maxPowerKw)} kW is below EVSE ${String(e.evseNumber)} at ${evseKw.toFixed(2)} kW`,
+          );
+        }
+      }
+    }
     const maxKw = computeMaxContinuousKw(
       c.breakerRatingAmps,
       volts,

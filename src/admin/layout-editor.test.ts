@@ -64,12 +64,12 @@ function build(): LayoutDraft {
   d = applyLayoutEdit(
     d,
     'station',
-    f({ stationId: 'A1', circuitId: 'c1', maxPowerKw: '22', evses: '1:ac:32' }),
+    f({ stationId: 'A1', circuitId: 'c1', maxPowerKw: '22', evses: '1:ac:31' }),
   );
   d = applyLayoutEdit(
     d,
     'station',
-    f({ stationId: 'O1', circuitId: 'c3', maxPowerKw: '7', evses: '1:ac:32, 2:dc:100' }),
+    f({ stationId: 'O1', circuitId: 'c3', maxPowerKw: '7.5', evses: '1:ac:31, 2:dc:10' }),
   );
   return d;
 }
@@ -120,7 +120,7 @@ describe('panel layout editor (plan 5.2, Task 5)', () => {
       applyLayoutEdit(
         d,
         'station',
-        f({ stationId: 'A1', circuitId: 'c1', maxPowerKw: '22', evses: '1:ac:32' }),
+        f({ stationId: 'A1', circuitId: 'c1', maxPowerKw: '22', evses: '1:ac:31' }),
       ),
     ).toThrow(/already/);
     expect(() =>

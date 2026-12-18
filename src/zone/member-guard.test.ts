@@ -2,357 +2,306 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
-import { GUARD_REASON, memberGuard, mergeSetVariablesResult } from './member-guard.js';
+import {
+  clearRemovesLimit,
+  memberGuard,
+  mergeSetVariablesResult,
+  profileRefused,
+  type GuardDecision,
+} from './member-guard.js';
 
 const IDS = new Set([1_000_000_000, 2_147_483_646]);
-const refused2x = {
-  kind: 'answer',
-  payload: { status: 'Rejected', statusInfo: { reasonCode: GUARD_REASON } },
-};
-const refused16 = { kind: 'answer', payload: { status: 'Rejected' } };
+const reaches = (d: GuardDecision): boolean =>
+  d.kind === 'forward' || d.kind === 'forwardCanonical';
 
-const profile2x = (p: Record<string, unknown>) => ({
+const schedule2x = [
+  {
+    id: 1,
+    chargingRateUnit: 'A',
+    startSchedule: '2026-12-18T00:00:00Z',
+    chargingSchedulePeriod: [{ startPeriod: 0, limit: 16 }],
+  },
+];
+const profile2x = (p: Record<string, unknown> = {}) => ({
   evseId: 0,
-  chargingProfile: { id: 7, stackLevel: 0, chargingProfileKind: 'Absolute', ...p },
+  chargingProfile: {
+    id: 7,
+    stackLevel: 0,
+    chargingProfilePurpose: 'TxDefaultProfile',
+    chargingProfileKind: 'Absolute',
+    chargingSchedule: schedule2x,
+    ...p,
+  },
 });
-const profile16 = (p: Record<string, unknown>) => ({
+const profile16 = (p: Record<string, unknown> = {}) => ({
   connectorId: 0,
   csChargingProfiles: {
     chargingProfileId: 7,
     stackLevel: 0,
+    chargingProfilePurpose: 'TxDefaultProfile',
     chargingProfileKind: 'Absolute',
+    chargingSchedule: {
+      chargingRateUnit: 'A',
+      chargingSchedulePeriod: [{ startPeriod: 0, limit: 16 }],
+    },
     ...p,
   },
 });
+const variable = (component: unknown, name: unknown, value: unknown) => ({
+  component: typeof component === 'string' ? { name: component } : component,
+  variable: typeof name === 'string' ? { name } : name,
+  attributeValue: value,
+});
 
-describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', () => {
+describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
   for (const protocol of ['ocpp2.1', 'ocpp2.0.1']) {
     describe(protocol, () => {
-      it('refuses a station maximum profile at any stack level, a LocalGeneration profile and the controller ids', () => {
+      it('refuses a station maximum at any stack level, LocalGeneration and the controller ids', () => {
         for (const stackLevel of [0, 1, 5]) {
           expect(
-            memberGuard(
-              protocol,
-              'SetChargingProfile',
-              profile2x({ stackLevel, chargingProfilePurpose: 'ChargingStationMaxProfile' }),
-              IDS,
+            reaches(
+              memberGuard(
+                protocol,
+                'SetChargingProfile',
+                profile2x({ stackLevel, chargingProfilePurpose: 'ChargingStationMaxProfile' }),
+                IDS,
+              ),
             ),
-          ).toEqual(refused2x);
+          ).toBe(false);
         }
-        expect(
-          memberGuard(
-            protocol,
-            'SetChargingProfile',
-            profile2x({ chargingProfilePurpose: 'LocalGeneration' }),
-            IDS,
-          ),
-        ).toEqual(refused2x);
-        for (const id of IDS) {
+        if (protocol === 'ocpp2.1') {
           expect(
-            memberGuard(
-              protocol,
-              'SetChargingProfile',
-              profile2x({ id, chargingProfilePurpose: 'TxDefaultProfile' }),
-              IDS,
+            reaches(
+              memberGuard(
+                protocol,
+                'SetChargingProfile',
+                profile2x({ chargingProfilePurpose: 'LocalGeneration' }),
+                IDS,
+              ),
             ),
-          ).toEqual(refused2x);
+          ).toBe(false);
+        }
+        for (const id of IDS) {
+          expect(reaches(memberGuard(protocol, 'SetChargingProfile', profile2x({ id }), IDS))).toBe(
+            false,
+          );
         }
       });
 
-      it('forwards TxProfile, TxDefaultProfile and PriorityCharging profiles (the lowest limit wins)', () => {
-        for (const purpose of ['TxProfile', 'TxDefaultProfile', 'PriorityCharging']) {
-          expect(
-            memberGuard(
-              protocol,
-              'SetChargingProfile',
-              profile2x({ chargingProfilePurpose: purpose }),
-              IDS,
-            ),
-          ).toEqual({ kind: 'forwardCanonical' });
-        }
-        expect(memberGuard(protocol, 'RequestStartTransaction', { idToken: {} }, IDS)).toEqual({
-          kind: 'forward',
+      it('forwards Tx profiles re-serialized (the lowest limit wins)', () => {
+        expect(memberGuard(protocol, 'SetChargingProfile', profile2x(), IDS)).toEqual({
+          kind: 'forwardCanonical',
         });
       });
 
-      it('holds a clear that removes the controller limit until there is room, forwards the others', () => {
-        const removing = [
+      it('holds a clear that removes the controller limit until there is room', () => {
+        for (const payload of [
           {},
           { chargingProfileId: 1_000_000_000 },
-          { chargingProfileId: 2_147_483_646 },
           { chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' } },
           { chargingProfileCriteria: { stackLevel: 1 } },
           { chargingProfileCriteria: { evseId: 0 } },
-        ];
-        for (const payload of removing) {
+        ]) {
           expect(memberGuard(protocol, 'ClearChargingProfile', payload, IDS)).toEqual({
             kind: 'forwardAfterRoom',
           });
         }
-        const keeping = [
+        for (const payload of [
           { chargingProfileId: 7 },
           { chargingProfileCriteria: { chargingProfilePurpose: 'TxProfile' } },
           { chargingProfileCriteria: { stackLevel: 2 } },
           { chargingProfileCriteria: { evseId: 1 } },
-        ];
-        for (const payload of keeping) {
+        ]) {
           expect(memberGuard(protocol, 'ClearChargingProfile', payload, IDS)).toEqual({
             kind: 'forwardCanonical',
           });
         }
       });
 
-      it('refuses only the SetVariables items that turn smart charging off, and merges the replies', () => {
-        const off = {
-          component: { name: 'SmartChargingCtrlr' },
-          variable: { name: 'Enabled' },
-          attributeValue: 'false',
-        };
-        const other = {
-          component: { name: 'OCPPCommCtrlr' },
-          variable: { name: 'HeartbeatInterval' },
-          attributeValue: '60',
-        };
-        const on = { ...off, attributeValue: 'true' };
-        // Touching SmartChargingCtrlr: re-serialized; anything else: byte for byte.
+      it('refuses only the SetVariables items that turn smart charging off or change the network priority, and merges', () => {
+        const off = variable('SmartChargingCtrlr', 'Enabled', 'false');
+        const other = variable('OCPPCommCtrlr', 'HeartbeatInterval', '60');
+        const priority = variable('OCPPCommCtrlr', 'NetworkConfigurationPriority', '2');
         expect(
-          memberGuard(protocol, 'SetVariables', { setVariableData: [on, other] }, IDS),
+          memberGuard(
+            protocol,
+            'SetVariables',
+            { setVariableData: [variable('TxCtrlr', 'EVConnectionTimeOut', '60')] },
+            IDS,
+          ),
+        ).toEqual({ kind: 'forward' });
+        expect(
+          memberGuard(
+            protocol,
+            'SetVariables',
+            { setVariableData: [variable('SmartChargingCtrlr', 'Enabled', 'true')] },
+            IDS,
+          ),
         ).toEqual({ kind: 'forwardCanonical' });
-        expect(memberGuard(protocol, 'SetVariables', { setVariableData: [other] }, IDS)).toEqual({
-          kind: 'forward',
-        });
-        const all = memberGuard(protocol, 'SetVariables', { setVariableData: [off] }, IDS);
-        expect(all).toMatchObject({
-          kind: 'answer',
-          payload: { setVariableResult: [{ attributeStatus: 'Rejected' }] },
-        });
+        expect(
+          memberGuard(protocol, 'SetVariables', { setVariableData: [off] }, IDS),
+        ).toMatchObject({ kind: 'answer' });
         const split = memberGuard(
           protocol,
           'SetVariables',
-          { setVariableData: [other, off, other] },
+          { setVariableData: [other, off, priority, other] },
           IDS,
         );
         if (split.kind !== 'forwardItems') throw new Error('expected forwardItems');
         expect(split.payload).toEqual({ setVariableData: [other, other] });
         const merged = mergeSetVariablesResult(
-          {
-            setVariableResult: [
-              { attributeStatus: 'Accepted', n: 0 },
-              { attributeStatus: 'Accepted', n: 2 },
-            ],
-          },
+          { setVariableResult: [{ n: 0 }, { n: 3 }] },
           split.forwarded,
           split.refused,
         );
         expect(
-          (merged['setVariableResult'] as { attributeStatus: string; n?: number }[]).map(
-            (r) => r.n ?? r.attributeStatus,
+          (merged['setVariableResult'] as { n?: number; attributeStatus?: string }[]).map(
+            (x) => x.n ?? x.attributeStatus,
           ),
-        ).toEqual([0, 'Rejected', 2]);
+        ).toEqual([0, 'Rejected', 'Rejected', 3]);
+      });
+
+      it('refuses a network profile change and a start whose profile is not a foreign TxProfile', () => {
+        expect(
+          reaches(
+            memberGuard(
+              protocol,
+              'SetNetworkProfile',
+              {
+                configurationSlot: 1,
+                connectionData: {
+                  ocppInterface: 'Wired0',
+                  ocppTransport: 'SOAP',
+                  ocppCsmsUrl: 'wss://x',
+                  messageTimeout: 30,
+                  securityProfile: 2,
+                },
+              },
+              IDS,
+            ),
+          ),
+        ).toBe(false);
+        const start = (p?: Record<string, unknown>) => ({
+          idToken: { idToken: 'A', type: 'ISO14443' },
+          remoteStartId: 1,
+          ...(p === undefined ? {} : { chargingProfile: { ...profile2x().chargingProfile, ...p } }),
+        });
+        expect(memberGuard(protocol, 'RequestStartTransaction', start(), IDS)).toEqual({
+          kind: 'forwardCanonical',
+        });
+        expect(
+          memberGuard(
+            protocol,
+            'RequestStartTransaction',
+            start({ chargingProfilePurpose: 'TxProfile' }),
+            IDS,
+          ),
+        ).toEqual({ kind: 'forwardCanonical' });
+        expect(
+          reaches(
+            memberGuard(
+              protocol,
+              'RequestStartTransaction',
+              start({ chargingProfilePurpose: 'TxProfile', id: 1_000_000_000 }),
+              IDS,
+            ),
+          ),
+        ).toBe(false);
       });
     });
   }
 
-  describe('fail closed on names, values and forms a station may read otherwise (review M2)', () => {
-    it('refuses every purpose not spelled as a forwarded schema value, and ids that are not plain integers', () => {
-      for (const purpose of [
-        'chargingstationmaxprofile',
-        'CHARGINGSTATIONMAXPROFILE',
-        'txprofile',
-        'ChargingStationExternalConstraints',
-        'Other',
-        7,
-        undefined,
-      ]) {
-        expect(
-          memberGuard(
-            'ocpp2.1',
-            'SetChargingProfile',
-            profile2x({ chargingProfilePurpose: purpose }),
-            IDS,
-          ),
-        ).toEqual(refused2x);
-      }
-      for (const id of ['7', 7.5, null, undefined]) {
-        expect(
-          memberGuard(
-            'ocpp2.1',
-            'SetChargingProfile',
-            profile2x({ id, chargingProfilePurpose: 'TxProfile' }),
-            IDS,
-          ),
-        ).toEqual(refused2x);
-      }
-      expect(
-        memberGuard(
-          'ocpp1.6',
-          'SetChargingProfile',
-          profile16({ chargingProfilePurpose: 'chargepointmaxprofile' }),
-          IDS,
-        ),
-      ).toEqual(refused16);
-    });
-
-    it('holds a clear whose purpose, level, EVSE or id it cannot match exactly', () => {
-      for (const criteria of [
-        { chargingProfilePurpose: 'chargingstationmaxprofile' },
-        { chargingProfilePurpose: 'txprofile' },
-      ]) {
-        expect(
-          memberGuard(
-            'ocpp2.1',
-            'ClearChargingProfile',
-            { chargingProfileCriteria: criteria },
-            IDS,
-          ),
-        ).toEqual({ kind: 'forwardAfterRoom' });
-      }
-      // A level, EVSE or id that is not a plain integer is refused outright.
-      for (const payload of [
-        { chargingProfileId: '7' },
-        { chargingProfileCriteria: { stackLevel: '2' } },
-        { chargingProfileCriteria: { evseId: '1' } },
-      ]) {
-        expect(memberGuard('ocpp2.1', 'ClearChargingProfile', payload, IDS)).toMatchObject({
-          kind: 'refuse',
-        });
-      }
-      expect(
-        memberGuard(
-          'ocpp1.6',
+  describe('schema and names (review M2)', () => {
+    it('refuses unknown keys, wrong spellings and non-integer or out-of-range integers', () => {
+      const bad: [string, Record<string, unknown>][] = [
+        ['SetChargingProfile', { ...profile2x(), 'chargingProfile ': {} }],
+        ['SetChargingProfile', { ...profile2x(), charging_profile: {} }],
+        ['SetChargingProfile', profile2x({ chargingProfilePurpose: 'chargingstationmaxprofile' })],
+        ['SetChargingProfile', profile2x({ id: '7' })],
+        ['SetChargingProfile', profile2x({ id: 4_294_967_396 })],
+        ['ClearChargingProfile', { chargingProfileId: 4_294_967_396 }],
+        ['ClearChargingProfile', { chargingProfileCriteria: { stackLevel: '2' } }],
+        [
           'ClearChargingProfile',
-          { chargingProfilePurpose: 'txprofile' },
-          IDS,
-        ),
-      ).toEqual({ kind: 'forwardAfterRoom' });
-    });
-
-    it('matches SmartChargingCtrlr Enabled in any case, instance or EVSE, and keeps only exactly "true"', () => {
-      const item = (c: Record<string, unknown>, v: Record<string, unknown>, value: unknown) => ({
-        component: c,
-        variable: v,
-        attributeValue: value,
-      });
-      const refusedItems = [
-        item({ name: 'smartchargingctrlr' }, { name: 'ENABLED' }, 'false'),
-        item(
-          { name: 'SmartChargingCtrlr', instance: 'x', evse: { id: 1 } },
-          { name: 'Enabled', instance: 'y' },
-          'false',
-        ),
-        item({ name: 'SmartChargingCtrlr' }, { name: 'Enabled' }, 'True'),
-        item({ name: 'SmartChargingCtrlr' }, { name: 'Enabled' }, ' true'),
-        item({ name: 'SmartChargingCtrlr' }, { name: 'Enabled' }, true),
+          { chargingProfileCriteria: { chargingProfilePurpose: 'txprofile' } },
+        ],
+        ['SetVariables', { setVariableData: 'x' }],
       ];
-      for (const data of refusedItems) {
-        expect(
-          memberGuard('ocpp2.1', 'SetVariables', { setVariableData: [data] }, IDS),
-        ).toMatchObject({ kind: 'answer' });
+      for (const [action, payload] of bad) {
+        expect(reaches(memberGuard('ocpp2.1', action, payload, IDS))).toBe(false);
       }
-      expect(memberGuard('ocpp2.1', 'SetVariables', { setVariableData: 'x' }, IDS)).toMatchObject({
-        kind: 'refuse',
-      });
     });
-  });
 
-  describe('integers outside the schema or int32 range (parser differential follow-up)', () => {
-    it('refuses a profile whose id, stack level or EVSE may wrap on the station', () => {
-      // 4294967396 wraps to 100 in a 32-bit integer: the guard would see another id.
-      for (const p of [
-        { id: 4_294_967_396 },
-        { id: 2_147_483_648 },
-        { stackLevel: -1 },
-        { stackLevel: 2_147_483_648 },
+    it('refuses component and variable names that are not plain ASCII, and keeps only exactly "true"', () => {
+      for (const [c, v, value] of [
+        ['SmartChargingCtrlr\u0000', 'Enabled', 'false'],
+        ['SmartChargingCtrlr ', 'Enabled', 'false'],
+        ['SmartChargıngCtrlr', 'Enabled', 'false'],
+        ['SmartChargingCtrlr', 'Enabled\u0000', 'false'],
+        ['SmartChargingCtrlr', 'ſnabled', 'false'],
+        ['smartchargingctrlr', 'ENABLED', 'false'],
+        ['SmartChargingCtrlr', 'Enabled', 'True'],
       ]) {
         expect(
+          reaches(
+            memberGuard(
+              'ocpp2.1',
+              'SetVariables',
+              { setVariableData: [variable(c, v, value)] },
+              IDS,
+            ),
+          ),
+        ).toBe(false);
+      }
+      expect(
+        reaches(
           memberGuard(
             'ocpp2.1',
-            'SetChargingProfile',
-            profile2x({ chargingProfilePurpose: 'TxProfile', ...p }),
+            'SetVariables',
+            {
+              setVariableData: [
+                variable(
+                  { name: 'SmartChargingCtrlr', instance: 'x', evse: { id: 1 } },
+                  { name: 'Enabled', instance: 'y' },
+                  'false',
+                ),
+              ],
+            },
             IDS,
           ),
-        ).toEqual(refused2x);
-      }
-      expect(
-        memberGuard(
-          'ocpp2.1',
-          'SetChargingProfile',
-          { ...profile2x({ chargingProfilePurpose: 'TxProfile' }), evseId: -1 },
-          IDS,
         ),
-      ).toEqual(refused2x);
-      expect(
-        memberGuard(
-          'ocpp1.6',
-          'SetChargingProfile',
-          profile16({ chargingProfileId: 4_294_967_396, chargingProfilePurpose: 'TxProfile' }),
-          IDS,
-        ),
-      ).toEqual(refused16);
-      expect(
-        memberGuard(
-          'ocpp2.1',
-          'SetChargingProfile',
-          profile2x({ id: 2_147_483_647, chargingProfilePurpose: 'TxProfile' }),
-          IDS,
-        ),
-      ).toEqual({ kind: 'forwardCanonical' });
-    });
-
-    it('refuses a clear whose id, stack level, EVSE or connector is outside the range', () => {
-      for (const payload of [
-        { chargingProfileId: 4_294_967_396 },
-        { chargingProfileCriteria: { stackLevel: -1 } },
-        { chargingProfileCriteria: { evseId: 4_294_967_296 } },
-      ]) {
-        expect(memberGuard('ocpp2.1', 'ClearChargingProfile', payload, IDS)).toMatchObject({
-          kind: 'refuse',
-        });
-      }
-      for (const payload of [
-        { id: 4_294_967_396 },
-        { connectorId: -1 },
-        { stackLevel: 2_147_483_648 },
-      ]) {
-        expect(memberGuard('ocpp1.6', 'ClearChargingProfile', payload, IDS)).toMatchObject({
-          kind: 'refuse',
-        });
-      }
+      ).toBe(false);
     });
   });
 
   describe('ocpp1.6', () => {
     it('refuses a ChargePointMaxProfile and the controller ids, forwards Tx profiles', () => {
       expect(
-        memberGuard(
-          'ocpp1.6',
-          'SetChargingProfile',
-          profile16({ chargingProfilePurpose: 'ChargePointMaxProfile', stackLevel: 9 }),
-          IDS,
+        reaches(
+          memberGuard(
+            'ocpp1.6',
+            'SetChargingProfile',
+            profile16({ chargingProfilePurpose: 'ChargePointMaxProfile', stackLevel: 9 }),
+            IDS,
+          ),
         ),
-      ).toEqual(refused16);
+      ).toBe(false);
       expect(
-        memberGuard(
-          'ocpp1.6',
-          'SetChargingProfile',
-          profile16({
-            chargingProfileId: 1_000_000_000,
-            chargingProfilePurpose: 'TxDefaultProfile',
-          }),
-          IDS,
+        reaches(
+          memberGuard(
+            'ocpp1.6',
+            'SetChargingProfile',
+            profile16({ chargingProfileId: 1_000_000_000 }),
+            IDS,
+          ),
         ),
-      ).toEqual(refused16);
-      expect(
-        memberGuard(
-          'ocpp1.6',
-          'SetChargingProfile',
-          profile16({ chargingProfilePurpose: 'TxProfile' }),
-          IDS,
-        ),
-      ).toEqual({ kind: 'forwardCanonical' });
+      ).toBe(false);
+      expect(memberGuard('ocpp1.6', 'SetChargingProfile', profile16(), IDS)).toEqual({
+        kind: 'forwardCanonical',
+      });
     });
 
-    it('holds a clear of everything, of the station maximum or of the controller id; forwards the others', () => {
+    it('holds a clear of everything, the station maximum or the controller id; forwards the others', () => {
       for (const payload of [
         {},
         { id: 1_000_000_000 },
@@ -373,6 +322,68 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5, Task 11)', ()
           kind: 'forwardCanonical',
         });
       }
+    });
+
+    it('refuses configuration keys about limits and starts with a conflicting profile (review L1)', () => {
+      expect(
+        reaches(
+          memberGuard(
+            'ocpp1.6',
+            'ChangeConfiguration',
+            { key: 'MaxChargingCurrent', value: '32' },
+            IDS,
+          ),
+        ),
+      ).toBe(false);
+      expect(
+        memberGuard(
+          'ocpp1.6',
+          'ChangeConfiguration',
+          { key: 'HeartbeatInterval', value: '60' },
+          IDS,
+        ),
+      ).toEqual({ kind: 'forwardCanonical' });
+      const remote = (p: Record<string, unknown>) => ({
+        idTag: 'A',
+        connectorId: 1,
+        chargingProfile: {
+          ...profile16().csChargingProfiles,
+          chargingProfilePurpose: 'TxProfile',
+          ...p,
+        },
+      });
+      expect(memberGuard('ocpp1.6', 'RemoteStartTransaction', remote({}), IDS)).toEqual({
+        kind: 'forwardCanonical',
+      });
+      expect(
+        reaches(
+          memberGuard(
+            'ocpp1.6',
+            'RemoteStartTransaction',
+            remote({ chargingProfileId: 1_000_000_000 }),
+            IDS,
+          ),
+        ),
+      ).toBe(false);
+    });
+  });
+
+  describe('the checks behind the schema (defense in depth)', () => {
+    it('refuses a profile whose id is not a plain integer or whose purpose is not spelled exactly', () => {
+      const p = profile2x().chargingProfile;
+      expect(profileRefused({ ...p, id: '7' }, false, IDS)).toBe(true);
+      expect(profileRefused({ ...p, id: 7.5 }, false, IDS)).toBe(true);
+      expect(profileRefused({ ...p, chargingProfilePurpose: 'txdefaultprofile' }, false, IDS)).toBe(
+        true,
+      );
+      expect(profileRefused(p, false, IDS)).toBe(false);
+    });
+
+    it('takes a clear with an odd purpose spelling, level or EVSE as one that may remove the limit', () => {
+      expect(clearRemovesLimit(undefined, 'txprofile', undefined, undefined, IDS)).toBe(true);
+      expect(clearRemovesLimit(undefined, 'TxProfile', undefined, undefined, IDS)).toBe(false);
+      expect(clearRemovesLimit(undefined, undefined, '2', undefined, IDS)).toBe(true);
+      expect(clearRemovesLimit('7', undefined, undefined, undefined, IDS)).toBe(true);
     });
   });
 });

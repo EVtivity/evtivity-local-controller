@@ -39,7 +39,7 @@ async function open(k: Uint8Array = key): Promise<Store> {
 describe('the store in its worker thread', () => {
   it('opens, migrates and reports both synchronous settings', async () => {
     const store = await open();
-    expect(await store.schemaVersion()).toBe(6);
+    expect(await store.schemaVersion()).toBe(7);
     expect(await store.synchronousSettings()).toEqual({ full: 2, normal: 1 });
   });
 

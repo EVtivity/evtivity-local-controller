@@ -1,6 +1,7 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type Server } from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -38,11 +39,13 @@ export interface AdminActions {
   layoutDraft(): LayoutDraft | null;
   layoutStatus(): { active: boolean; problems: string[] };
   /** Stores the draft; it becomes the zone when it compiles. Returns the compile problems. */
-  saveLayoutDraft(draft: LayoutDraft): Promise<string[]>;
+  saveLayoutDraft(draft: LayoutDraft, version: number): Promise<string[]>;
+  /** The layout's edit counter; every layout form carries it (review M3). */
+  layoutVersion(): number;
   /** Imports a layout as JSON (the draft). */
-  setLayout(json: string): Promise<string[]>;
+  setLayout(json: string, version: number): Promise<string[]>;
   /** Removes the layout: power sharing then holds every member at 0 kW (U2 to U4). */
-  removeLayout(): Promise<void>;
+  removeLayout(version: number): Promise<string[]>;
   /** Drops a CSMS budget kept from EVtivity mode: the panel capacity bounds the zone (U3). */
   clearBudgetCap(): Promise<void>;
   setServerTls(certPem: string, keyPem: string, passphrase: string): Promise<string | null>;
@@ -53,17 +56,16 @@ export interface AdminActions {
   exportHeld(): Promise<unknown>;
   requestUpdate(location: string, force: boolean): Promise<string>;
   switchMode(mode: ControllerMode, force: boolean): Promise<string | null>;
-  audit(limit: number): Promise<AuditRow[]>;
-  appendAudit(row: {
-    address: string;
-    account: string;
-    event: string;
-    detail: string;
-  }): Promise<void>;
+  audit(limit: number, kind?: 'change' | 'attempt'): Promise<AuditRow[]>;
+  appendAudit(
+    row: { address: string; account: string; event: string; detail: string },
+    kind?: 'change' | 'attempt',
+  ): Promise<void>;
 }
 
 /** Settings pages: Universal mode only. EVtivity mode shows them read-only (decision D2): hidden. */
 const UNIVERSAL_ONLY = new Set([
+  '/held/retry',
   '/layout.json',
   '/layout/top',
   '/layout/node',
@@ -88,7 +90,12 @@ export interface AdminServerOptions {
   auth: AdminAuth;
   actions: AdminActions;
   logger: Logger;
+  /** The clock of the attempt windows. */
+  now: () => number;
 }
+
+/** One attempt row per address in this window (review M4). */
+export const ATTEMPT_WINDOW_MS = 10 * 60_000;
 
 /**
  * The admin page (Universal mode plan 5.4): its own HTTPS listener, server-rendered HTML with no
@@ -98,6 +105,8 @@ export interface AdminServerOptions {
 export class AdminServer {
   readonly #o: AdminServerOptions;
   readonly #server: Server;
+  /** Per address: the window of the last written attempt row and the attempts not written. */
+  readonly #attempts = new Map<string, { startedAtMs: number; suppressed: number }>();
 
   constructor(options: AdminServerOptions) {
     this.#o = options;
@@ -155,6 +164,28 @@ export class AdminServer {
     await this.#o.actions.appendAudit({ address: address(req), account, event, detail });
   }
 
+  /**
+   * A failed or throttled sign-in or setup (review M4): one row per address and window in the
+   * attempt log, apart from the change log; the next window's row counts the ones not written.
+   */
+  async #attempt(req: IncomingMessage, event: string, detail: string): Promise<void> {
+    const from = address(req);
+    const now = this.#o.now();
+    const window = this.#attempts.get(from);
+    if (window !== undefined && now - window.startedAtMs < ATTEMPT_WINDOW_MS) {
+      window.suppressed++;
+      return;
+    }
+    const earlier = window?.suppressed ?? 0;
+    this.#attempts.set(from, { startedAtMs: now, suppressed: 0 });
+    if (this.#attempts.size > 10_000) this.#attempts.clear();
+    const note = earlier > 0 ? ` (${String(earlier)} more in the window before, not written)` : '';
+    await this.#o.actions.appendAudit(
+      { address: from, account: '', event, detail: `${detail}${note}` },
+      'attempt',
+    );
+  }
+
   async #handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'https://admin.invalid');
     const path = url.pathname;
@@ -188,7 +219,7 @@ export class AdminServer {
     let body: URLSearchParams = new URLSearchParams();
     if (req.method === 'POST') {
       body = await readForm(req);
-      if (body.get('csrf') !== session.csrf) {
+      if (!sameToken(body.get('csrf') ?? '', session.csrf)) {
         sendHtml(
           res,
           403,
@@ -226,7 +257,7 @@ export class AdminServer {
         redirect(res, '/sign-in');
         return;
       }
-      await this.#audit(req, '', 'setup_failed', typeof result === 'string' ? result : 'password');
+      await this.#attempt(req, 'setup_failed', typeof result === 'string' ? result : 'password');
       const message =
         typeof result === 'string'
           ? 'The first-run code is not valid.'
@@ -257,7 +288,7 @@ export class AdminServer {
         });
         return;
       }
-      await this.#audit(req, '', 'sign_in_failed', result.reason);
+      await this.#attempt(req, 'sign_in_failed', result.reason);
       const message =
         result.reason === 'wait'
           ? `Too many attempts. Try again in ${String(Math.ceil((result.retryAfterMs ?? 0) / 1000))} seconds.`
@@ -300,7 +331,7 @@ export class AdminServer {
         const c = actions.csms();
         ok(
           'CSMS',
-          `<p>CSMS: ${esc(c.url ?? 'not set up')}${c.fromBootstrap ? ' (set by the bootstrap file)' : ''}</p><p class="note">A change applies after the controller restarts.</p>${form('/csms', csrf, '<p><label>CSMS URL (wss://) <input name="url" required></label></p><p><label>CSMS root CA (PEM)<textarea name="ca" required></textarea></label></p>', 'Save')}`,
+          `<p>CSMS: ${esc(c.url ?? 'not set up')}${c.fromBootstrap ? ' (set by the bootstrap file)' : ''}</p><p class="note">A change applies after the controller restarts.</p>${form('/csms', csrf, '<p><label>CSMS URL (wss://) <input name="url" required></label></p><p><label>CSMS root CA (PEM)<textarea name="ca" required></textarea></label></p><p><label>Admin password <input type="password" name="password" autocomplete="current-password" required></label></p>', 'Save')}`,
         );
         return;
       }
@@ -313,7 +344,15 @@ export class AdminServer {
         return;
       }
       case '/layout':
-        ok('Panel Layout', renderLayoutEditor(actions.layoutDraft(), csrf, actions.layoutStatus()));
+        ok(
+          'Panel Layout',
+          renderLayoutEditor(
+            actions.layoutDraft(),
+            csrf,
+            actions.layoutStatus(),
+            actions.layoutVersion(),
+          ),
+        );
         return;
       case '/layout.json':
         res.writeHead(200, {
@@ -340,7 +379,7 @@ export class AdminServer {
           form(
             '/certificate',
             csrf,
-            '<p><label>Server certificate chain (PEM, leaf first)<textarea name="cert" required></textarea></label></p><p><label>Private key (PEM)<textarea name="key" required></textarea></label></p><p><label>Key passphrase, when the key is encrypted <input type="password" name="passphrase" autocomplete="off"></label></p>',
+            '<p><label>Server certificate chain (PEM, leaf first)<textarea name="cert" required></textarea></label></p><p><label>Private key (PEM)<textarea name="key" required></textarea></label></p><p><label>Key passphrase, when the key is encrypted <input type="password" name="passphrase" autocomplete="off"></label></p><p><label>Admin password <input type="password" name="password" autocomplete="current-password" required></label></p>',
             'Upload',
           ),
         );
@@ -365,7 +404,7 @@ export class AdminServer {
           form(
             '/updates',
             csrf,
-            '<p><label>Image (repository@sha256:digest) <input name="location" required></label></p><p><label><input type="checkbox" name="force" value="1"> Install while members charge</label></p><p><label>Password (for a forced install) <input type="password" name="password" autocomplete="current-password"></label></p>',
+            '<p><label>Image (repository@sha256:digest) <input name="location" required></label></p><p><label><input type="checkbox" name="force" value="1"> Install while members charge</label></p><p><label>Admin password <input type="password" name="password" autocomplete="current-password" required></label></p>',
             'Request Update',
           ),
         );
@@ -380,15 +419,16 @@ export class AdminServer {
         return;
       }
       case '/audit': {
-        const rows = (await actions.audit(500))
-          .map(
-            (r) =>
-              `<tr><td>${esc(new Date(r.at).toISOString())}</td><td>${esc(r.address)}</td><td>${esc(r.account)}</td><td>${esc(r.event)}</td><td>${esc(r.detail)}</td></tr>`,
-          )
-          .join('');
+        const table = (rows: AuditRow[]): string =>
+          `<table><tr><th>Time</th><th>Address</th><th>Account</th><th>Event</th><th>Detail</th></tr>${rows
+            .map(
+              (r) =>
+                `<tr><td>${esc(new Date(r.at).toISOString())}</td><td>${esc(r.address)}</td><td>${esc(r.account)}</td><td>${esc(r.event)}</td><td>${esc(r.detail)}</td></tr>`,
+            )
+            .join('')}</table>`;
         ok(
           'Audit Log',
-          `<table><tr><th>Time</th><th>Address</th><th>Account</th><th>Event</th><th>Detail</th></tr>${rows}</table>`,
+          `<h2>Changes</h2>${table(await actions.audit(500))}<h2>Failed sign-ins</h2>${table(await actions.audit(200, 'attempt'))}`,
         );
         return;
       }
@@ -444,6 +484,15 @@ export class AdminServer {
       return problems;
     };
     const one = (p: string | null): string[] => (p === null ? [] : [p]);
+    // The CSMS, the certificate and updates need the password again (review M5).
+    if (
+      (path === '/csms' || path === '/certificate') &&
+      !(await auth.confirm(body.get('password') ?? '', address(req)))
+    ) {
+      await this.#audit(req, account, `${path.slice(1)}_refused`, 'password');
+      done(path === '/csms' ? 'CSMS' : 'Certificate', ['the password is wrong'], path);
+      return;
+    }
     switch (path) {
       case '/csms': {
         const url = body.get('url') ?? '';
@@ -474,7 +523,9 @@ export class AdminServer {
         const layout = body.get('layout') ?? '';
         done(
           'Panel Layout',
-          await change('layout_changed', layout.slice(0, 500), () => actions.setLayout(layout)),
+          await change('layout_changed', layout.slice(0, 500), () =>
+            actions.setLayout(layout, Number(body.get('version') ?? 'NaN')),
+          ),
           '/layout',
         );
         return;
@@ -500,7 +551,7 @@ export class AdminServer {
                 if (err instanceof LayoutEditError) return [err.message];
                 throw err;
               }
-              return actions.saveLayoutDraft(draft);
+              return actions.saveLayoutDraft(draft, Number(body.get('version') ?? 'NaN'));
             },
           ),
           '/layout',
@@ -510,10 +561,9 @@ export class AdminServer {
       case '/layout/remove':
         done(
           'Panel Layout',
-          await change('layout_removed', '', async () => {
-            await actions.removeLayout();
-            return [];
-          }),
+          await change('layout_removed', '', () =>
+            actions.removeLayout(Number(body.get('version') ?? 'NaN')),
+          ),
           '/layout',
         );
         return;
@@ -581,7 +631,7 @@ export class AdminServer {
       case '/updates': {
         const location = body.get('location') ?? '';
         const force = body.get('force') === '1';
-        if (force && !(await auth.confirm(body.get('password') ?? '', address(req)))) {
+        if (!(await auth.confirm(body.get('password') ?? '', address(req)))) {
           await this.#audit(req, account, 'update_refused', 'password');
           done('Updates', ['the password is wrong'], '/updates');
           return;
@@ -632,6 +682,12 @@ export class AdminServer {
           redirect(res, '/sign-in');
           return;
         }
+        await this.#audit(
+          req,
+          account,
+          'password_change_refused',
+          result === 'wrong' ? 'wrong' : 'weak',
+        );
         done(
           'Account',
           [result === 'wrong' ? 'the current password is wrong' : result.problem],
@@ -657,4 +713,11 @@ function sameOrigin(req: IncomingMessage): boolean {
   if (origin === undefined) return false;
   const parsed = URL.parse(origin);
   return parsed !== null && parsed.protocol === 'https:' && parsed.host === host;
+}
+
+/** The CSRF token compared in constant time (review Info). */
+function sameToken(a: string, b: string): boolean {
+  const x = createHash('sha256').update(a).digest();
+  const y = createHash('sha256').update(b).digest();
+  return timingSafeEqual(x, y);
 }

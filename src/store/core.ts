@@ -26,6 +26,8 @@ export const NORMAL_COMMIT_WINDOW_MS = 1000;
 
 /** Rows the admin page audit log keeps (Universal mode plan 5.4). */
 export const AUDIT_LOG_MAX = 10_000;
+/** Rows the sign-in attempt log keeps, apart from the change log (review M4). */
+export const AUDIT_ATTEMPTS_MAX = 2_000;
 
 export interface AuditRow {
   id: number;
@@ -644,28 +646,29 @@ export class StoreCore {
   // Admin page audit log (Universal mode plan 5.4): FULL, written before the change applies.
 
   /** Appends one audit row and keeps the newest AUDIT_LOG_MAX rows. */
-  appendAudit(row: {
-    address: string;
-    account: string;
-    event: string;
-    detail: string;
-  }): Promise<void> {
+  appendAudit(
+    row: { address: string; account: string; event: string; detail: string },
+    kind: 'change' | 'attempt' = 'change',
+  ): Promise<void> {
     const now = this.#now();
+    const table = kind === 'attempt' ? 'audit_attempts' : 'audit_log';
+    const max = kind === 'attempt' ? AUDIT_ATTEMPTS_MAX : AUDIT_LOG_MAX;
     return this.#fullCommit.submit((db) => {
       db.prepare(
-        'INSERT INTO audit_log (at, address, account, event, detail) VALUES (?, ?, ?, ?, ?)',
+        `INSERT INTO ${table} (at, address, account, event, detail) VALUES (?, ?, ?, ?, ?)`,
       ).run(now, row.address, row.account, row.event, row.detail);
       db.prepare(
-        'DELETE FROM audit_log WHERE id <= (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?)',
-      ).run(AUDIT_LOG_MAX);
+        `DELETE FROM ${table} WHERE id <= (SELECT id FROM ${table} ORDER BY id DESC LIMIT 1 OFFSET ?)`,
+      ).run(max);
     });
   }
 
-  /** The newest audit rows first. */
-  listAudit(limit: number): AuditRow[] {
+  /** The newest rows first: the change log, or the sign-in attempt log. */
+  listAudit(limit: number, kind: 'change' | 'attempt' = 'change'): AuditRow[] {
+    const table = kind === 'attempt' ? 'audit_attempts' : 'audit_log';
     return this.#full
       .prepare(
-        'SELECT id, at, address, account, event, detail FROM audit_log ORDER BY id DESC LIMIT ?',
+        `SELECT id, at, address, account, event, detail FROM ${table} ORDER BY id DESC LIMIT ?`,
       )
       .all(limit) as AuditRow[];
   }

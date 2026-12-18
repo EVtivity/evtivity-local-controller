@@ -61,4 +61,9 @@ describe('ambiguous JSON (review M3)', () => {
     );
     expect(ambiguousJson('{"limit":16.0,"id":7}')).toBe(false);
   });
+
+  it('refuses a number that overflows to Infinity (review Info)', () => {
+    expect(ambiguousJson('{"limit":1e400}')).toBe(true);
+    expect(ambiguousJson('{"limit":-1e400}')).toBe(true);
+  });
 });

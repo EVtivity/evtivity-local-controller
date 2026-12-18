@@ -168,6 +168,30 @@ function limitsOf(socket: WebSocket, status: () => string): number[] {
   const limits: number[] = [];
   socket.on('message', (raw: Buffer) => {
     const msg = JSON.parse(raw.toString()) as unknown[];
+    // The takeover of a newly limited member (review H1): a plain station, smart charging on.
+    if (msg[0] === 2 && msg[2] === 'ClearChargingProfile') {
+      socket.send(JSON.stringify([3, msg[1], { status: 'Unknown' }]));
+      return;
+    }
+    if (msg[0] === 2 && msg[2] === 'GetVariables') {
+      socket.send(
+        JSON.stringify([
+          3,
+          msg[1],
+          {
+            getVariableResult: [
+              {
+                attributeStatus: 'Accepted',
+                attributeValue: 'true',
+                component: { name: 'SmartChargingCtrlr' },
+                variable: { name: 'Enabled' },
+              },
+            ],
+          },
+        ]),
+      );
+      return;
+    }
     if (msg[0] !== 2 || msg[2] !== 'SetChargingProfile') return;
     const profile = (msg[3] as { chargingProfile: Record<string, unknown> }).chargingProfile;
     const schedule = (profile['chargingSchedule'] as Record<string, unknown>[])[0];

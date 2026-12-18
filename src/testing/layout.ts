@@ -22,12 +22,12 @@ export const LAYOUT = {
           {
             stationId: 'CS01',
             maxPowerKw: 22,
-            evses: [{ evseNumber: 1, kind: 'ac', ratingA: 32 }],
+            evses: [{ evseNumber: 1, kind: 'ac', ratingA: 31 }],
           },
           {
             stationId: 'CS02',
             maxPowerKw: 22,
-            evses: [{ evseNumber: 1, kind: 'ac', ratingA: 32 }],
+            evses: [{ evseNumber: 1, kind: 'ac', ratingA: 31 }],
           },
         ],
       },
@@ -38,7 +38,7 @@ export const LAYOUT = {
 const ac = (stationId: string) => ({
   stationId,
   maxPowerKw: 22,
-  evses: [{ evseNumber: 1, kind: 'ac', ratingA: 32 }],
+  evses: [{ evseNumber: 1, kind: 'ac', ratingA: 31 }],
 });
 
 /**

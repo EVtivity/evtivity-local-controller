@@ -88,6 +88,11 @@ export interface LoadBalancer {
   makeRoom(stationId: string, deadlineMs: number): Promise<string | null>;
   /** The clear of `token` went out and was answered or timed out. */
   clearDone(stationId: string, token: string): void;
+  /**
+   * Counts the member at its rating until `clearDone` with the returned token (the takeover of a
+   * newly limited member, review H1).
+   */
+  pin(stationId: string): string;
   /** Every profile id the controller may hold on a member (the guard's refusals). */
   controllerProfileIds(stationId: string): Set<number>;
   /**
@@ -121,6 +126,8 @@ export interface LoadBalancerOptions {
   protocolOf(stationId: string): string | null | undefined;
   scheduler: Scheduler;
   logger: Logger;
+  /** The zone configuration changed (stored or reloaded): newly limited members are taken over. */
+  onConfigChange?: () => void;
   /** Sends the zone status to the CSMS (DataTransfer `ZoneStatus`); fail-open. */
   reportStatus(status: Record<string, unknown>): void;
 }
@@ -588,6 +595,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     reload() {
       readStored();
       soon();
+      o.onConfigChange?.();
     },
     zoneBudgetKw: zoneKw,
     async onZoneConfig(data) {
@@ -596,6 +604,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       await o.config.write(JSON.stringify(data), parsed.hash);
       stored = { kind: 'valid', zone: parsed };
       applyCeilings(parsed);
+      o.onConfigChange?.();
       o.logger.info({ hash: parsed.hash }, 'zone configuration stored');
       soon();
       return 'Accepted';
@@ -662,6 +671,14 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       });
       soon();
       return decided;
+    },
+    pin(stationId) {
+      const token = randomUUID();
+      const pin = pins.get(stationId) ?? { holds: new Set<string>() };
+      pin.holds.add(token);
+      pins.set(stationId, pin);
+      soon();
+      return token;
     },
     clearDone(stationId, token) {
       const pin = pins.get(stationId);

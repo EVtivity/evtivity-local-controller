@@ -1,6 +1,8 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { ActionRegistry, ActionRegistry16, ActionRegistry201 } from '@evtivity/ocpp-protocol';
+
 /**
  * The member command guard (Universal mode plan, sections 6.3 and 7; invariant U5): the one
  * decision on a CSMS call to a member. Any CSMS, the EVtivity CSMS included, may send a member a
@@ -75,7 +77,7 @@ const refused16 = { status: 'Rejected' };
  * its ids or an id that is not a plain integer, or with no id, unless it names another purpose,
  * another stack level or another EVSE in the exact form the schema gives them.
  */
-function clearRemovesLimit(
+export function clearRemovesLimit(
   id: unknown,
   purpose: unknown,
   stackLevel: unknown,
@@ -108,6 +110,57 @@ function fits(value: unknown, minimum: number = INT32_MIN): boolean {
 const sameName = (value: unknown, name: string): boolean =>
   typeof value === 'string' && value.toLowerCase() === name.toLowerCase();
 
+/** A component, variable or instance name the guard can compare: printable ASCII, no spaces. */
+const PLAIN_NAME = /^[\x21-\x7e]+$/;
+
+/** The calls the guard decides on; each is first checked against its generated OCPP schema. */
+const GUARDED_ACTIONS = new Set([
+  'SetChargingProfile',
+  'ClearChargingProfile',
+  'SetVariables',
+  'RequestStartTransaction',
+  'RemoteStartTransaction',
+  'ChangeConfiguration',
+  'SetNetworkProfile',
+]);
+
+type Registry = Record<string, { validateRequest: (data: unknown) => boolean } | undefined>;
+
+/**
+ * True when the payload is valid against the generated schema of its OCPP version (review M2):
+ * the schemas allow no unknown property, so a key such as `"chargingProfile "` never reaches a
+ * station a lenient parser might read it from.
+ */
+function schemaValid(protocol: string, action: string, payload: unknown): boolean {
+  const registry = (protocol === 'ocpp1.6'
+    ? ActionRegistry16
+    : protocol === 'ocpp2.0.1'
+      ? ActionRegistry201
+      : ActionRegistry) as unknown as Registry;
+  const entry = registry[action];
+  return entry !== undefined && entry.validateRequest(payload);
+}
+
+/** True when a profile may not reach a member: only a schema Tx purpose and a foreign int id. */
+export function profileRefused(
+  profile: Record<string, unknown> | undefined,
+  v16: boolean,
+  controllerIds: ReadonlySet<number>,
+): boolean {
+  const id = profile?.[v16 ? 'chargingProfileId' : 'id'];
+  const purpose = profile?.['chargingProfilePurpose'];
+  return (
+    typeof purpose !== 'string' ||
+    !FORWARDED_PURPOSES.has(purpose) ||
+    !fits(id) ||
+    !fits(profile?.['stackLevel'], 0) ||
+    controllerIds.has(id as number)
+  );
+}
+
+/** 1.6 configuration keys a limited member keeps as they are (limits, profiles, power). */
+const GUARDED_KEYS_16 = /profile|charg|limit|current|power|phase/i;
+
 /**
  * Decides a CSMS call to a member. `controllerIds` holds every profile id the controller may have
  * on the station (its records' ids, the default id and the hold fallback id).
@@ -119,20 +172,32 @@ export function memberGuard(
   controllerIds: ReadonlySet<number>,
 ): GuardDecision {
   const v16 = protocol === 'ocpp1.6';
+  if (GUARDED_ACTIONS.has(action) && !schemaValid(protocol, action, payload)) {
+    return { kind: 'refuse', reason: `not a valid ${action}` };
+  }
+  if (action === 'SetNetworkProfile') {
+    // A new network profile could move the member off the controller (review L1).
+    return { kind: 'answer', payload: refused2x };
+  }
+  if (action === 'ChangeConfiguration') {
+    return GUARDED_KEYS_16.test(String(payload['key']))
+      ? { kind: 'answer', payload: refused16 }
+      : { kind: 'forwardCanonical' };
+  }
+  if (action === 'RequestStartTransaction' || action === 'RemoteStartTransaction') {
+    const profile = obj(payload[v16 ? 'chargingProfile' : 'chargingProfile']);
+    if (profile !== undefined && profileRefused(profile, v16, controllerIds)) {
+      return { kind: 'answer', payload: v16 ? refused16 : refused2x };
+    }
+    return { kind: 'forwardCanonical' };
+  }
   if (action === 'SetChargingProfile') {
     const profile = obj(v16 ? payload['csChargingProfiles'] : payload['chargingProfile']);
-    const id = profile?.[v16 ? 'chargingProfileId' : 'id'];
-    const purpose = profile?.['chargingProfilePurpose'];
     // Forwarded only with an exact schema purpose that cannot lift the limit and a plain integer
     // id that is not the controller's (K01.FR.05 would replace its profile).
     const refused =
-      typeof purpose !== 'string' ||
-      !FORWARDED_PURPOSES.has(purpose) ||
-      !Number.isInteger(id) ||
-      !fits(id) ||
-      !fits(profile?.['stackLevel'], 0) ||
-      !fits(payload[v16 ? 'connectorId' : 'evseId'], 0) ||
-      controllerIds.has(id as number);
+      profileRefused(profile, v16, controllerIds) ||
+      !fits(payload[v16 ? 'connectorId' : 'evseId'], 0);
     if (refused) return { kind: 'answer', payload: v16 ? refused16 : refused2x };
     return { kind: 'forwardCanonical' };
   }
@@ -176,6 +241,17 @@ export function memberGuard(
     const items = payload['setVariableData'];
     // Fail closed: a SetVariables the guard cannot read item by item never reaches the station.
     if (!Array.isArray(items)) return { kind: 'refuse', reason: 'setVariableData is not a list' };
+    const names = items.flatMap((raw) => {
+      const item = obj(raw);
+      const c = obj(item?.['component']);
+      const v = obj(item?.['variable']);
+      return [c?.['name'], c?.['instance'], v?.['name'], v?.['instance']].filter(
+        (n) => n !== undefined,
+      );
+    });
+    if (!names.every((n) => typeof n === 'string' && PLAIN_NAME.test(n))) {
+      return { kind: 'refuse', reason: 'a component or variable name is not plain ASCII' };
+    }
     const refused = new Map<number, Record<string, unknown>>();
     const forwarded: number[] = [];
     items.forEach((raw, index) => {
@@ -184,10 +260,13 @@ export function memberGuard(
       const variable = obj(item?.['variable']);
       // A station with smart charging turned off ignores every limit: any SmartChargingCtrlr
       // Enabled item (any instance, EVSE or attribute type) that is not exactly "true" is refused.
+      // A changed network configuration priority could move it off the controller (review L1).
       const disablesLimits =
-        sameName(component?.['name'], 'SmartChargingCtrlr') &&
-        sameName(variable?.['name'], 'Enabled') &&
-        item?.['attributeValue'] !== 'true';
+        (sameName(component?.['name'], 'SmartChargingCtrlr') &&
+          sameName(variable?.['name'], 'Enabled') &&
+          item?.['attributeValue'] !== 'true') ||
+        (sameName(component?.['name'], 'OCPPCommCtrlr') &&
+          sameName(variable?.['name'], 'NetworkConfigurationPriority'));
       if (disablesLimits) {
         refused.set(index, {
           attributeType: item?.['attributeType'] ?? 'Actual',
@@ -199,9 +278,10 @@ export function memberGuard(
       } else forwarded.push(index);
     });
     if (refused.size === 0) {
-      const touchesSmartCharging = items.some((raw) =>
-        sameName(obj(obj(raw)?.['component'])?.['name'], 'SmartChargingCtrlr'),
-      );
+      const touchesSmartCharging = items.some((raw) => {
+        const name = obj(obj(raw)?.['component'])?.['name'];
+        return sameName(name, 'SmartChargingCtrlr') || sameName(name, 'OCPPCommCtrlr');
+      });
       return touchesSmartCharging ? { kind: 'forwardCanonical' } : { kind: 'forward' };
     }
     if (forwarded.length === 0) {

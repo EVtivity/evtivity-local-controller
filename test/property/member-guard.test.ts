@@ -314,7 +314,13 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
               stackLevel: pick([0, 1, 5]),
               chargingProfilePurpose: purpose,
               chargingProfileKind: 'Absolute',
-              chargingSchedule: [],
+              chargingSchedule: [
+                {
+                  id: 1,
+                  chargingRateUnit: 'A',
+                  chargingSchedulePeriod: [{ startPeriod: 0, limit: 16 }],
+                },
+              ],
             },
           },
           ids,

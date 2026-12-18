@@ -17,8 +17,12 @@ import {
   CSMS_ZONE_KEY,
   LAYOUT_REMOVED,
   LOCAL_LAYOUT_KEY,
+  LOCAL_LAYOUT_VERSION_KEY,
   LOCAL_ZONE_KEY,
 } from '../zone/effective.js';
+
+/** The answer to a layout form opened before the last change (review M3). */
+export const STALE_LAYOUT = 'the layout changed since you opened it; open it again';
 import { readStoredZone } from '../load-balancer/stored-zone.js';
 import type { Logger } from '../lib/logger.js';
 import type { LayoutDraft } from './layout-editor.js';
@@ -113,10 +117,16 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       const parsed = parseMemberList({ schemaVersion: 1, members: list });
       if (parsed === null) return 'each line must be one station identity, at most 200, no repeats';
       // U2: open admission and power sharing are never on together.
-      if (open && d.deviceModel.internal(LOCAL_ZONE_KEY) !== undefined) {
+      const zone = d.deviceModel.internal(LOCAL_ZONE_KEY);
+      if (open && zone !== undefined && zone !== '' && zone !== LAYOUT_REMOVED) {
         return 'open admission is off while a panel layout is stored';
       }
-      await d.deviceModel.setInternal({ [ADMISSION_KEY]: open ? 'open' : 'list' });
+      // Open admission ends the hold of a removed layout: no layout is stored then (review L3).
+      await d.deviceModel.setInternal({
+        [ADMISSION_KEY]: open ? 'open' : 'list',
+        ...(open && zone === LAYOUT_REMOVED ? { [LOCAL_ZONE_KEY]: '' } : {}),
+      });
+      if (open && zone === LAYOUT_REMOVED) d.balancer.reload();
       await d.memberList.replace(parsed);
       enforceAdmission();
       return null;
@@ -138,10 +148,13 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       const compiled = compileLocalLayout(draft);
       return { active, problems: compiled.ok ? [] : compiled.problems };
     },
-    async saveLayoutDraft(draft) {
+    layoutVersion: () => Number(d.deviceModel.internal(LOCAL_LAYOUT_VERSION_KEY) ?? '0'),
+    async saveLayoutDraft(draft, version) {
+      if (version !== this.layoutVersion()) return [STALE_LAYOUT];
       // The draft is stored either way; it becomes the zone only when it compiles (store first).
       const compiled = compileLocalLayout(draft);
       await d.deviceModel.setInternal({
+        [LOCAL_LAYOUT_VERSION_KEY]: String(version + 1),
         [LOCAL_LAYOUT_KEY]: JSON.stringify(draft),
         ...(compiled.ok ? { [LOCAL_ZONE_KEY]: JSON.stringify(compiled.body) } : {}),
       });
@@ -150,19 +163,25 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       enforceAdmission();
       return [];
     },
-    async setLayout(json) {
+    async setLayout(json, version) {
       let input: unknown;
       try {
         input = JSON.parse(json);
       } catch {
         return ['the layout is not valid JSON'];
       }
-      return this.saveLayoutDraft(input as LayoutDraft);
+      return this.saveLayoutDraft(input as LayoutDraft, version);
     },
-    async removeLayout() {
-      await d.deviceModel.setInternal({ [LOCAL_LAYOUT_KEY]: '', [LOCAL_ZONE_KEY]: LAYOUT_REMOVED });
+    async removeLayout(version) {
+      if (version !== this.layoutVersion()) return [STALE_LAYOUT];
+      await d.deviceModel.setInternal({
+        [LOCAL_LAYOUT_VERSION_KEY]: String(version + 1),
+        [LOCAL_LAYOUT_KEY]: '',
+        [LOCAL_ZONE_KEY]: LAYOUT_REMOVED,
+      });
       d.balancer.reload();
       enforceAdmission();
+      return [];
     },
     async clearBudgetCap() {
       await d.balancer.onBudgetClear({ chargingProfileId: LOAD_MANAGEMENT_PROFILE_ID });
@@ -246,7 +265,7 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       const status = await d.restart(force ? 'Immediate' : 'OnIdle');
       return status === 'Accepted' || status === 'Scheduled' ? null : `restart ${status}`;
     },
-    audit: (limit) => d.store.listAudit(limit),
-    appendAudit: (row) => d.store.appendAudit(row),
+    audit: (limit, kind) => d.store.listAudit(limit, kind),
+    appendAudit: (row, kind) => d.store.appendAudit(row, kind),
   };
 }

@@ -80,6 +80,13 @@ describe('local panel layout (Universal mode plan 5.2, Task 7)', () => {
       ok: false,
       problems: ['sub: more phases than its parent'],
     });
+    const underRated = clone(LAYOUT);
+    const first = underRated.root.children[0]?.stations[0];
+    if (first !== undefined) first.evses = [{ evseNumber: 1, kind: 'ac', ratingA: 32 }];
+    expect(compileLocalLayout(underRated)).toMatchObject({
+      ok: false,
+      problems: ['CS01: max 22 kW is below EVSE 1 at 22.08 kW'],
+    });
     const reused = clone(TREE_LAYOUT);
     (reused.root.children[1] as Record<string, unknown>)['id'] = 'p1';
     expect(compileLocalLayout(reused)).toMatchObject({

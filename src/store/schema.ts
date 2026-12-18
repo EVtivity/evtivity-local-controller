@@ -193,6 +193,21 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    // v7 (review M4): failed and throttled sign-ins in their own table and retention, so a flood
+    // of attempts never pushes the record of real changes out of audit_log.
+    version: 7,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS audit_attempts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        address TEXT NOT NULL,
+        account TEXT NOT NULL,
+        event TEXT NOT NULL,
+        detail TEXT NOT NULL
+      )`,
+    ],
+  },
 ];
 
 /** The schema version the newest migration produces. */

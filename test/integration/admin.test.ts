@@ -51,6 +51,12 @@ function code(): string {
   return readFileSync(join(lc?.dir ?? '', 'admin-first-run-code'), 'utf8').trim();
 }
 
+/** The layout version every layout form carries now (review M3). */
+async function version(client: AdminClient): Promise<string> {
+  const page = await client.send('GET', '/layout');
+  return /name="version" value="(\d+)"/.exec(page.body)?.[1] ?? 'missing';
+}
+
 async function setUp(client: AdminClient): Promise<void> {
   expect((await client.send('POST', '/setup', { code: code(), password: PASSWORD })).status).toBe(
     303,
@@ -156,9 +162,21 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     const client = await start();
     await setUp(client);
     const csrf = await client.csrf('/layout');
-    expect(
-      (await client.send('POST', '/layout', { csrf, layout: JSON.stringify(LAYOUT) })).status,
-    ).toBe(200);
+    const opened = await version(client);
+    const stored = await client.send('POST', '/layout', {
+      csrf,
+      version: opened,
+      layout: JSON.stringify(LAYOUT),
+    });
+    expect(stored.status).toBe(200);
+    // A form opened before that change is refused (review M3).
+    const stale = await client.send('POST', '/layout', {
+      csrf,
+      version: opened,
+      layout: JSON.stringify(LAYOUT),
+    });
+    expect(stale.status).toBe(400);
+    expect(stale.body).toContain('changed since you opened it');
     const open = await client.send('POST', '/members', { csrf, list: '', open: '1' });
     expect(open.status).toBe(400);
     expect(open.body).toContain('open admission is off while a panel layout is stored');
@@ -169,8 +187,8 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     const client = await start();
     await setUp(client);
     const csrf = await client.csrf('/layout');
-    const post = (path: string, form: Record<string, string>) =>
-      client.send('POST', path, { csrf, ...form });
+    const post = async (path: string, form: Record<string, string>) =>
+      client.send('POST', path, { csrf, version: await version(client), ...form });
     expect(
       (
         await post('/layout/top', {
@@ -211,7 +229,7 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
           stationId: 'CS01',
           circuitId: 'c1',
           maxPowerKw: '22',
-          evses: '1:ac:32',
+          evses: '1:ac:31',
         })
       ).status,
     ).toBe(200);
@@ -227,6 +245,37 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     expect((await client.send('GET', '/')).body).toContain('member_list');
     const rows = await lc?.controller.store.listAudit(50);
     expect((rows ?? []).some((r) => r.event === 'layout_removed')).toBe(true);
+  });
+
+  it('needs the password for the certificate and writes one attempt row per address and window (M4, M5)', async () => {
+    const client = await start();
+    await setUp(client);
+    const csrf = await client.csrf('/certificate');
+    const noPassword = await client.send('POST', '/certificate', { csrf, cert: 'x', key: 'y' });
+    expect(noPassword.status).toBe(400);
+    expect(noPassword.body).toContain('the password is wrong');
+    const other = new AdminClient(lc?.controller.adminPort ?? 0, pki.caCert);
+    for (let i = 0; i < 4; i++)
+      await other.send('POST', '/sign-in', { user: 'admin', password: 'x' });
+    const attempts = (await lc?.controller.store.listAudit(50, 'attempt')) ?? [];
+    expect(attempts.filter((r) => r.event === 'sign_in_failed')).toHaveLength(1);
+    const changes = (await lc?.controller.store.listAudit(50)) ?? [];
+    expect(changes.some((r) => r.event === 'sign_in_failed')).toBe(false);
+  });
+
+  it('a removed layout lets open admission in again (review L3)', async () => {
+    const client = await start();
+    await setUp(client);
+    const csrf = await client.csrf('/layout');
+    await client.send('POST', '/layout', {
+      csrf,
+      version: await version(client),
+      layout: JSON.stringify(LAYOUT),
+    });
+    await client.send('POST', '/layout/remove', { csrf, version: await version(client) });
+    const open = await client.send('POST', '/members', { csrf, list: '', open: '1' });
+    expect(open.status).toBe(200);
+    expect((await client.send('GET', '/')).body).toContain('open');
   });
 
   it('switches the mode only with the password, and restarts', async () => {
@@ -264,5 +313,8 @@ describe('admin page in EVtivity mode (decision D2, Task 21)', () => {
     for (const path of ['/', '/held', '/audit', '/mode']) {
       expect((await client.send('GET', path)).status).toBe(200);
     }
+    // Held messages are read-only there (review L4).
+    const csrf = await client.csrf('/held');
+    expect((await client.send('POST', '/held/retry', { csrf, stationId: '' })).status).toBe(404);
   });
 });

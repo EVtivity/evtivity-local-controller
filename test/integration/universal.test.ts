@@ -34,7 +34,7 @@ function limitsOf(socket: WebSocket): number[] {
   socket.on('message', (raw: Buffer) => {
     const msg = JSON.parse(raw.toString()) as unknown[];
     if (msg[0] !== 2) return;
-    socket.send(JSON.stringify([3, msg[1], { status: 'Accepted' }]));
+    socket.send(JSON.stringify([3, msg[1], plainStation(String(msg[2]))]));
     if (msg[2] !== 'SetChargingProfile') return;
     const profile = (msg[3] as { chargingProfile: Record<string, unknown> }).chargingProfile;
     const schedule = (profile['chargingSchedule'] as Record<string, unknown>[])[0];
@@ -212,6 +212,34 @@ describe('Universal mode power sharing on the local layout (plan 5.2, U1, U2, U4
   });
 });
 
+/** A plain station's answers: smart charging on, every request accepted (the takeover reads it). */
+function plainStation(action: string): unknown {
+  if (action === 'GetVariables') {
+    return {
+      getVariableResult: [
+        {
+          attributeStatus: 'Accepted',
+          attributeValue: 'true',
+          component: { name: 'SmartChargingCtrlr' },
+          variable: { name: 'Enabled' },
+        },
+      ],
+    };
+  }
+  if (action === 'SetVariables') {
+    return {
+      setVariableResult: [
+        {
+          attributeStatus: 'Accepted',
+          component: { name: 'SmartChargingCtrlr' },
+          variable: { name: 'Enabled' },
+        },
+      ],
+    };
+  }
+  return { status: 'Accepted' };
+}
+
 /** Every CALL any station got, in arrival order across stations. */
 const timeline: { stationId: string; action: string; payload: Record<string, unknown> }[] = [];
 
@@ -219,9 +247,7 @@ const timeline: { stationId: string; action: string; payload: Record<string, unk
 function callsOf(
   socket: WebSocket,
   stationId: string,
-  answer: (action: string, payload: Record<string, unknown>) => unknown = () => ({
-    status: 'Accepted',
-  }),
+  answer: (action: string, payload: Record<string, unknown>) => unknown = plainStation,
 ): { action: string; payload: Record<string, unknown> }[] {
   const calls: { action: string; payload: Record<string, unknown> }[] = [];
   socket.on('message', (raw: Buffer) => {
@@ -250,22 +276,26 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
       mode: 'universal',
       seed: { ...FUNCTIONS, 'lc:localZone': localZone() },
     });
+    // Each station answers from the moment it connects (the takeover calls it at once).
     const one = await station('CS01');
-    const two = await station('CS02');
-    if (!one.ok || !two.ok) throw new Error('stations refused');
+    if (!one.ok) throw new Error('CS01 refused');
     const calls1 = callsOf(one.socket, 'CS01', (action) =>
-      action === 'SetVariables'
-        ? {
-            setVariableResult: [
-              {
-                attributeStatus: 'Accepted',
-                component: { name: 'OCPPCommCtrlr' },
-                variable: { name: 'HeartbeatInterval' },
-              },
-            ],
-          }
-        : { status: 'Accepted' },
+      action === 'GetVariables'
+        ? plainStation(action)
+        : action === 'SetVariables'
+          ? {
+              setVariableResult: [
+                {
+                  attributeStatus: 'Accepted',
+                  component: { name: 'OCPPCommCtrlr' },
+                  variable: { name: 'HeartbeatInterval' },
+                },
+              ],
+            }
+          : { status: 'Accepted' },
     );
+    const two = await station('CS02');
+    if (!two.ok) throw new Error('CS02 refused');
     const calls2 = callsOf(two.socket, 'CS02');
     const csms1 = await csms.waitForConnection('CS01');
     await csms.waitForConnection('CS02');
@@ -274,6 +304,13 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
 
   it('refuses a CSMS station maximum profile and never lets the station see it', async () => {
     const { calls1, csms1 } = await zoneWithTwo();
+    // H1: on joining, the member's station maximum profiles are cleared by purpose and its smart
+    // charging read before it counts below its rating.
+    await waitFor(() => calls1.some((c) => c.action === 'GetVariables'), 'the takeover');
+    expect(calls1[0]?.action).toBe('ClearChargingProfile');
+    expect(calls1[0]?.payload).toEqual({
+      chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' },
+    });
     const reply = await callMember(csms1, 'SetChargingProfile', {
       evseId: 0,
       chargingProfile: {
@@ -311,16 +348,20 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
     );
     const reply = callMember(csms1, 'ClearChargingProfile', {}, 30_000);
     await waitFor(
-      () => calls1.some((c) => c.action === 'ClearChargingProfile'),
+      () =>
+        calls1.some(
+          (c) => c.action === 'ClearChargingProfile' && Object.keys(c.payload).length === 0,
+        ),
       'the clear at CS01',
       30_000,
     );
-    const clearAt = calls1.findIndex((c) => c.action === 'ClearChargingProfile');
+    // The CSMS's clear (the takeover sends its own clear by purpose at connect, review H1).
+    const isCsmsClear = (c: { action: string; payload: Record<string, unknown> }): boolean =>
+      c.action === 'ClearChargingProfile' && Object.keys(c.payload).length === 0;
+    const clearAt = calls1.findIndex(isCsmsClear);
     // When the clear reached CS01, CS02's last limit (accepted at once) left CS01's 22 kW rating
     // free on the circuit: (34.776 - 22) kW over 230 V x 3 is 18.5 A.
-    const clearInTimeline = timeline.findIndex(
-      (t) => t.stationId === 'CS01' && t.action === 'ClearChargingProfile',
-    );
+    const clearInTimeline = timeline.findIndex((t) => t.stationId === 'CS01' && isCsmsClear(t));
     const before = timeline
       .slice(0, clearInTimeline)
       .filter((t) => t.stationId === 'CS02' && t.action === 'SetChargingProfile');
@@ -361,7 +402,7 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
     const seen: string[] = [];
     one.socket.on('message', (raw: Buffer) => seen.push(raw.toString()));
     const repeated =
-      '[2,"dup-1","SetChargingProfile",{"evseId":1,"chargingProfile":{"id":7,"stackLevel":0,"chargingProfilePurpose":"TxProfile","chargingProfilePurpose":"ChargingStationMaxProfile","chargingProfileKind":"Absolute","chargingSchedule":[]}}]';
+      '[2,"dup-1","SetChargingProfile",{"evseId":1,"chargingProfile":{"id":7,"stackLevel":0,"chargingProfilePurpose":"TxProfile","chargingProfilePurpose":"ChargingStationMaxProfile","chargingProfileKind":"Absolute","chargingSchedule":[{"id":1,"chargingRateUnit":"A","chargingSchedulePeriod":[{"startPeriod":0,"limit":16}]}]}}]';
     csms1.socket.send(repeated);
     await waitFor(
       () => csms1.frames.some((f) => f.startsWith('[4,"dup-1"')),
@@ -370,7 +411,7 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
     expect(csms1.frames.find((f) => f.startsWith('[4,"dup-1"'))).toContain('FormatViolation');
     csms1.socket.send('[2,"bad-1","Reset"');
     const plain =
-      '[2, "ok-1", "SetChargingProfile", {"evseId": 1, "chargingProfile": {"id": 7, "stackLevel": 0, "chargingProfilePurpose": "TxProfile", "chargingProfileKind": "Absolute", "chargingSchedule": []}}]';
+      '[2, "ok-1", "SetChargingProfile", {"evseId": 1, "chargingProfile": {"id": 7, "stackLevel": 0, "chargingProfilePurpose": "TxProfile", "chargingProfileKind": "Absolute", "chargingSchedule": [{"id": 1, "chargingRateUnit": "A", "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 16}]}]}}]';
     csms1.socket.send(plain);
     // A call the guard inspected goes on as the canonical serialization of what it read.
     const canonical = JSON.stringify(JSON.parse(plain));
@@ -397,6 +438,8 @@ describe('member command guard against a third-party CSMS (plan 6.3, 7, U1, U5, 
     const csms1 = await csms.waitForConnection('CS01');
     const reply = await callMember(csms1, 'ClearChargingProfile', {});
     expect(reply[0]).toBe(4);
-    expect(calls.some((c) => c.action === 'ClearChargingProfile')).toBe(false);
+    expect(
+      calls.some((c) => c.action === 'ClearChargingProfile' && Object.keys(c.payload).length === 0),
+    ).toBe(false);
   });
 });

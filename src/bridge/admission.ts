@@ -48,7 +48,7 @@ export class Admission {
   kind(): AdmissionKind {
     if (this.#o.mode === 'evtivity') return 'member_list';
     const stored = this.#o.store.internal(LOCAL_ZONE_KEY);
-    if (stored !== undefined) {
+    if (stored !== undefined && stored !== '') {
       return readStoredZone(() => stored).kind === 'valid' ? 'layout' : 'member_list';
     }
     return this.#o.store.internal(ADMISSION_KEY) === 'open' ? 'open' : 'member_list';

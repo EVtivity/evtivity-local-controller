@@ -6,14 +6,14 @@ The controller serves an admin page over HTTPS. In Universal mode you set the co
 
 The bootstrap `admin` block sets it:
 
-| Field              | Default                                  | Meaning                                                                        |
-| ------------------ | ---------------------------------------- | ------------------------------------------------------------------------------ |
-| `enabled`          | `true`                                   | `false` turns the page off                                                     |
-| `host`             | `0.0.0.0`                                | The address it listens on. Name the site LAN address to keep it off the uplink |
-| `port`             | `9443`                                   | Must differ from the station port and the health port                          |
-| `certificateFile`  | the station-facing server certificate    | Its own certificate, with `keyFile`                                            |
-| `keyFile`          |                                          | An encrypted PKCS#8 key under the key passphrase                               |
-| `firstRunCodeFile` | `admin-first-run-code` next to the store | Where the first-run code goes                                                  |
+| Field              | Default                                  | Meaning                                                                                                                                            |
+| ------------------ | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`          | `true`                                   | `false` turns the page off                                                                                                                         |
+| `host`             | `0.0.0.0`                                | The address it listens on. Name the site LAN address to keep it off the uplink. EVtivity mode without an `admin` block listens on `127.0.0.1` only |
+| `port`             | `9443`                                   | Must differ from the station port and the health port                                                                                              |
+| `certificateFile`  | the station-facing server certificate    | Its own certificate, with `keyFile`                                                                                                                |
+| `keyFile`          |                                          | An encrypted PKCS#8 key under the key passphrase                                                                                                   |
+| `firstRunCodeFile` | `admin-first-run-code` next to the store | Where the first-run code goes                                                                                                                      |
 
 The page speaks HTTPS only, TLS 1.2 or later. Open the port in the host firewall only toward the site LAN.
 
@@ -25,7 +25,7 @@ The page speaks HTTPS only, TLS 1.2 or later. Open the port in the host firewall
 
 With no admin account, the controller writes a single-use first-run code to `firstRunCodeFile` (mode 0600) and logs only the path. The code expires after 24 hours and a new one comes at the next start. Open the page, enter the code and choose the admin password (at least 12 characters). The file is removed.
 
-Lost the password: restart the controller once with `LC_ADMIN_RESET=1`. It removes the account and writes a new first-run code. This needs access to the gateway.
+Lost the password: restart the controller with `LC_ADMIN_RESET` set to a value it has not seen before (for example the date). It removes the account, writes an audit row and a new first-run code. A value left in the environment does nothing on later starts. This needs access to the gateway.
 
 ## Sign-in and sessions
 
@@ -33,7 +33,7 @@ Lost the password: restart the controller once with `LC_ADMIN_RESET=1`. It remov
 - The session cookie is `__Host-`, `Secure`, `HttpOnly` and `SameSite=Strict`. It ends after 15 idle minutes, after 8 hours, at a password change and at a restart.
 - After 5 failed sign-ins an address waits, from 1 second doubling up to 15 minutes. Many failures from all addresses slow every sign-in.
 - Every change is a form POST with a per-session token, from the page's own origin.
-- A mode switch and a forced update need the password again.
+- A mode switch, an update, a CSMS change and a certificate upload need the password again.
 
 ## Pages (Universal mode)
 
@@ -46,7 +46,7 @@ Lost the password: restart the controller once with `LC_ADMIN_RESET=1`. It remov
 - **Held Messages**: transaction messages the CSMS refused. Retry or export them. They are never deleted.
 - **Updates**: an image `repository@sha256:digest` for the host update helper, installed when no station charges.
 - **Mode**: switch modes. The controller restarts once no station charges, or at once when you force it.
-- **Audit Log**: the newest 10000 sign-ins and changes. The row is written before the change applies.
+- **Audit Log**: the newest 10000 sign-ins and changes, each written before the change applies, and apart from them the newest 2000 failed sign-ins, one row per address every 10 minutes.
 
 ## Panel layout format
 

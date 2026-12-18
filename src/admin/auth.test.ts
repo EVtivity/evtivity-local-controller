@@ -102,6 +102,18 @@ describe('admin first run (plan 5.4, Task 17)', () => {
     expect(await a.setup(used, PASSWORD)).toBe('bad_code');
   });
 
+  it('LC_ADMIN_RESET resets once per value: a value left in the environment does nothing more (review L5)', async () => {
+    const a = await ready();
+    expect(await a.resetOnce(undefined)).toBe(false);
+    expect(await a.resetOnce('1')).toBe(true);
+    expect(a.hasAccount()).toBe(false);
+    await a.startFirstRun();
+    expect(await a.setup(code(), PASSWORD)).toBe('ok');
+    expect(await a.resetOnce('1')).toBe(false);
+    expect(a.hasAccount()).toBe(true);
+    expect(await a.resetOnce('2')).toBe(true);
+  });
+
   it('refuses common and short passwords', () => {
     expect(passwordProblem('password1234')).toBe('this password is too common');
     expect(passwordProblem('x'.repeat(11))).not.toBeNull();

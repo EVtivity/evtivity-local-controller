@@ -28,7 +28,23 @@ Use a Local Controller when a site must keep charging and billing through intern
 - **Universal mode** is the default. It works with any OCPP CSMS. You set the controller up on its admin page: the CSMS, the stations, the panel layout and the certificate.
 - **EVtivity mode** is the option for the [EVtivity CSMS](https://github.com/EVtivity/evtivity-csms). The CSMS sets the controller up and sends its budget and updates.
 
+|                           | Universal mode                                                 | EVtivity mode                                         |
+| ------------------------- | -------------------------------------------------------------- | ----------------------------------------------------- |
+| CSMS                      | Any OCPP CSMS                                                  | EVtivity CSMS with Local Controllers turned on        |
+| Setup                     | Admin page                                                     | The CSMS registers the controller and sends its setup |
+| Stations allowed          | The layout's stations, else the station list or open admission | The CSMS member list                                  |
+| Panel tree                | Entered on the admin page: the full tree with phases           | The delegated panel's subtree, sent by the CSMS       |
+| Site budget               | Fixed: the capacity of the top of the local tree               | Sent by the CSMS, following the rest of the site      |
+| Controller updates        | Started on the admin page                                      | Sent by the CSMS                                      |
+| Server certificate        | From the bootstrap file, or uploaded on the admin page         | From the bootstrap file until the CSMS signs one      |
+| Messages the CSMS refuses | Kept; retry and export on the admin page                       | Kept; reported to the CSMS and retried from there     |
+| Visible to the CSMS       | Only the stations                                              | The stations and the controller                       |
+
+In both modes, an update installs only when no station charges, with automatic rollback.
+
 ## Architecture
+
+### Universal mode
 
 ```mermaid
 graph LR
@@ -41,28 +57,48 @@ graph LR
         Admin[Admin Page]
     end
     CSMS[Any OCPP CSMS]
+
+    Stations <-->|OCPP| LC
+    LC <-->|OCPP, one connection per station| CSMS
+```
+
+The controller relays each station on its own connection, so the CSMS sees only the stations. You set the controller up on its admin page.
+
+### EVtivity mode
+
+```mermaid
+graph LR
+    Stations[Charging Stations]
+    subgraph LC[Local Controller]
+        direction TB
+        Relay[Relay]
+        Queue[Offline Queue]
+        Power[Power Sharing]
+    end
     EV[EVtivity CSMS]
 
     Stations <-->|OCPP| LC
-    LC <-->|OCPP, Universal mode| CSMS
-    LC <-.->|OCPP, EVtivity mode| EV
+    LC <-->|OCPP, one connection per station| EV
+    LC <-->|Own connection: members, zone and budget, certificates, updates| EV
 ```
+
+The stations are relayed the same way. The controller also keeps its own connection, where the EVtivity CSMS sets it up.
 
 The module view, the modes and the member command guard: [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
-| Feature             | Description                                                                                                               |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Pass-through        | Every OCPP message between a station and the CSMS passes unchanged. The CSMS stays the authority for commands and billing |
-| Any CSMS            | Universal mode works with any OCPP CSMS. The CSMS sees each station as an ordinary station                                |
-| Mixed OCPP          | OCPP 1.6, 2.0.1 and 2.1 stations behind one controller                                                                    |
-| Offline mode        | RFID authorization from the Authorization Cache, and transaction messages queued and replayed in order                    |
-| Local power sharing | The panel's budget shared among the stations with the EVtivity load management rules, online and offline                  |
-| Limit protection    | CSMS calls that would lift the controller's limit on a station are refused or wait until there is room                    |
-| Admin page          | Setup, status, held messages, updates and an audit log in any browser on the site network                                 |
-| Updates             | Controller updates installed when no station charges, with automatic rollback                                             |
-| Security            | TLS on both sides, security profiles 2 and 3, an encrypted store and keys in encrypted PKCS#8 files                       |
+| Feature             | Description                                                                                                                                                                                            |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Pass-through        | Messages pass between a station and the CSMS unchanged, except CSMS commands that could lift the controller's limit on a station: those are refused, or forwarded rewritten in plain form when allowed |
+| Any CSMS            | Universal mode works with any OCPP CSMS. The CSMS sees each station as an ordinary station                                                                                                             |
+| Mixed OCPP          | OCPP 1.6, 2.0.1 and 2.1 stations behind one controller                                                                                                                                                 |
+| Offline mode        | RFID authorization from the Authorization Cache, and transaction messages queued and replayed in order                                                                                                 |
+| Local power sharing | The panel's budget shared among the stations with the EVtivity load management rules, online and offline                                                                                               |
+| Limit protection    | CSMS calls that would lift the controller's limit on a station are refused or wait until there is room                                                                                                 |
+| Admin page          | Setup, status, held messages, updates and an audit log in any browser on the site network                                                                                                              |
+| Updates             | Controller updates installed when no station charges, with automatic rollback                                                                                                                          |
+| Security            | TLS on both sides, security profiles 2 and 3, an encrypted store and keys in encrypted PKCS#8 files                                                                                                    |
 
 A controller holds up to 200 stations.
 

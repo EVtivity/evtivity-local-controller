@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ManualScheduler } from '../lib/scheduler.js';
-import { StoreCore, migrate, AUDIT_LOG_MAX } from './core.js';
+import { StoreCore, migrate, AUDIT_ATTEMPTS_MAX, AUDIT_LOG_MAX } from './core.js';
 import {
   StaleWriterError,
   StoreError,
@@ -523,5 +523,27 @@ describe('admin page audit log (Universal mode plan 5.4, Task 3)', () => {
     expect(rows).toHaveLength(AUDIT_LOG_MAX);
     expect(rows[0]?.detail).toBe(String(AUDIT_LOG_MAX + 4));
     expect(rows.at(-1)?.detail).toBe('5');
+  });
+});
+
+describe('admin sign-in attempt log (review M4)', () => {
+  it('keeps attempts apart from changes, each under its own cap', async () => {
+    const core = openCore();
+    const writes: Promise<void>[] = [
+      core.appendAudit({ address: 'a', account: 'admin', event: 'layout_changed', detail: '' }),
+    ];
+    for (let i = 0; i < AUDIT_ATTEMPTS_MAX + 3; i++) {
+      writes.push(
+        core.appendAudit(
+          { address: 'b', account: '', event: 'sign_in_failed', detail: String(i) },
+          'attempt',
+        ),
+      );
+    }
+    scheduler.advance(50);
+    await settle();
+    await Promise.all(writes);
+    expect(core.listAudit(100).map((r) => r.event)).toEqual(['layout_changed']);
+    expect(core.listAudit(AUDIT_ATTEMPTS_MAX + 10, 'attempt')).toHaveLength(AUDIT_ATTEMPTS_MAX);
   });
 });

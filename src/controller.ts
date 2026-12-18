@@ -46,6 +46,7 @@ import { createAdminActions } from './admin/actions.js';
 import { AdminAuth } from './admin/auth.js';
 import { AdminServer } from './admin/server.js';
 import { memberGuard } from './zone/member-guard.js';
+import { MemberTakeover } from './zone/takeover.js';
 import { SERVER_TLS_KEY, parseStoredServerTls } from './lib/server-certificate.js';
 import { ZoneState } from './zone/state.js';
 
@@ -78,8 +79,11 @@ export interface ControllerOptions {
   createSession?: SessionFactory;
   /** Called when the LC must stop: a store failure, or a Reset from the CSMS. */
   onStop: (reason: string) => void;
-  /** Removes the admin page account at start (LC_ADMIN_RESET=1): a new first-run code follows. */
-  resetAdmin?: boolean;
+  /**
+   * LC_ADMIN_RESET: a value not acted on before removes the admin page account at start, and a
+   * new first-run code follows (review L5).
+   */
+  resetAdmin?: string | undefined;
 }
 
 export interface Controller {
@@ -275,9 +279,14 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const zone: { balancer?: LoadBalancer } = {};
   // A session start or end also wakes a scheduled OnIdle reset and a waiting install (U2).
   const firmwareWake: { poke?: () => void } = {};
-  const zoneState = new ZoneState((_stationId, event) => {
+  // The takeover of newly limited members (review H1), set once the members exist.
+  const takeoverRef: { current?: MemberTakeover } = {};
+  const zoneState = new ZoneState((stationId, event) => {
     zone.balancer?.trigger();
     if (event === 'session') firmwareWake.poke?.();
+    if (event === 'connection' && !zoneState.isOnline(stationId)) {
+      takeoverRef.current?.disconnected(stationId);
+    }
   });
   const protocols = new Map<string, string>();
   const balancer = createLoadBalancer({
@@ -298,6 +307,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     protocolOf: (stationId) => protocols.get(stationId),
     scheduler,
     logger,
+    onConfigChange: () => {
+      for (const id of zoneState.online()) takeoverRef.current?.check(id);
+    },
     reportStatus: (status) => {
       if (bootFlow.state() !== 'accepted') return;
       own
@@ -360,6 +372,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       protocols.set(pair.stationId, pair.protocol);
       zoneState.connected(pair.stationId);
       const session = (o.createSession ?? bridgeSession)(pair);
+      // The member's session exists once this returns: its takeover can start (review H1).
+      scheduler.after(0, () => takeoverRef.current?.check(pair.stationId));
       return {
         ...session,
         stop: () => {
@@ -424,6 +438,23 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
   }
 
+  takeoverRef.current = new MemberTakeover({
+    limits: (id) => balancer.limitsMember(id),
+    connected: (id) => members.session(id) !== undefined,
+    protocolOf: (id) => protocols.get(id),
+    call: (id, action, payload) => {
+      const session = members.session(id);
+      return session === undefined
+        ? Promise.reject(new Error('the station is not connected'))
+        : session.callStation(action, payload);
+    },
+    pin: (id) => balancer.pin(id),
+    release: (id, token) => {
+      balancer.clearDone(id, token);
+    },
+    scheduler,
+    logger,
+  });
   if (!csmsConfigured) {
     members.setBlocked(true);
     logger.warn('no CSMS set up yet; stations are refused until the admin page sets one');
@@ -741,7 +772,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         adminListen?.firstRunCodeFile ?? join(dirname(bootstrap.storeFile), 'admin-first-run-code'),
       logger,
     });
-    if (o.resetAdmin === true) await auth.reset();
+    if (await auth.resetOnce(o.resetAdmin)) {
+      logger.warn('admin page account removed by LC_ADMIN_RESET');
+      await store.appendAudit({ address: 'host', account: '', event: 'admin_reset', detail: '' });
+    }
     await auth.startFirstRun();
     const adminTls =
       adminListen?.certificateFile !== undefined && adminListen.keyFile !== undefined
@@ -781,12 +815,14 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       logger,
     });
     admin = new AdminServer({
-      host: adminListen?.host ?? '0.0.0.0',
+      // An EVtivity mode install with no admin block (an upgraded one) keeps the page on loopback.
+      host: adminListen?.host ?? (mode === 'evtivity' ? '127.0.0.1' : '0.0.0.0'),
       port: adminListen?.port ?? 9443,
       tls: adminTls,
       auth,
       actions,
       logger,
+      now: () => scheduler.now(),
     });
     adminPort = await admin.start();
   }

@@ -72,6 +72,8 @@ export function ambiguousJson(text: string): boolean {
       const field = valueKey ?? (top?.keys === null ? top.key : null);
       const integer = field !== null && INTEGER_FIELDS.has(field);
       if (integer && !CANONICAL_INTEGER.test(token)) return true;
+      // A number too large for a double (1e400) reads as Infinity here and otherwise elsewhere.
+      if (!Number.isFinite(Number(token))) return true;
       valueKey = null;
       i = end;
       continue;

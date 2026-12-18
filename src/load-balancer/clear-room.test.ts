@@ -43,4 +43,54 @@ describe('room for a member at its rating (U5, Task 13)', () => {
   it('a member outside the zone needs no room', () => {
     expect(roomForRating(root, 'CS77', [], 0, 0)).toBe(true);
   });
+
+  it('checks every phase: two circuits on L1 of a three-phase panel (review M1)', () => {
+    const probe = compileLocalLayout({
+      root: {
+        type: 'panel',
+        id: 'p',
+        name: 'Panel',
+        phases: 3,
+        voltageV: 230,
+        breakerRatingAmps: 32,
+        continuousLoadPercent: 100,
+        children: [
+          {
+            type: 'circuit',
+            id: 'c1',
+            name: 'C1',
+            breakerRatingAmps: 32,
+            continuousLoadPercent: 100,
+            phaseConnections: 'L1',
+            stations: [
+              {
+                stationId: 'S1',
+                maxPowerKw: 7,
+                evses: [{ evseNumber: 1, kind: 'ac', ratingA: 30 }],
+              },
+            ],
+          },
+          {
+            type: 'circuit',
+            id: 'c2',
+            name: 'C2',
+            breakerRatingAmps: 32,
+            continuousLoadPercent: 100,
+            phaseConnections: 'L1',
+            stations: [
+              {
+                stationId: 'S2',
+                maxPowerKw: 7,
+                evses: [{ evseNumber: 1, kind: 'ac', ratingA: 30 }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    if (!probe.ok) throw new Error(probe.problems.join('; '));
+    // 22.08 kW in total but 7.36 kW per phase: S1 at 7 kW beside S2 at 3.36 kW is 10.36 kW on L1.
+    expect(roomForRating(probe.zone.root, 'S1', [accepted('S2', 3.36)], 100, 0)).toBe(false);
+    expect(roomForRating(probe.zone.root, 'S1', [accepted('S2', 0.3)], 100, 0)).toBe(true);
+  });
 });

@@ -9,6 +9,8 @@ export const CSMS_ZONE_HASH_KEY = 'lc:zoneConfigHash';
 /** The compiled local layout (Universal mode, plan 5.2) and the layout the admin page edits. */
 export const LOCAL_ZONE_KEY = 'lc:localZone';
 export const LOCAL_LAYOUT_KEY = 'lc:localLayout';
+/** The layout's edit counter: a form from an older version is refused (review M3). */
+export const LOCAL_LAYOUT_VERSION_KEY = 'lc:localLayoutVersion';
 /**
  * The local zone after the operator removed the layout (plan 5.2, U2 to U4): it reads as an
  * unreadable configuration, so power sharing holds every member at 0 kW until a new layout is

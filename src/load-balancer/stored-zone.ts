@@ -30,7 +30,8 @@ export function readStoredZone(read: () => string | undefined): StoredZone {
       reason: `store read failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-  if (raw === undefined) return { kind: 'none' };
+  // An empty value is a layout the operator removed and replaced by open admission (review L3).
+  if (raw === undefined || raw === '') return { kind: 'none' };
   if (raw === LAYOUT_REMOVED) return { kind: 'unreadable', reason: 'the layout was removed' };
   let json: unknown;
   try {

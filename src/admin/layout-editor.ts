@@ -353,6 +353,7 @@ export function renderLayoutEditor(
   draft: LayoutDraft | null,
   csrf: string,
   status: { active: boolean; problems: string[] },
+  version = 0,
 ): string {
   const parts: string[] = [
     '<p class="note">The budget is the top node\'s continuous capacity. An edit that does not form a valid layout is kept as a draft; the stations keep the last valid layout.</p>',
@@ -396,5 +397,9 @@ export function renderLayoutEditor(
       'Use Top Node Capacity',
     ),
   );
-  return parts.join('');
+  // Every form carries the layout version it was opened at (review M3).
+  const token = `name="csrf" value="${esc(csrf)}">`;
+  return parts
+    .join('')
+    .replaceAll(token, `${token}<input type="hidden" name="version" value="${String(version)}">`);
 }
