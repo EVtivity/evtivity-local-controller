@@ -405,6 +405,30 @@ const MUTATIONS: Mutation[] = [
     tests: [],
     command: INTEGRATION('universal'),
   },
+  {
+    name: 'UM54 leaving EVtivity mode loses the CSMS zone (4.4, U3)',
+    file: 'src/admin/actions.ts',
+    from: '        if (d.deviceModel.internal(LOCAL_ZONE_KEY) === undefined && csmsZone !== undefined) {',
+    to: '        if (false) {',
+    tests: [],
+    command: INTEGRATION('mode-switch'),
+  },
+  {
+    name: 'UM55 a switch restarts while a member charges',
+    file: 'src/admin/actions.ts',
+    from: "force ? 'Immediate' : 'OnIdle'",
+    to: "'Immediate'",
+    tests: [],
+    command: INTEGRATION('mode-switch'),
+  },
+  {
+    name: 'UM56 a switch is not stored for the next start',
+    file: 'src/admin/actions.ts',
+    from: '      await d.mode.storeNext(mode);\n',
+    to: '',
+    tests: [],
+    command: INTEGRATION('mode-switch'),
+  },
 ];
 
 runMutations(MUTATIONS, process.argv);

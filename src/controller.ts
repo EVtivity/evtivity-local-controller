@@ -87,6 +87,8 @@ export interface Controller {
   mode: ModeState;
   /** The admin page port, or null when the bootstrap turns the page off. */
   adminPort: number | null;
+  /** The zone budget the cycle runs on now, kW (U3). */
+  zoneBudgetKw(): number;
   stationPort: number;
   healthPort: number;
   store: Store;
@@ -794,6 +796,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   return {
     mode: modeState,
     adminPort,
+    zoneBudgetKw: () => balancer.zoneBudgetKw(),
     stationPort,
     healthPort: health.port,
     store,
