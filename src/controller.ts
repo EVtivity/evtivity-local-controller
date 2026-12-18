@@ -778,6 +778,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       updateFirmware: (req) => firmwareUpdate.onUpdateFirmware(req),
       restart: (type) => idleReset.onReset(type),
       now: () => clock.now(),
+      logger,
     });
     admin = new AdminServer({
       host: adminListen?.host ?? '0.0.0.0',

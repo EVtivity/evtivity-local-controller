@@ -1,0 +1,18 @@
+{
+  "identity": "LC01",
+  "mode": "universal",
+  "stationListen": {
+    "host": "0.0.0.0",
+    "port": 8443,
+    "publicUrl": "wss://lc01.site.example:8443/ocpp"
+  },
+  "stationTls": { "certificateFile": "/config/lc-server.crt", "keyFile": "/config/lc-server.p8" },
+  "storeFile": "/data/lc.db",
+  "admin": { "host": "0.0.0.0", "port": 9443 },
+  "updates": { "spoolDir": "/updates" },
+  "keys": {
+    "provider": "file",
+    "passphraseFile": "/run/secrets/lc_key_passphrase",
+    "storeKeyFile": "/config/store.p8"
+  }
+}

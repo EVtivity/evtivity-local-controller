@@ -290,6 +290,7 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
         'a stored body that fails the schema',
         () => JSON.stringify({ ...zoneConfig(), schemaVersion: 2 }),
       ],
+      ['a removed layout (Universal mode)', () => '"removed"'],
       [
         'a store read error',
         () => {

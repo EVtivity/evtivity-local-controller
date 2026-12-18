@@ -144,6 +144,15 @@ describe('loadBootstrap', () => {
     await expect(loadBootstrap(await write(without))).rejects.toThrow(/stationTls/);
   });
 
+  it('loads the committed Universal mode Docker example (Task 24)', async () => {
+    const bootstrap = await loadBootstrap(
+      join(import.meta.dirname, '../../docker/bootstrap.universal.example.json'),
+    );
+    expect(bootstrap.mode).toBe('universal');
+    expect(bootstrap.csmsUrl).toBeUndefined();
+    expect(bootstrap.admin?.port).toBe(9443);
+  });
+
   it('loads the committed fixture', async () => {
     const path = join(import.meta.dirname, '../../test/fixtures/bootstrap/valid-profile2.json');
     await expect(loadBootstrap(path)).resolves.toMatchObject({ identity: 'LC01' });

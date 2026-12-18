@@ -121,8 +121,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM15 the Continuous Load (%) is ignored (U1)',
     file: 'src/zone/local-layout.ts',
-    from: '      n.continuousLoadPercent,\n    ),',
-    to: '      100,\n    ),',
+    from: '      c.continuousLoadPercent,\n    );',
+    to: '      100,\n    );',
     tests: ['src/zone/local-layout.test.ts'],
   },
   {
@@ -456,6 +456,49 @@ const MUTATIONS: Mutation[] = [
     from: '      const disablesLimits =',
     to: '      const disablesLimits = false &&',
     tests: ['test/property/member-guard.test.ts'],
+  },
+  {
+    name: 'UM61 the transformer rating is ignored (U1, full tree)',
+    file: 'src/zone/local-layout.ts',
+    from: '      computeTransformerCapacityKw(r.ratedKva, r.powerFactor, r.loadingLimitPercent) ?? 0;',
+    to: '      1_000_000;',
+    tests: ['src/zone/local-layout.test.ts', 'test/property/member-guard.test.ts'],
+  },
+  {
+    name: 'UM62 a lower per-phase capacity is ignored (U1)',
+    file: 'src/zone/local-layout.ts',
+    from: 'override ?? Number.POSITIVE_INFINITY',
+    to: 'Number.POSITIVE_INFINITY',
+    tests: ['src/zone/local-layout.test.ts'],
+  },
+  {
+    name: "UM63 a circuit's phase connections are ignored (U1)",
+    file: 'src/zone/local-layout.ts',
+    from: 'circuitConductorPhases(c.phaseConnections ?? null, panelPhases)',
+    to: 'circuitConductorPhases(null, panelPhases)',
+    tests: ['src/zone/local-layout.test.ts'],
+  },
+  {
+    name: 'UM64 a sub-panel with more phases than its parent compiles',
+    file: 'src/zone/local-layout.ts',
+    from: '    if (parent !== null && phases > parent.phases) {',
+    to: '    if (false) {',
+    tests: ['src/zone/local-layout.test.ts'],
+  },
+  {
+    name: 'UM65 a removed layout keeps running until the next start (U2 to U4)',
+    file: 'src/admin/actions.ts',
+    from: "      await d.deviceModel.setInternal({ [LOCAL_LAYOUT_KEY]: '', [LOCAL_ZONE_KEY]: LAYOUT_REMOVED });\n      d.balancer.reload();",
+    to: "      await d.deviceModel.setInternal({ [LOCAL_LAYOUT_KEY]: '', [LOCAL_ZONE_KEY]: LAYOUT_REMOVED });",
+    tests: [],
+    command: INTEGRATION('admin'),
+  },
+  {
+    name: 'UM66 a moved station stays in its old circuit too',
+    file: 'src/admin/layout-editor.ts',
+    from: "      if (original !== '') takeStation(layout, original);",
+    to: "      if (original !== '') void 0;",
+    tests: ['src/admin/layout-editor.test.ts'],
   },
 ];
 

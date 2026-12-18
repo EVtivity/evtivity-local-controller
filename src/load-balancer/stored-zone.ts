@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { parseZoneConfig, type ZoneConfig } from '../zone/config.js';
+import { LAYOUT_REMOVED } from '../zone/effective.js';
 
 /**
  * What the controller knows of its stored zone configuration. The zone cycle decides from this
@@ -30,6 +31,7 @@ export function readStoredZone(read: () => string | undefined): StoredZone {
     };
   }
   if (raw === undefined) return { kind: 'none' };
+  if (raw === LAYOUT_REMOVED) return { kind: 'unreadable', reason: 'the layout was removed' };
   let json: unknown;
   try {
     json = JSON.parse(raw);

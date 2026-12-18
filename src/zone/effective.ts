@@ -9,6 +9,12 @@ export const CSMS_ZONE_HASH_KEY = 'lc:zoneConfigHash';
 /** The compiled local layout (Universal mode, plan 5.2) and the layout the admin page edits. */
 export const LOCAL_ZONE_KEY = 'lc:localZone';
 export const LOCAL_LAYOUT_KEY = 'lc:localLayout';
+/**
+ * The local zone after the operator removed the layout (plan 5.2, U2 to U4): it reads as an
+ * unreadable configuration, so power sharing holds every member at 0 kW until a new layout is
+ * stored or power sharing is turned off; a station is never released to its full rating.
+ */
+export const LAYOUT_REMOVED = '"removed"';
 
 export interface ZoneTextStore {
   internal(key: `lc:${string}`): string | undefined;

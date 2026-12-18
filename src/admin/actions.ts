@@ -13,7 +13,15 @@ import type { LoadBalancer } from '../load-balancer/index.js';
 import type { ModeState } from '../mode/index.js';
 import type { Store } from '../store/index.js';
 import { compileLocalLayout } from '../zone/local-layout.js';
-import { CSMS_ZONE_KEY, LOCAL_LAYOUT_KEY, LOCAL_ZONE_KEY } from '../zone/effective.js';
+import {
+  CSMS_ZONE_KEY,
+  LAYOUT_REMOVED,
+  LOCAL_LAYOUT_KEY,
+  LOCAL_ZONE_KEY,
+} from '../zone/effective.js';
+import { readStoredZone } from '../load-balancer/stored-zone.js';
+import type { Logger } from '../lib/logger.js';
+import type { LayoutDraft } from './layout-editor.js';
 import type { AdminActions } from './server.js';
 
 /** Store keys of the CSMS set up on the admin page (Universal mode). */
@@ -22,6 +30,8 @@ export const CSMS_CA_KEY = 'lc:csmsRootCa';
 
 /** The offline settings the admin page sets in Universal mode (Task 5): component, variable. */
 export const OFFLINE_VARIABLES: readonly [string, string][] = [
+  // LocalLoadBalancing on or off (power sharing), beside the authorization functions.
+  ['LocalController', 'Functions'],
   ['LocalController', 'AcceptConnectionWithoutAuthentication'],
   ['LocalController', 'LocalBootNotificationResponse'],
   ['LocalController', 'CredentialsCacheLifeTime'],
@@ -52,6 +62,7 @@ export interface AdminActionDeps {
   /** Restarts the controller: `OnIdle` once no member charges, `Immediate` at once. */
   restart: (type: 'OnIdle' | 'Immediate') => Promise<string>;
   now: () => number;
+  logger: Logger;
 }
 
 /** The admin page's view of the controller (plan 5.4): every change stores before it applies. */
@@ -110,7 +121,35 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       enforceAdmission();
       return null;
     },
-    layout: () => d.deviceModel.internal(LOCAL_LAYOUT_KEY) ?? '',
+    layoutDraft: () => {
+      const stored = d.deviceModel.internal(LOCAL_LAYOUT_KEY);
+      if (stored === undefined || stored === '') return null;
+      try {
+        return JSON.parse(stored) as LayoutDraft;
+      } catch (err) {
+        d.logger.warn({ err }, 'stored layout draft unreadable; the editor starts empty');
+        return null;
+      }
+    },
+    layoutStatus() {
+      const draft = this.layoutDraft();
+      const active = readStoredZone(() => d.deviceModel.internal(LOCAL_ZONE_KEY)).kind === 'valid';
+      if (draft === null) return { active, problems: [] };
+      const compiled = compileLocalLayout(draft);
+      return { active, problems: compiled.ok ? [] : compiled.problems };
+    },
+    async saveLayoutDraft(draft) {
+      // The draft is stored either way; it becomes the zone only when it compiles (store first).
+      const compiled = compileLocalLayout(draft);
+      await d.deviceModel.setInternal({
+        [LOCAL_LAYOUT_KEY]: JSON.stringify(draft),
+        ...(compiled.ok ? { [LOCAL_ZONE_KEY]: JSON.stringify(compiled.body) } : {}),
+      });
+      if (!compiled.ok) return compiled.problems;
+      d.balancer.reload();
+      enforceAdmission();
+      return [];
+    },
     async setLayout(json) {
       let input: unknown;
       try {
@@ -118,15 +157,12 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       } catch {
         return ['the layout is not valid JSON'];
       }
-      const compiled = compileLocalLayout(input);
-      if (!compiled.ok) return compiled.problems;
-      await d.deviceModel.setInternal({
-        [LOCAL_LAYOUT_KEY]: json,
-        [LOCAL_ZONE_KEY]: JSON.stringify(compiled.body),
-      });
+      return this.saveLayoutDraft(input as LayoutDraft);
+    },
+    async removeLayout() {
+      await d.deviceModel.setInternal({ [LOCAL_LAYOUT_KEY]: '', [LOCAL_ZONE_KEY]: LAYOUT_REMOVED });
       d.balancer.reload();
       enforceAdmission();
-      return [];
     },
     async clearBudgetCap() {
       await d.balancer.onBudgetClear({ chargingProfileId: LOAD_MANAGEMENT_PROFILE_ID });

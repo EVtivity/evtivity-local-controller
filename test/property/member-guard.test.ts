@@ -24,6 +24,10 @@ import { ManualScheduler } from '../../src/lib/scheduler.js';
 import { memoryLogger } from '../../src/testing/fakes.js';
 import { memberGuard } from '../../src/zone/member-guard.js';
 import { ZoneState } from '../../src/zone/state.js';
+import { configStations, parseZoneConfig } from '../../src/zone/config.js';
+import { compileLocalLayout } from '../../src/zone/local-layout.js';
+import { TREE_LAYOUT } from '../../src/testing/layout.js';
+import type { HierarchyNode } from '@evtivity/load-rules/load-management-model';
 
 const RUNS = 150;
 const STEPS = 30;
@@ -168,32 +172,72 @@ function clearRemoves(payload: Record<string, unknown>, ids: ReadonlySet<number>
   );
 }
 
-async function runOnce(seed: number): Promise<void> {
+/** A zone body and the limits to check: every node at most its continuous capacity (U1). */
+interface ZoneCase {
+  body: Record<string, unknown>;
+}
+
+const TREE = (() => {
+  const compiled = compileLocalLayout(TREE_LAYOUT);
+  if (!compiled.ok) throw new Error(compiled.problems.join('; '));
+  return compiled.body as Record<string, unknown>;
+})();
+
+async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promise<void> {
+  const parsedZone = parseZoneConfig(zoneCase.body);
+  if (parsedZone == null) throw new Error('zone');
+  const stationInfo = configStations(parsedZone.root);
+  const IDS = stationInfo.map((st) => st.stationId);
+  const ratingOf = (id: string): number =>
+    stationInfo.find((st) => st.stationId === id)?.maxPowerKw ?? RATING_KW;
+  const phasesOf = (id: string): number =>
+    stationInfo.find((st) => st.stationId === id)?.circuitPhases ?? 3;
   const random = rng(seed);
   const pick = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length)] as T;
   const store = new MemoryZoneStore();
   const scheduler = new ManualScheduler(1_000_000);
   const state = new ZoneState();
-  const mayHold = new Map(IDS.map((id) => [id, RATING_KW]));
+  const mayHold = new Map(IDS.map((id) => [id, ratingOf(id)]));
   const policy = new Map<string, Policy>(IDS.map((id) => [id, 'Accepted']));
   const sessions = new Map<string, string | null>(IDS.map((id) => [id, null]));
-  let bound = Math.min(60, CIRCUIT_KW);
   let txSeq = 0;
   const failures: string[] = [];
-  const total = (): number => IDS.reduce((sum, id) => sum + (mayHold.get(id) ?? RATING_KW), 0);
+  /** U1: the first node whose stations may draw more than its continuous capacity. */
+  const overLimit = (): string | null => {
+    const walk = (node: HierarchyNode, isRoot: boolean): string | null => {
+      const under = configStations(node).reduce(
+        (sum, st) => sum + (mayHold.get(st.stationId) ?? ratingOf(st.stationId)),
+        0,
+      );
+      const capacity = node.maxContinuousKw - node.safetyMarginKw;
+      const limit = isRoot ? Math.min(capacity, lb.zoneBudgetKw()) : capacity;
+      if (under > limit + EPSILON_KW + 1e-6) {
+        return `${node.id} at ${under.toFixed(3)} kW over ${limit.toFixed(3)}`;
+      }
+      for (const child of node.children) {
+        const found = walk(child, false);
+        if (found !== null) return found;
+      }
+      return null;
+    };
+    return walk(parsedZone.root, true);
+  };
 
   const lb = createLoadBalancer({
     store,
     state,
-    config: { read: () => JSON.stringify(ZONE), write: () => Promise.resolve() },
+    config: { read: () => JSON.stringify(zoneCase.body), write: () => Promise.resolve() },
     active: () => true,
     linkUp: () => true,
     call: (stationId, _action, payload) => {
       if (!state.isOnline(stationId)) return Promise.reject(new Error('not connected'));
       const kw =
-        profileLimitKw(payload['chargingProfile'], { rateUnit: 'A', voltageV: 230, phases: 3 }) ??
-        Number.NaN;
-      const held = mayHold.get(stationId) ?? RATING_KW;
+        profileLimitKw(payload['chargingProfile'], {
+          rateUnit: 'A',
+          voltageV: 230,
+          phases: phasesOf(stationId),
+        }) ?? Number.NaN;
+      const held = mayHold.get(stationId) ?? ratingOf(stationId);
       const reply = policy.get(stationId) ?? 'Accepted';
       if (reply === 'Accepted') {
         mayHold.set(stationId, kw);
@@ -209,7 +253,7 @@ async function runOnce(seed: number): Promise<void> {
     reportStatus: () => undefined,
   });
   await lb.init();
-  await lb.onZoneConfig(ZONE);
+  await lb.onZoneConfig(zoneCase.body);
   for (const id of IDS) state.connected(id);
 
   const cycle = async (ms = 10_000): Promise<void> => {
@@ -252,7 +296,6 @@ async function runOnce(seed: number): Promise<void> {
       }
       case 1:
         await lb.onBudget(budgetRequest(Math.floor(random() * 60)));
-        bound = Math.min(lb.zoneBudgetKw(), CIRCUIT_KW);
         break;
       case 2:
         policy.set(id, pick<Policy>(['Accepted', 'Accepted', 'Rejected', 'none']));
@@ -311,12 +354,9 @@ async function runOnce(seed: number): Promise<void> {
           while (token === undefined) await cycle(5_000);
           if (token !== null) {
             if (removes) {
-              mayHold.set(id, RATING_KW);
-              if (total() > bound + EPSILON_KW + 1e-6) {
-                failures.push(
-                  `clear at ${id} with ${total().toFixed(3)} kW over ${bound.toFixed(3)}`,
-                );
-              }
+              mayHold.set(id, ratingOf(id));
+              const over = overLimit();
+              if (over !== null) failures.push(`clear at ${id}: ${over}`);
             }
             lb.clearDone(id, token);
           }
@@ -357,6 +397,12 @@ async function runOnce(seed: number): Promise<void> {
 }
 
 describe('member command guard property (plan 6.3, U1, U5)', () => {
+  it(`holds on the full tree (transformer, sub-panels, phases) over ${String(RUNS)} random runs`, async () => {
+    const started = Date.now();
+    for (let seed = 1; seed <= RUNS; seed++) await runOnce(seed, { body: TREE });
+    expect(Date.now() - started).toBeLessThan(BUDGET_MS);
+  }, 120_000);
+
   it(`keeps the controller limit and the zone bound over ${String(RUNS)} random runs`, async () => {
     const started = Date.now();
     for (let seed = 1; seed <= RUNS; seed++) await runOnce(seed);

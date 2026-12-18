@@ -30,6 +30,18 @@
 - 2026-12-18, owner: the plan stays public on branch `generic-mode-plan`. The build runs on its own branch, after the F1 fix merges.
 - 2026-12-18, owner: F1 (section 3) ships now as its own fix (branch `fix-zone-config-fail-closed`), ahead of Universal mode. Task 9 then covers only the Universal mode parts.
 
+- 2026-12-18, owner: Universal mode's local layout supports the full tree with phases (5.2).
+- 2026-12-18, owner: a call the guard inspects and allows to a member the controller limits goes to the station as the canonical JSON of the message the guard read (SetChargingProfile, ClearChargingProfile, a SetVariables touching SmartChargingCtrlr, and the OCPP 1.6 equivalents). It closes parser differentials (key case, Unicode, number forms) at the cause. Every other message still relays byte for byte (LC03.FR.020); this is the one exception. Frames that cannot be parsed, keys repeated in any ASCII letter case, non-ASCII keys, and integer fields with a fraction or exponent or outside the schema or int32 range are still refused.
+
+Accepted deviations from this plan (build of 2026-12-18):
+
+- The member command guard runs only on members the controller limits (power sharing on and the member in the zone, or the zone held at 0 kW). Calls to other members pass unchanged, as the existing pass-through rule (LCD-39) requires.
+- A clear that finds no room is answered with an OCPP error (CALLERROR): ClearChargingProfile has no Rejected status.
+- Admin sessions live in memory: a restart signs everyone out. Account recovery is a restart with `LC_ADMIN_RESET=1`, not a separate command.
+- A change of the CSMS URL on the admin page applies after a restart.
+- The room check before a clear counts kW per node; the cycle that pins the member at its rating keeps each phase within its limits.
+- Task 24: the native `setup --universal` waits for the native installer build (deferred). The Docker minimal bootstrap example is done (`docker/bootstrap.universal.example.json`).
+
 Decisions this plan takes (engineering, recorded here so the build does not stop for them):
 
 - The mode never switches by itself. Only the operator switches it, on the admin page or through the bootstrap file. The controller never detects EVtivity from CSMS replies (section 4.4).
@@ -137,7 +149,7 @@ A Universal install that connects to an EVtivity CSMS without switching works as
 
 ### 5.2 Panel layout and fixed budget
 
-- The admin page edits a small layout: one root (panel or service transformer), nested circuits, and stations on circuits. Fields per node: name, phases, voltage, breaker rating in A, continuous load percent, safety margin kW and unmanaged load kW. Fields per station: identity, circuit, max power kW, min power kW, load priority, rate unit (A or W), and per EVSE number, AC or DC and its rating. Unit boxes, phase connections and per-phase capacity stay EVtivity mode only in the first version (section 12).
+- The admin page edits the full electrical tree (owner decision 2026-12-18): a service transformer or a panel on top, sub-panels at any depth the zone allows, circuits under panels and stations on circuits. Fields per transformer: name, rated kVA, power factor, loading limit, phases, voltage, optional per-phase capacity. Per panel: name, breaker A, continuous load percent, safety margin kW, unmanaged load kW, phases and voltage (a sub-panel takes its parent's when empty), the parent phases of a single-phase sub-panel (phase connections), optional per-phase capacity. Per circuit: the same electrical fields and the panel phases it uses. Per station: identity, circuit, max and min kW, load priority, rate unit and each EVSE as AC or DC with its rating. The form adds, edits and removes nodes at each level and stations; JSON import and export stay as extras. Every edit is stored as a draft, and a draft that compiles becomes the zone; a half-built draft never replaces a working layout. Removing the layout stores a removed marker that reads as an unreadable zone: with power sharing on every station is held at 0 kW (U4) and admission falls back to the member list (U2), and no station is released to its full rating. Unit boxes stay EVtivity mode only. No live grid meter (a later feature).
 - `compileLocalLayout()` (`src/zone/local-layout.ts`) turns the layout into the existing `ZoneConfig` shape. Then `parseZoneConfig` validates it (same strict schema, depth, station and id rules), and the hash is the SHA-256 of the canonical JSON. One validator serves both modes.
 - Fields the EVtivity CSMS derives from station reports get fixed local defaults: `profileId` is `LOAD_MANAGEMENT_PROFILE_ID`, `limitMethod` is `station_max`, `balancingMode` is `station`, `ocppProtocol` is the negotiated version, and `maxStackLevel` is null. The existing rejected-unit handling (`rejectedUnits`) covers a station that refuses the unit.
 - The budget is the root node's continuous capacity (`rootKw`, which already applies breaker, voltage, phases, continuous load and margins). No CSMS budget exists, so `ZoneBudget.zoneBudgetKw` returns the root capacity. That path exists today for a cleared budget.
@@ -377,7 +389,8 @@ Patterns: one socket per station is the norm. The budget and topology are set on
 ## 12. Not in this version
 
 - The opt-in own connection to a third-party CSMS ("report the controller as a station", Part 1, 8.3, K03 budget profile). Decision D4, section 1.
-- Unit boxes, phase connections and per-phase capacity in the local layout.
+- Unit boxes in the local layout (phase connections and per-phase capacity moved into this build, owner decision 2026-12-18).
+- A live grid meter as a dynamic budget input.
 - Several admin accounts and roles, and an import and export of the settings file.
 - A Local Authorization List import on the admin page. The Authorization Cache covers returning drivers. Decision D5, section 1.
 - Telling the CSMS about the controller's limits through NotifyChargingLimit on member sockets. The controller would send it under the station's identity, which the CSMS cannot tell apart from the station.

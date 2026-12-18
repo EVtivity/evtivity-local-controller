@@ -61,6 +61,16 @@ describe('station admission (Universal mode plan 5.1, U2, Task 8)', () => {
     expect(admission.has('CS01')).toBe(false);
   });
 
+  it('a removed layout admits the member list only, never open admission (U2)', () => {
+    const { admission } = setup('universal', {
+      'lc:memberList': '["CS09"]',
+      'lc:admission': 'open',
+      'lc:localZone': '"removed"',
+    });
+    expect(admission.kind()).toBe('member_list');
+    expect(admission.has('CS01')).toBe(false);
+  });
+
   it('open admission without a layout: any station up to MAX_MEMBERS connected at once', () => {
     const { admission, connected } = setup('universal', { 'lc:admission': 'open' });
     expect(admission.has('ANY1')).toBe(true);

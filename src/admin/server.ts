@@ -9,6 +9,12 @@ import type { ControllerMode } from '../mode/index.js';
 import type { AuditRow, HeldSummary } from '../store/core.js';
 import { ADMIN_USER, type AdminAuth, type AdminSession } from './auth.js';
 import {
+  LayoutEditError,
+  applyLayoutEdit,
+  renderLayoutEditor,
+  type LayoutDraft,
+} from './layout-editor.js';
+import {
   BodyTooLargeError,
   SESSION_COOKIE,
   cookie,
@@ -29,8 +35,14 @@ export interface AdminActions {
   setCsms(url: string, caPem: string): Promise<string | null>;
   members(): { admission: string; list: string[]; open: boolean };
   setMembers(list: string[], open: boolean): Promise<string | null>;
-  layout(): string;
+  layoutDraft(): LayoutDraft | null;
+  layoutStatus(): { active: boolean; problems: string[] };
+  /** Stores the draft; it becomes the zone when it compiles. Returns the compile problems. */
+  saveLayoutDraft(draft: LayoutDraft): Promise<string[]>;
+  /** Imports a layout as JSON (the draft). */
   setLayout(json: string): Promise<string[]>;
+  /** Removes the layout: power sharing then holds every member at 0 kW (U2 to U4). */
+  removeLayout(): Promise<void>;
   /** Drops a CSMS budget kept from EVtivity mode: the panel capacity bounds the zone (U3). */
   clearBudgetCap(): Promise<void>;
   setServerTls(certPem: string, keyPem: string, passphrase: string): Promise<string | null>;
@@ -52,6 +64,14 @@ export interface AdminActions {
 
 /** Settings pages: Universal mode only. EVtivity mode shows them read-only (decision D2): hidden. */
 const UNIVERSAL_ONLY = new Set([
+  '/layout.json',
+  '/layout/top',
+  '/layout/node',
+  '/layout/node/add',
+  '/layout/node/remove',
+  '/layout/station',
+  '/layout/station/remove',
+  '/layout/remove',
   '/csms',
   '/members',
   '/layout',
@@ -293,10 +313,15 @@ export class AdminServer {
         return;
       }
       case '/layout':
-        ok(
-          'Panel Layout',
-          `<p class="note">The panel, its circuits and stations as JSON (see the operator documentation). The budget is the panel's continuous capacity.</p>${form('/layout', csrf, `<p><textarea name="layout">${esc(actions.layout())}</textarea></p>`, 'Save')}${form('/budget', csrf, '<p>Use the panel capacity as the budget, dropping a budget kept from EVtivity mode.</p>', 'Use Panel Capacity')}`,
-        );
+        ok('Panel Layout', renderLayoutEditor(actions.layoutDraft(), csrf, actions.layoutStatus()));
+        return;
+      case '/layout.json':
+        res.writeHead(200, {
+          ...securityHeaders(),
+          'content-type': 'application/json',
+          'content-disposition': 'attachment; filename="layout.json"',
+        });
+        res.end(JSON.stringify(actions.layoutDraft(), null, 2));
         return;
       case '/offline': {
         const values = actions.offline();
@@ -454,6 +479,44 @@ export class AdminServer {
         );
         return;
       }
+      case '/layout/top':
+      case '/layout/node':
+      case '/layout/node/add':
+      case '/layout/node/remove':
+      case '/layout/station':
+      case '/layout/station/remove': {
+        const edit = path.slice('/layout/'.length);
+        const fields = Object.fromEntries([...body.entries()].filter(([k]) => k !== 'csrf'));
+        done(
+          'Panel Layout',
+          await change(
+            `layout_${edit.replace('/', '_')}`,
+            JSON.stringify(fields).slice(0, 500),
+            async () => {
+              let draft: LayoutDraft;
+              try {
+                draft = applyLayoutEdit(actions.layoutDraft(), edit, body);
+              } catch (err) {
+                if (err instanceof LayoutEditError) return [err.message];
+                throw err;
+              }
+              return actions.saveLayoutDraft(draft);
+            },
+          ),
+          '/layout',
+        );
+        return;
+      }
+      case '/layout/remove':
+        done(
+          'Panel Layout',
+          await change('layout_removed', '', async () => {
+            await actions.removeLayout();
+            return [];
+          }),
+          '/layout',
+        );
+        return;
       case '/budget':
         done(
           'Panel Layout',

@@ -165,6 +165,70 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     expect((await client.send('GET', '/')).body).toContain('CS01, CS02');
   });
 
+  it('builds a layout with the editor forms, and its removal holds every station (U2 to U4)', async () => {
+    const client = await start();
+    await setUp(client);
+    const csrf = await client.csrf('/layout');
+    const post = (path: string, form: Record<string, string>) =>
+      client.send('POST', path, { csrf, ...form });
+    expect(
+      (
+        await post('/layout/top', {
+          type: 'transformer',
+          id: 'tx',
+          name: 'Service',
+          ratedKva: '150',
+          phases: '3',
+          voltageV: '230',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await post('/layout/node/add', {
+          parent: 'tx',
+          type: 'panel',
+          id: 'p1',
+          name: 'Garage',
+          breakerRatingAmps: '125',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await post('/layout/node/add', {
+          parent: 'p1',
+          type: 'circuit',
+          id: 'c1',
+          name: 'Row <A>',
+          breakerRatingAmps: '63',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await post('/layout/station', {
+          stationId: 'CS01',
+          circuitId: 'c1',
+          maxPowerKw: '22',
+          evses: '1:ac:32',
+        })
+      ).status,
+    ).toBe(200);
+    const page = await client.send('GET', '/layout');
+    expect(page.body).toContain('Row &lt;A&gt;');
+    expect(page.body).toContain('Layout in use: yes');
+    expect((await client.send('GET', '/')).body).toContain('layout');
+    expect(lc?.controller.zoneBudgetKw()).toBeCloseTo(142.5, 6);
+    expect((await post('/layout/remove', {})).status).toBe(200);
+    // Power sharing holds every station at 0 kW: the budget counts as 0, no station is admitted
+    // by the removed layout.
+    expect(lc?.controller.zoneBudgetKw()).toBe(0);
+    expect((await client.send('GET', '/')).body).toContain('member_list');
+    const rows = await lc?.controller.store.listAudit(50);
+    expect((rows ?? []).some((r) => r.event === 'layout_removed')).toBe(true);
+  });
+
   it('switches the mode only with the password, and restarts', async () => {
     // The mode stored by the page (no bootstrap mode): the page may switch it.
     const client = await start(null, { 'lc:mode': 'universal' });
