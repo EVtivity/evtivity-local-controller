@@ -7,7 +7,7 @@ import { CsmsReachability } from './reachability.js';
 function setup(mode: 'universal' | 'evtivity') {
   const state = { now: 0, open: 0, own: false };
   const reach = new CsmsReachability({
-    mode,
+    signal: mode === 'evtivity' ? 'own' : 'members',
     ownOpen: () => state.own,
     memberSocketsOpen: () => state.open,
     offlineThresholdS: () => 60,

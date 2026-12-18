@@ -39,7 +39,8 @@ import {
 import { StationServer } from './station-server/index.js';
 import { openStore, type Store } from './store/index.js';
 import { ZONE_CONFIG_MESSAGE_ID, ZONE_STATUS_MESSAGE_ID } from './zone/config.js';
-import { effectiveZoneText, storeZoneText } from './zone/effective.js';
+import { sourcesFor } from './mode/sources.js';
+import { CSMS_CA_KEY, CSMS_URL_KEY } from './admin/actions.js';
 import { Admission } from './bridge/admission.js';
 import { readFile } from 'node:fs/promises';
 import { createAdminActions } from './admin/actions.js';
@@ -173,10 +174,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     bootstrap.security !== undefined,
   );
   const mode: ControllerMode = modeState.controllerMode();
-  if (mode === 'evtivity') {
-    const missing = (['csmsUrl', 'csmsRootCaFile', 'security'] as const).filter(
-      (key) => bootstrap[key] === undefined,
-    );
+  // Everything that differs between the modes, picked once (plan 4.2).
+  const sources = sourcesFor(mode);
+  {
+    const missing = sources.bootstrapNeeds.filter((key) => bootstrap[key] === undefined);
     if (missing.length > 0) {
       await store.close();
       throw new Error(`EVtivity mode needs ${missing.join(', ')} in the bootstrap file`);
@@ -185,9 +186,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   // The CSMS the members connect to: the bootstrap's, or in Universal mode the admin page's.
   // Without one, every member connection waits (503) until the operator sets it up.
   const csmsUrl =
-    bootstrap.csmsUrl ?? (mode === 'universal' ? deviceModel.internal('lc:csmsUrl') : undefined);
+    bootstrap.csmsUrl ?? (sources.csmsFromStore ? deviceModel.internal(CSMS_URL_KEY) : undefined);
   const csmsCa =
-    keys.csmsCa ?? (mode === 'universal' ? deviceModel.internal('lc:csmsRootCa') : undefined);
+    keys.csmsCa ?? (sources.csmsFromStore ? deviceModel.internal(CSMS_CA_KEY) : undefined);
   const csmsConfigured = csmsUrl !== undefined && csmsCa !== undefined;
   logger.info({ mode, source: modeState.source(), csmsConfigured }, 'controller mode');
   let stopped = false;
@@ -235,7 +236,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const memberList = new MemberList(deviceModel);
   // Which stations may connect (plan 5.1, U2): the one decision the station side reads.
   const admission = new Admission({
-    mode,
+    source: sources.admission,
     store: deviceModel,
     memberList,
     connected: () => members.stationIds(),
@@ -265,7 +266,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     localNow: () => scheduler.now(),
   });
   const reachability = new CsmsReachability({
-    mode,
+    signal: sources.reachability,
     ownOpen: () => own.isOpen(),
     memberSocketsOpen: () => members.csmsSocketsOpen(),
     offlineThresholdS: () => deviceModel.integer('OCPPCommCtrlr', 'OfflineThreshold'),
@@ -274,7 +275,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   /** The CSMS counts as reachable (plan 6.2): the 1.6 cut-off reads only this. */
   const csmsReachable = (): boolean => reachability.reachable();
   /** A new CSMS budget can arrive: only over the own connection, so EVtivity mode only. */
-  const budgetLinkUp = (): boolean => mode === 'evtivity' && own.isOpen();
+  const budgetLinkUp = (): boolean => sources.ownConnection && own.isOpen();
   // Local power sharing (plan Phase 5): the live member state and the zone cycle.
   const zone: { balancer?: LoadBalancer } = {};
   // A session start or end also wakes a scheduled OnIdle reset and a waiting install (U2).
@@ -293,8 +294,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     store,
     state: zoneState,
     config: {
-      read: () => effectiveZoneText(mode, deviceModel),
-      write: (json, hash) => storeZoneText(mode, deviceModel, json, hash),
+      read: () => sources.zoneText(deviceModel),
+      write: (json, hash) => sources.storeZone(deviceModel, json, hash),
     },
     active: () => deviceModel.hasFunction('LocalLoadBalancing'),
     linkUp: budgetLinkUp,
@@ -343,7 +344,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     onCsmsSocket: (_stationId, open) => {
       reachability.memberSocketChanged();
       // Universal mode: a member reaching the CSMS shows it is back; the others reopen now.
-      if (open && mode === 'universal') members.csmsReachable();
+      if (open && sources.reopenOnMemberSocket) members.csmsReachable();
     },
     scheduler,
     logger,
@@ -526,15 +527,16 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
   };
   const checkLcCertificate = (): void => {
-    if (stopped || mode !== 'evtivity') return;
+    if (stopped || !sources.ownConnection) return;
     if (bootFlow.state() === 'accepted') requestLcCertificate();
     scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
   };
   scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
   const installedCertificate = lcCertificate.installed();
   // Universal mode serves the certificate uploaded on the admin page (plan 5.4) when there is one.
-  const uploadedTls =
-    mode === 'universal' ? parseStoredServerTls(deviceModel.internal(SERVER_TLS_KEY)) : null;
+  const uploadedTls = sources.serverTlsFromStore
+    ? parseStoredServerTls(deviceModel.internal(SERVER_TLS_KEY))
+    : null;
   const clientCa =
     keys.stationTls.clientCa === undefined ? {} : { clientCa: keys.stationTls.clientCa };
   let stationTls: ControllerKeys['stationTls'] =
@@ -701,7 +703,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
 
   // The own connection opens first, so the CSMS can always reach the LC to correct its settings,
   // whatever happens to the station port (M3).
-  if (mode === 'evtivity') own.connect();
+  if (sources.ownConnection) own.connect();
   const stationServerOn = (port: number): StationServer =>
     new StationServer({
       host: bootstrap.stationListen.host,
@@ -816,7 +818,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
     admin = new AdminServer({
       // An EVtivity mode install with no admin block (an upgraded one) keeps the page on loopback.
-      host: adminListen?.host ?? (mode === 'evtivity' ? '127.0.0.1' : '0.0.0.0'),
+      host: adminListen?.host ?? sources.adminDefaultHost,
       port: adminListen?.port ?? 9443,
       tls: adminTls,
       auth,

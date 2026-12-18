@@ -13,7 +13,7 @@ function setup(mode: 'universal' | 'evtivity', values: Record<string, string>) {
   const memberList = new MemberList({ internal, setInternal: () => Promise.resolve() });
   const connected: string[] = [];
   const admission = new Admission({
-    mode,
+    source: mode === 'universal' ? 'local' : 'member_list',
     store: { internal },
     memberList,
     connected: () => connected,

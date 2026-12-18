@@ -1,10 +1,9 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import type { ControllerMode } from '../mode/index.js';
-
 export interface ReachabilityOptions {
-  mode: ControllerMode;
+  /** What shows the CSMS is reachable (`ModeSources.reachability`). */
+  signal: 'own' | 'members';
   /** True while the controller's own connection is open (EVtivity mode). */
   ownOpen: () => boolean;
   /** How many member CSMS sockets are open now. */
@@ -42,7 +41,7 @@ export class CsmsReachability {
   }
 
   reachable(): boolean {
-    if (this.#o.mode === 'evtivity') return this.#o.ownOpen();
+    if (this.#o.signal === 'own') return this.#o.ownOpen();
     if (this.#o.memberSocketsOpen() > 0) return true;
     if (this.#allClosedAtMs === undefined) return false;
     return this.#o.now() - this.#allClosedAtMs < this.#o.offlineThresholdS() * 1000;

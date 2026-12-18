@@ -371,7 +371,7 @@ describe('open admission slots (Universal mode plan 5.1, MAX_MEMBERS)', () => {
     const releases: ((r: CsmsConnectResult) => void)[] = [];
     const slots: { members?: MemberConnections } = {};
     const admission = new Admission({
-      mode: 'universal',
+      source: 'local',
       store: { internal: (key) => (key === 'lc:admission' ? 'open' : undefined) },
       memberList: new MemberList({
         internal: () => undefined,

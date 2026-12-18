@@ -1,8 +1,6 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import type { ControllerMode } from '../mode/index.js';
-
 /** The CSMS zone configuration (EVtivity mode) and its hash. */
 export const CSMS_ZONE_KEY = 'lc:zoneConfig';
 export const CSMS_ZONE_HASH_KEY = 'lc:zoneConfigHash';
@@ -23,27 +21,24 @@ export interface ZoneTextStore {
   setInternal(entries: Record<`lc:${string}`, string>): Promise<void>;
 }
 
+/** Universal mode's zone (plan 6.2, `effectiveZone`): the compiled local layout. */
+export function localZoneText(store: ZoneTextStore): string | undefined {
+  return store.internal(LOCAL_ZONE_KEY);
+}
+
 /**
- * The stored zone configuration text the zone cycle runs on (plan 6.2, `effectiveZone`), the only
- * reader of the zone keys besides the device model's hash report. Universal mode: the compiled
- * local layout. EVtivity mode: the CSMS configuration, and until the CSMS sends its first one
- * after a switch from Universal mode the local layout (section 4.4): the zone never runs without
- * a configuration it had. `readStoredZone` turns the text into the state the cycle decides from;
- * the budget record caps it (U3).
+ * EVtivity mode's zone: the CSMS configuration, and until the CSMS sends its first one after a
+ * switch from Universal mode the local layout (section 4.4): the zone never runs without a
+ * configuration it had. The budget record caps it (U3).
  */
-export function effectiveZoneText(mode: ControllerMode, store: ZoneTextStore): string | undefined {
-  if (mode === 'universal') return store.internal(LOCAL_ZONE_KEY);
+export function csmsZoneText(store: ZoneTextStore): string | undefined {
   return store.internal(CSMS_ZONE_KEY) ?? store.internal(LOCAL_ZONE_KEY);
 }
 
-/** Stores a configuration the cycle accepted, under the key of the mode (store before apply). */
-export function storeZoneText(
-  mode: ControllerMode,
-  store: ZoneTextStore,
-  json: string,
-  hash: string,
-): Promise<void> {
-  return mode === 'universal'
-    ? store.setInternal({ [LOCAL_ZONE_KEY]: json })
-    : store.setInternal({ [CSMS_ZONE_KEY]: json, [CSMS_ZONE_HASH_KEY]: hash });
+export function storeLocalZone(store: ZoneTextStore, json: string): Promise<void> {
+  return store.setInternal({ [LOCAL_ZONE_KEY]: json });
+}
+
+export function storeCsmsZone(store: ZoneTextStore, json: string, hash: string): Promise<void> {
+  return store.setInternal({ [CSMS_ZONE_KEY]: json, [CSMS_ZONE_HASH_KEY]: hash });
 }

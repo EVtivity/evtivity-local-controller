@@ -1,7 +1,6 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import type { ControllerMode } from '../mode/index.js';
 import { readStoredZone } from '../load-balancer/stored-zone.js';
 import { layoutStationIds } from '../zone/local-layout.js';
 import { LOCAL_ZONE_KEY } from '../zone/effective.js';
@@ -15,7 +14,8 @@ export interface AdmissionStore {
 }
 
 export interface AdmissionOptions {
-  mode: ControllerMode;
+  /** Who decides the members (`ModeSources.admission`). */
+  source: 'member_list' | 'local';
   store: AdmissionStore;
   memberList: MemberList;
   /**
@@ -46,7 +46,7 @@ export class Admission {
   }
 
   kind(): AdmissionKind {
-    if (this.#o.mode === 'evtivity') return 'member_list';
+    if (this.#o.source === 'member_list') return 'member_list';
     const stored = this.#o.store.internal(LOCAL_ZONE_KEY);
     if (stored !== undefined && stored !== '') {
       return readStoredZone(() => stored).kind === 'valid' ? 'layout' : 'member_list';

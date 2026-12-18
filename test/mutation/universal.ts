@@ -56,14 +56,14 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM6 EVtivity mode counts member sockets as the CSMS link',
     file: 'src/csms-link/reachability.ts',
-    from: "    if (this.#o.mode === 'evtivity') return this.#o.ownOpen();",
-    to: "    if (this.#o.mode === 'evtivity') return this.#o.ownOpen() || this.#o.memberSocketsOpen() > 0;",
+    from: "    if (this.#o.signal === 'own') return this.#o.ownOpen();",
+    to: "    if (this.#o.signal === 'own') return this.#o.ownOpen() || this.#o.memberSocketsOpen() > 0;",
     tests: ['src/csms-link/reachability.test.ts'],
   },
   {
     name: 'UM7 Universal mode opens the own connection (4.3)',
     file: 'src/controller.ts',
-    from: "  if (mode === 'evtivity') own.connect();",
+    from: '  if (sources.ownConnection) own.connect();',
     to: '  own.connect();',
     tests: [],
     command: INTEGRATION('universal'),
@@ -100,8 +100,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM12 Universal mode runs a stored CSMS configuration (4.2)',
     file: 'src/zone/effective.ts',
-    from: "  if (mode === 'universal') return store.internal(LOCAL_ZONE_KEY);",
-    to: "  if (mode === 'universal') return store.internal(CSMS_ZONE_KEY) ?? store.internal(LOCAL_ZONE_KEY);",
+    from: '  return store.internal(LOCAL_ZONE_KEY);\n}',
+    to: '  return store.internal(CSMS_ZONE_KEY) ?? store.internal(LOCAL_ZONE_KEY);\n}',
     tests: ['src/zone/effective.test.ts'],
   },
   {
