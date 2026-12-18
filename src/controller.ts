@@ -39,6 +39,9 @@ import {
 import { StationServer } from './station-server/index.js';
 import { openStore, type Store } from './store/index.js';
 import { ZONE_CONFIG_MESSAGE_ID, ZONE_STATUS_MESSAGE_ID } from './zone/config.js';
+import { effectiveZoneText, storeZoneText } from './zone/effective.js';
+import { Admission } from './bridge/admission.js';
+import { SERVER_TLS_KEY, parseStoredServerTls } from './lib/server-certificate.js';
 import { ZoneState } from './zone/state.js';
 
 /** How often the LC checks whether its server certificate needs renewal (D12). */
@@ -215,6 +218,13 @@ export async function startController(o: ControllerOptions): Promise<Controller>
 
   const clock = new CsmsClock(scheduler);
   const memberList = new MemberList(deviceModel);
+  // Which stations may connect (plan 5.1, U2): the one decision the station side reads.
+  const admission = new Admission({
+    mode,
+    store: deviceModel,
+    memberList,
+    connected: () => members.stationIds(),
+  });
   const states = new ConnectionStates(store, logger);
   const credentials = new CredentialsCache({
     store,
@@ -263,9 +273,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     store,
     state: zoneState,
     config: {
-      read: () => deviceModel.internal('lc:zoneConfig'),
-      write: (json, hash) =>
-        deviceModel.setInternal({ 'lc:zoneConfig': json, 'lc:zoneConfigHash': hash }),
+      read: () => effectiveZoneText(mode, deviceModel),
+      write: (json, hash) => storeZoneText(mode, deviceModel, json, hash),
     },
     active: () => deviceModel.hasFunction('LocalLoadBalancing'),
     linkUp: budgetLinkUp,
@@ -304,7 +313,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       logger.error({ err, stationId }, 'cached credentials not removed');
     });
   };
-  const members = new MemberConnections({
+  const members: MemberConnections = new MemberConnections({
     // Never used while `csmsConfigured` is false: the members stay blocked then (below).
     csmsBaseUrl: csmsUrl ?? '',
     csmsCa: csmsCa ?? '',
@@ -319,7 +328,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     handshakeTimeoutS: () => deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default'),
     pingIntervalS: () => deviceModel.integer('OCPPCommCtrlr', 'WebSocketPingInterval'),
     credentials,
-    isMember: (id) => memberList.has(id),
+    isMember: (id) => admission.has(id),
     ...(keys.lcClient === undefined ? {} : { lcClient: keys.lcClient }),
     offline: {
       owed: async (stationId) =>
@@ -469,14 +478,22 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   };
   scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
   const installedCertificate = lcCertificate.installed();
+  // Universal mode serves the certificate uploaded on the admin page (plan 5.4) when there is one.
+  const uploadedTls =
+    mode === 'universal' ? parseStoredServerTls(deviceModel.internal(SERVER_TLS_KEY)) : null;
+  const clientCa =
+    keys.stationTls.clientCa === undefined ? {} : { clientCa: keys.stationTls.clientCa };
   let stationTls: ControllerKeys['stationTls'] =
-    installedCertificate === null
-      ? keys.stationTls
-      : {
-          cert: installedCertificate.cert,
-          key: installedCertificate.key,
-          ...(keys.stationTls.clientCa === undefined ? {} : { clientCa: keys.stationTls.clientCa }),
-        };
+    uploadedTls !== null && keys.stationTls.passphrase !== undefined
+      ? {
+          cert: uploadedTls.cert,
+          key: uploadedTls.key,
+          passphrase: keys.stationTls.passphrase,
+          ...clientCa,
+        }
+      : installedCertificate === null
+        ? keys.stationTls
+        : { cert: installedCertificate.cert, key: installedCertificate.key, ...clientCa };
 
   const bootFlow = new OwnBootFlow({
     link: own,
@@ -537,7 +554,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   // U2 of the safety spec 10.7: the one decision whether members charge.
   const charging = (): Promise<string[]> =>
     chargingMembers({
-      members: () => memberList.list(),
+      members: () => admission.list(),
       sessions: (id) => zoneState.chargingSessions(id, scheduler.now()),
       statuses: (id) => store.listStatus(id),
       connected: (id) => members.session(id) !== undefined,
@@ -637,7 +654,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       port,
       path: bootstrap.stationListen.path,
       tls: stationTls,
-      isMember: (id) => memberList.has(id),
+      isMember: (id) => admission.has(id),
       admit: (request) => members.admit(request),
       verifyCachedPassword: async (id, password) =>
         (await credentials.verify(id, password))
@@ -691,7 +708,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   ports.station = stationPort;
   balancer.start();
   firmwareUpdate.start();
-  logger.info({ stationPort, members: memberList.list().length }, 'local controller running');
+  logger.info({ stationPort, members: admission.list().length }, 'local controller running');
 
   return {
     mode: modeState,

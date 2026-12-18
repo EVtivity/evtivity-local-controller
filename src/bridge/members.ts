@@ -168,6 +168,11 @@ export class MemberConnections implements MemberLinkGate {
     }
   }
 
+  /** The stations connected now (live pairs). */
+  stationIds(): string[] {
+    return [...this.#live.values()].filter((l) => !l.ended).map((l) => l.pair.stationId);
+  }
+
   /** How many members have their CSMS socket open now. */
   csmsSocketsOpen(): number {
     let n = 0;

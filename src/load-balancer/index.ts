@@ -49,6 +49,11 @@ import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
 export interface LoadBalancer {
   /** Reads the stored configuration and budget; call once at start. */
   init(): Promise<void>;
+  /**
+   * Reads the stored configuration again after another writer stored it (the admin page's
+   * layout, Universal mode) and runs a cycle soon. The writer stores before it calls this.
+   */
+  reload(): void;
   /** Runs one allocation cycle (one at a time; a call during a cycle runs one more after it). */
   runCycle(nowMs: number): Promise<void>;
   /**
@@ -448,6 +453,17 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     o.reportStatus(statusOf(entries, o.scheduler.now()));
   };
 
+  const readStored = (): void => {
+    stored = readStoredZone(() => o.config.read());
+    if (stored.kind === 'unreadable') {
+      o.logger.error(
+        { reason: stored.reason },
+        'stored zone configuration unreadable; every member held at 0 kW until a valid one is stored',
+      );
+    }
+    applyCeilings(validZone(stored));
+  };
+
   const runCycle = (nowMs: number): Promise<void> => {
     if (running != null) {
       again = true;
@@ -479,17 +495,14 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
 
   return {
     async init() {
-      stored = readStoredZone(() => o.config.read());
-      if (stored.kind === 'unreadable') {
-        o.logger.error(
-          { reason: stored.reason },
-          'stored zone configuration unreadable; every member held at 0 kW until the CSMS sends one',
-        );
-      }
-      applyCeilings(validZone(stored));
+      readStored();
       await budget.load();
     },
     runCycle,
+    reload() {
+      readStored();
+      soon();
+    },
     zoneBudgetKw: zoneKw,
     async onZoneConfig(data) {
       const parsed = parseZoneConfig(data);

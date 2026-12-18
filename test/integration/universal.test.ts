@@ -15,6 +15,52 @@ import { startTestController, type TestController } from '../../src/testing/cont
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
 import { connectStation } from '../../src/testing/station.js';
 import { thirdPartyCsms } from '../../src/testing/third-party-csms.js';
+import { LAYOUT } from '../../src/testing/layout.js';
+import { compileLocalLayout } from '../../src/zone/local-layout.js';
+
+const FUNCTIONS = {
+  'dm:LocalController.Functions': 'LocalLoadBalancing,AuthorizationCache,LocalAuthorizationList',
+};
+
+function localZone(): string {
+  const compiled = compileLocalLayout(LAYOUT);
+  if (!compiled.ok) throw new Error(compiled.problems.join('; '));
+  return JSON.stringify(compiled.body);
+}
+
+/** The station limits a test station received, in A per phase, each answered Accepted. */
+function limitsOf(socket: WebSocket): number[] {
+  const limits: number[] = [];
+  socket.on('message', (raw: Buffer) => {
+    const msg = JSON.parse(raw.toString()) as unknown[];
+    if (msg[0] !== 2) return;
+    socket.send(JSON.stringify([3, msg[1], { status: 'Accepted' }]));
+    if (msg[2] !== 'SetChargingProfile') return;
+    const profile = (msg[3] as { chargingProfile: Record<string, unknown> }).chargingProfile;
+    const schedule = (profile['chargingSchedule'] as Record<string, unknown>[])[0];
+    const period = (schedule?.['chargingSchedulePeriod'] as { limit: number }[])[0];
+    limits.push(period?.limit ?? Number.NaN);
+  });
+  return limits;
+}
+
+const startTx = (socket: WebSocket, tx: string): void => {
+  socket.send(
+    JSON.stringify([
+      2,
+      `s-${tx}`,
+      'TransactionEvent',
+      {
+        eventType: 'Started',
+        timestamp: new Date().toISOString(),
+        triggerReason: 'CablePluggedIn',
+        seqNo: 0,
+        transactionInfo: { transactionId: tx },
+        evse: { id: 1, connectorId: 1 },
+      },
+    ]),
+  );
+};
 
 const PASSWORD = 'station-password-1';
 let pki: TestPki;
@@ -118,5 +164,50 @@ describe('Universal mode wiring (plan 4.2, 4.3, Tasks 1, 4 and 6)', () => {
     expect(lc.controller.mode.controllerMode()).toBe('evtivity');
     // EVtivity mode opens its own connection; the third-party CSMS refuses the unknown identity.
     await waitFor(() => csms.refused.some((r) => r.identity === 'LC01'), 'the own connection');
+  });
+});
+
+describe('Universal mode power sharing on the local layout (plan 5.2, U1, U2, U4, Tasks 7 to 9)', () => {
+  it('admits the layout stations only and shares the circuit with a fixed budget', async () => {
+    lc = await startTestController({
+      pki,
+      csmsUrl: csms.url,
+      mode: 'universal',
+      seed: { ...FUNCTIONS, 'lc:localZone': localZone(), 'lc:memberList': '["CS09"]' },
+    });
+    const one = await station('CS01');
+    const two = await station('CS02');
+    if (!one.ok || !two.ok) throw new Error('layout stations refused');
+    const limits1 = limitsOf(one.socket);
+    const limits2 = limitsOf(two.socket);
+    await waitFor(() => limits1.length > 0 && limits2.length > 0, 'the idle limits', 15_000);
+    expect([limits1[0], limits2[0]]).toEqual([0, 0]);
+    startTx(one.socket, 'TX1');
+    startTx(two.socket, 'TX2');
+    await waitFor(
+      () => (limits1.at(-1) ?? 0) > 0 && (limits2.at(-1) ?? 0) > 0,
+      'the shared limits',
+      20_000,
+    );
+    // The 63 A circuit at 80 percent: 50.4 A per phase for both together.
+    expect((limits1.at(-1) ?? 0) + (limits2.at(-1) ?? 0)).toBeLessThanOrEqual(50.4 + 0.2);
+    // U2: a station on the member list but not in the layout is not admitted.
+    const other = await station('CS09');
+    expect(other.ok ? 'connected' : other.status).toBe(404);
+  });
+
+  it('U4: an unreadable stored layout holds the listed members at 0 kW', async () => {
+    lc = await startTestController({
+      pki,
+      csmsUrl: csms.url,
+      mode: 'universal',
+      seed: { ...FUNCTIONS, 'lc:localZone': '{"schemaVersion":1,', 'lc:memberList': '["CS01"]' },
+    });
+    const one = await station('CS01');
+    if (!one.ok) throw new Error('CS01 refused');
+    const limits = limitsOf(one.socket);
+    startTx(one.socket, 'TX1');
+    await waitFor(() => limits.length > 0, 'the hold', 15_000);
+    expect(limits.every((l) => l === 0)).toBe(true);
   });
 });

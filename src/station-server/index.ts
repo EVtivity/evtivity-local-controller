@@ -268,10 +268,11 @@ export class StationServer {
    * Serves another server certificate to new station connections (an installed LCCertificate,
    * plan 8.3); open connections keep theirs.
    */
-  setTls(tls: { cert: string; key: string }): void {
+  setTls(tls: { cert: string; key: string; passphrase?: string }): void {
     this.#server.setSecureContext({
       cert: tls.cert,
       key: tls.key,
+      ...(tls.passphrase === undefined ? {} : { passphrase: tls.passphrase }),
       ...(this.#clientCa === undefined ? {} : { ca: this.#clientCa }),
       minVersion: 'TLSv1.2',
     });

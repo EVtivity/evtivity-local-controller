@@ -29,6 +29,18 @@ function sources(): Map<string, string> {
 /** The guarded reads: a pattern and the only files that may contain it. */
 export const UNIVERSAL_GUARDS: { what: string; pattern: RegExp; owners: string[] }[] = [
   { what: 'the stored mode', pattern: /'lc:mode'/, owners: ['src/mode/index.ts'] },
+  { what: 'the local zone', pattern: /'lc:localZone'/, owners: ['src/zone/effective.ts'] },
+  {
+    what: 'the CSMS zone',
+    pattern: /'lc:zoneConfig'/,
+    owners: ['src/zone/effective.ts', 'src/mode/index.ts', 'src/device-model/variables.ts'],
+  },
+  { what: 'the admission choice', pattern: /'lc:admission'/, owners: ['src/bridge/admission.ts'] },
+  {
+    what: 'the uploaded server certificate',
+    pattern: /'lc:serverTlsEnc'/,
+    owners: ['src/lib/server-certificate.ts'],
+  },
   {
     what: "the bootstrap's mode",
     pattern: /bootstrap\.mode\b/,
