@@ -142,6 +142,8 @@ let sent: { stationId: string; payload: Record<string, unknown> }[];
 let replyOf: (stationId: string) => Reply;
 let statuses: Record<string, unknown>[];
 let config: string | undefined;
+/** How the balancer reads the stored configuration; a test may make it throw. */
+let readConfig: () => string | undefined;
 let log: ReturnType<typeof memoryLogger>;
 
 /** The kW a sent station limit holds (A per phase on 230 V, three phases). */
@@ -191,7 +193,7 @@ function build(): LoadBalancer {
     store,
     state,
     config: {
-      read: () => config,
+      read: () => readConfig(),
       write: (json) => {
         config = json;
         return Promise.resolve();
@@ -223,6 +225,7 @@ beforeEach(async () => {
   replyOf = () => 'Accepted';
   statuses = [];
   config = undefined;
+  readConfig = () => config;
   log = memoryLogger();
   lb = build();
   await lb.init();
@@ -239,6 +242,132 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
     await run();
     expect(sent).toEqual([]);
     expect(await lb.onBudget(budgetRequest(10))).toBe('Rejected');
+  });
+
+  describe('U4 (F1): an unreadable stored configuration holds every member at 0 kW', () => {
+    /** Restarts the balancer over a stored configuration that cannot be used. */
+    async function restartHeld(read: () => string | undefined): Promise<void> {
+      lb.close();
+      readConfig = read;
+      sent = [];
+      statuses = [];
+      lb = build();
+      await lb.init();
+    }
+
+    function held(): [string, number, unknown][] {
+      return sent.map((s) => {
+        const profile = s.payload['chargingProfile'] as {
+          chargingSchedule: {
+            chargingRateUnit: unknown;
+            chargingSchedulePeriod: { limit: number }[];
+          }[];
+        };
+        const schedule = profile.chargingSchedule[0];
+        return [
+          s.stationId,
+          schedule?.chargingSchedulePeriod[0]?.limit ?? Number.NaN,
+          schedule?.chargingRateUnit,
+        ];
+      });
+    }
+
+    const cases: [string, () => string | undefined][] = [
+      ['unreadable JSON', () => '{"schemaVersion":1,'],
+      [
+        'a stored body that fails the schema',
+        () => JSON.stringify({ ...zoneConfig(), schemaVersion: 2 }),
+      ],
+      [
+        'a store read error',
+        () => {
+          throw new Error('store read failed');
+        },
+      ],
+    ];
+
+    for (const [name, read] of cases) {
+      it(`${name}: every connected member gets a 0 kW limit, the budget counts as 0`, async () => {
+        await restartHeld(read);
+        startSession('CS1', 'T1');
+        await run();
+        expect(held()).toEqual([
+          ['CS1', 0, 'W'],
+          ['CS2', 0, 'W'],
+        ]);
+        expect(lb.zoneBudgetKw()).toBe(0);
+        expect(statuses.at(-1)).toMatchObject({
+          configHash: null,
+          budgetKw: 0,
+          bounded: true,
+          countedKw: 0,
+        });
+        expect(await lb.onBudget(budgetRequest(20))).toBe('Rejected');
+        expect(log.lines().some((l) => String(l['msg']).includes('held at 0 kW'))).toBe(true);
+        // A valid configuration from the CSMS ends the hold.
+        sent = [];
+        expect(await lb.onZoneConfig(zoneConfig())).toBe('Accepted');
+        await run(10_000);
+        expect(lb.zoneBudgetKw()).toBe(50);
+        expect(heldTotal()).toBeGreaterThan(0);
+      });
+    }
+
+    it('a held member keeps the profile id and unit its record shows, and an accepted hold is not resent', async () => {
+      await lb.onZoneConfig(zoneConfig());
+      startSession('CS1', 'T1');
+      startSession('CS2', 'T2');
+      await run();
+      expect(heldTotal()).toBeGreaterThan(0);
+      expect(sent.map((s) => (s.payload['chargingProfile'] as { id: number }).id)).toEqual([
+        100, 100,
+      ]);
+      await restartHeld(() => 'not json');
+      await run();
+      expect(held()).toEqual([
+        ['CS1', 0, 'A'],
+        ['CS2', 0, 'A'],
+      ]);
+      expect(sent.map((s) => (s.payload['chargingProfile'] as { id: number }).id)).toEqual([
+        100, 100,
+      ]);
+      sent = [];
+      await run(10_000);
+      expect(sent).toEqual([]);
+    });
+
+    it('a station offline at the hold is held once it connects, a refusal waits for its backoff', async () => {
+      state.disconnected('CS2');
+      replyOf = (id) => (id === 'CS1' ? 'Rejected' : 'Accepted');
+      await restartHeld(() => 'not json');
+      await run();
+      expect(held()).toEqual([['CS1', 0, 'W']]);
+      expect(statuses.at(-1)).toMatchObject({ bounded: false });
+      sent = [];
+      state.connected('CS2');
+      await run(1_000);
+      expect(held()).toEqual([['CS2', 0, 'W']]);
+    });
+
+    it('I3: each hold is recorded before it is sent, and a failed write sends nothing', async () => {
+      await restartHeld(() => 'not json');
+      store.log.length = 0;
+      await run();
+      expect(store.log.slice(0, 3)).toEqual(['write', 'send CS1', 'send CS2']);
+      await restartHeld(() => 'not json');
+      store.records = { version: store.records.version, value: '[]' };
+      store.failWrites = true;
+      await run();
+      expect(sent).toEqual([]);
+    });
+
+    it('a controller that never stored a configuration sends no limits', async () => {
+      await restartHeld(() => undefined);
+      startSession('CS1', 'T1');
+      await run();
+      expect(sent).toEqual([]);
+      expect(statuses).toEqual([]);
+    });
   });
 
   it('refuses an invalid zone configuration and keeps the last valid one', async () => {

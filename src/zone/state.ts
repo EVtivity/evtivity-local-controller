@@ -115,6 +115,11 @@ export class ZoneState {
     return this.#online.has(stationId);
   }
 
+  /** The members connected now. */
+  online(): string[] {
+    return [...this.#online];
+  }
+
   sessions(stationId: string): ZoneSession[] {
     return [...(this.#sessions.get(stationId)?.values() ?? [])];
   }

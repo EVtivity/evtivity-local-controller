@@ -36,6 +36,7 @@ import { sendStationLimit, type CallMember, type LimitReply } from '../zone/limi
 import type { ZoneState } from '../zone/state.js';
 import { ZoneBudget, type BudgetStore } from './zone-budget.js';
 import { ZoneRecords, type ZoneRecordStore } from './zone-records.js';
+import { readStoredZone, validZone, type StoredZone } from './stored-zone.js';
 import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
 
 /**
@@ -123,7 +124,7 @@ function isBudgetProfile(profile: Record<string, unknown>): boolean {
 export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   const records = new ZoneRecords(o.store);
   const budget = new ZoneBudget(o.store);
-  let config: ZoneConfig | null = null;
+  let stored: StoredZone = { kind: 'none' };
   let running: Promise<void> | null = null;
   let again = false;
   let closed = false;
@@ -131,7 +132,10 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   /** 1.6 members held in a cut-off reserve (OCPP ids): whether their reserve limit holds. */
   const reserve = new Map<string, boolean>();
 
-  const zoneKw = (): number => (config == null ? 0 : budget.zoneBudgetKw(rootKw(config.root)));
+  const zoneKw = (): number => {
+    const zone = validZone(stored);
+    return zone == null ? 0 : budget.zoneBudgetKw(rootKw(zone.root));
+  };
   const soon = (): void => {
     if (!closed) o.scheduler.after(0, () => void runCycle(o.scheduler.now()));
   };
@@ -152,17 +156,6 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       ceilings.set(station.stationId, evses);
     }
     o.state.setCeilings(ceilings);
-  };
-
-  const loadConfig = (): void => {
-    const raw = o.config.read();
-    if (raw === undefined) return;
-    try {
-      config = parseZoneConfig(JSON.parse(raw));
-    } catch {
-      // fail-open: an unreadable stored configuration is none; the CSMS sends it again.
-      config = null;
-    }
   };
 
   const withReplies = (
@@ -204,7 +197,12 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     nowMs: number,
   ): Record<string, unknown> => {
     const byId = new Map(entries.map((e) => [e.stationDbId, e]));
-    const members = config == null ? [] : configStations(config.root);
+    const zone = validZone(stored);
+    // Held (U4): the configuration is unknown, so the members are the stations the hold limits.
+    const members =
+      zone == null
+        ? entries.map((e) => ({ id: e.stationDbId, stationId: e.stationId }))
+        : configStations(zone.root);
     const list = members.map((m) => {
       const entry = byId.get(m.id);
       const kw = entry == null ? null : mightEnforceKw(entry, { nowMs });
@@ -217,7 +215,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     );
     return {
       schemaVersion: 1,
-      configHash: config?.hash ?? null,
+      configHash: zone?.hash ?? null,
       budgetKw,
       bounded: countedKw != null && countedKw <= budgetKw + EPSILON_KW,
       countedKw,
@@ -226,8 +224,9 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   };
 
   const cycle = async (nowMs: number): Promise<void> => {
-    if (!o.active() || config == null) return;
-    const zone = config;
+    if (!o.active() || stored.kind === 'none') return;
+    if (stored.kind === 'unreadable') return hold(nowMs);
+    const zone = stored.zone;
     const read = await records.read();
     let version = read.version;
     const booted = new Set(o.state.takeBooted());
@@ -378,6 +377,95 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     o.reportStatus(statusOf(entries, o.scheduler.now()));
   };
 
+  /** The unit a held member gets: the one its record last went out in, A after a W refusal. */
+  const holdUnit = (entry: AppliedAllocation | undefined): 'A' | 'W' => {
+    if (entry?.rejectedUnits?.includes('W') === true) return 'A';
+    if (entry?.rejectedUnits?.includes('A') === true) return 'W';
+    return entry?.limit.sentKw != null && entry.limit.sentInW !== true ? 'A' : 'W';
+  };
+
+  /**
+   * U4 (F1): the stored configuration is unreadable, so the zone tree is unknown and its budget
+   * counts as 0. Every connected member is held at 0 kW under the profile id and in the unit its
+   * record shows (a member without a record: the default id, in W), each limit recorded before it
+   * is sent (I3). The members keep their records, so a valid configuration starts from them.
+   */
+  const hold = async (nowMs: number): Promise<void> => {
+    const read = await records.read();
+    let version = read.version;
+    const booted = new Set(o.state.takeBooted());
+    const previous = expireWaits(read.entries, nowMs).map((e) =>
+      booted.has(e.stationId) ? { ...e, limit: limitTransition(e.limit, { type: 'boot' }) } : e,
+    );
+    const byStation = new Map(previous.map((e) => [e.stationId, e]));
+    const stationIds = [...new Set([...byStation.keys(), ...o.state.online()])].sort();
+    const applied: AppliedAllocation[] = stationIds.map((stationId) => {
+      const prev = byStation.get(stationId);
+      return {
+        stationId,
+        stationDbId: prev?.stationDbId ?? stationId,
+        allocatedKw: 0,
+        limit: prev?.limit ?? UNKNOWN_LIMIT,
+        ...(prev?.rejectedUnits != null ? { rejectedUnits: prev.rejectedUnits } : {}),
+        ...(prev?.acceptedUnits != null ? { acceptedUnits: prev.acceptedUnits } : {}),
+      };
+    });
+    const now = new Date(nowMs);
+    const commands: StationCommand[] = [];
+    for (const entry of applied) {
+      if (!o.state.isOnline(entry.stationId)) continue;
+      const prev = byStation.get(entry.stationId);
+      const record = prev?.limit;
+      if (record != null && limitInBackoff(record, nowMs)) continue;
+      if (
+        record?.state === 'accepted' &&
+        record.sentKw != null &&
+        Math.abs(record.sentKw) <= EPSILON_KW &&
+        nowMs - (record.acceptedAtMs ?? 0) < LOAD_MANAGEMENT_REFRESH_MS
+      ) {
+        continue;
+      }
+      const unit = holdUnit(prev);
+      const profileId =
+        record?.sentProfileIds != null && record.sentProfileIds.length > 0
+          ? Math.min(...record.sentProfileIds)
+          : LOAD_MANAGEMENT_PROFILE_ID;
+      const previousKw = mightEnforceKw(prev, { nowMs });
+      commands.push({
+        stationDbId: entry.stationDbId,
+        stationId: entry.stationId,
+        commandId: randomUUID(),
+        kw: 0,
+        target: 'station',
+        profileId,
+        ...(unit === 'W' ? { watts: true } : {}),
+        ...(previousKw != null ? { previousKw } : {}),
+        // A 0 kW limit is 0 in every unit; voltage and phases do not change it.
+        payload: buildLoadManagementProfile(0, now, {
+          rateUnit: unit,
+          voltageV: 230,
+          phases: 3,
+          profileId,
+        }),
+      });
+    }
+    let entries = entriesForCuts(applied, previous, commands, new Set(), nowMs);
+    version = await records.write(version, entries);
+    const replies = await send(commands);
+    entries = withReplies(entries, commands, replies, o.scheduler.now());
+    await records.write(version, entries);
+    // A 1.6 member in a cut-off reserve is in force once its 0 kW hold is accepted.
+    const byId = new Map(entries.map((e) => [e.stationId, e.limit]));
+    for (const stationId of reserve.keys()) {
+      const record = byId.get(stationId);
+      reserve.set(
+        stationId,
+        record?.state === 'accepted' && record.sentKw != null && record.sentKw <= EPSILON_KW,
+      );
+    }
+    o.reportStatus(statusOf(entries, o.scheduler.now()));
+  };
+
   const runCycle = (nowMs: number): Promise<void> => {
     if (running != null) {
       again = true;
@@ -409,8 +497,14 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
 
   return {
     async init() {
-      loadConfig();
-      applyCeilings(config);
+      stored = readStoredZone(() => o.config.read());
+      if (stored.kind === 'unreadable') {
+        o.logger.error(
+          { reason: stored.reason },
+          'stored zone configuration unreadable; every member held at 0 kW until the CSMS sends one',
+        );
+      }
+      applyCeilings(validZone(stored));
       await budget.load();
     },
     runCycle,
@@ -419,7 +513,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       const parsed = parseZoneConfig(data);
       if (parsed == null) return 'Rejected';
       await o.config.write(JSON.stringify(data), parsed.hash);
-      config = parsed;
+      stored = { kind: 'valid', zone: parsed };
       applyCeilings(parsed);
       o.logger.info({ hash: parsed.hash }, 'zone configuration stored');
       soon();
@@ -427,13 +521,14 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     },
     async onBudget(request) {
       const profile = request['chargingProfile'] as Record<string, unknown> | undefined;
-      if (!o.active() || config == null || request['evseId'] !== 0 || profile == null) {
+      const zone = validZone(stored);
+      if (!o.active() || zone == null || request['evseId'] !== 0 || profile == null) {
         return 'Rejected';
       }
       // I14 (review M1): only the CSMS load management profile is the budget; any other profile
       // (another id or stack level, a credit with validTo, another purpose) is refused.
       if (!isBudgetProfile(profile)) return 'Rejected';
-      const root = config.root;
+      const root = zone.root;
       const schedule = (
         profile['chargingSchedule'] as { chargingRateUnit?: unknown }[] | undefined
       )?.[0];
@@ -461,7 +556,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     idle: () => running ?? Promise.resolve(),
     cutOffLimits: {
       putInForce(stationId: string): Promise<CutOffLimitState> {
-        if (!o.active() || config == null) return Promise.resolve('not_needed');
+        if (!o.active() || stored.kind === 'none') return Promise.resolve('not_needed');
         if (!reserve.has(stationId)) {
           reserve.set(stationId, false);
           soon();

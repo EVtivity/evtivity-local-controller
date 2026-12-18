@@ -204,6 +204,41 @@ const MUTATIONS: Mutation[] = [
     to: '    return null;',
     tests: START,
   },
+  {
+    name: 'Z29 an unreadable stored configuration sends no limits (U4, F1)',
+    file: 'src/load-balancer/index.ts',
+    from: "    if (stored.kind === 'unreadable') return hold(nowMs);",
+    to: "    if (stored.kind === 'unreadable') return;",
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'Z30 stored text that is not JSON counts as no configuration (U4, F1)',
+    file: 'src/load-balancer/stored-zone.ts',
+    from: "    return { kind: 'unreadable', reason: 'not JSON' };",
+    to: "    return { kind: 'none' };",
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'Z31 a stored body that fails the schema counts as no configuration (U4, F1)',
+    file: 'src/load-balancer/stored-zone.ts',
+    from: "    ? { kind: 'unreadable', reason: 'not a valid zone configuration' }",
+    to: "    ? { kind: 'none' }",
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'Z32 a store read error counts as no configuration (U4, F1)',
+    file: 'src/load-balancer/stored-zone.ts',
+    from: '    raw = read();\n  } catch (err) {\n    return {',
+    to: "    raw = read();\n  } catch (err) {\n    if (err != null) return { kind: 'none' };\n    return {",
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'Z33 a held member is sent its hold before the record (U4, I3)',
+    file: 'src/load-balancer/index.ts',
+    from: '    version = await records.write(version, entries);\n    const replies = await send(commands);',
+    to: '    const replies = await send(commands);\n    version = await records.write(version, entries);',
+    tests: ['src/load-balancer/index.test.ts'],
+  },
 ];
 
 runMutations(MUTATIONS, process.argv);
