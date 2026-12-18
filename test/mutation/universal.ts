@@ -274,15 +274,15 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM36 keys that differ only in case are two keys (parser differential)',
     file: 'src/lib/json-strict.ts',
-    from: ".normalize('NFC').toLowerCase();",
-    to: ';',
+    from: '        const key = raw.toLowerCase();',
+    to: '        const key = raw;',
     tests: ['src/lib/json-strict.test.ts'],
   },
   {
     name: 'UM37 non-canonical numbers pass (parser differential)',
     file: 'src/lib/json-strict.ts',
-    from: "      if (!CANONICAL_NUMBER.test(token) || token === '-0') return true;",
-    to: '',
+    from: "      if (token === '-0' || !(integer ? CANONICAL_INTEGER : CANONICAL_NUMBER).test(token)) {",
+    to: '      if (false) {',
     tests: ['src/lib/json-strict.test.ts'],
   },
   {
@@ -346,6 +346,48 @@ const MUTATIONS: Mutation[] = [
     to: '      true ? 0 :',
     tests: [],
     command: INTEGRATION('admin'),
+  },
+  {
+    name: 'UM46 a fraction passes in an integer field (review High)',
+    file: 'src/lib/json-strict.ts',
+    from: '      const integer = field !== null && INTEGER_FIELDS.has(field);',
+    to: '      const integer = false;',
+    tests: ['src/lib/json-strict.test.ts'],
+  },
+  {
+    name: 'UM47 a non-ASCII key passes (review Medium)',
+    file: 'src/lib/json-strict.ts',
+    from: '        if (!/^[\\x20-\\x7e]*$/.test(raw)) return true;\n',
+    to: '',
+    tests: ['src/lib/json-strict.test.ts'],
+  },
+  {
+    name: 'UM48 parallel sign-in attempts are counted after the check (review Medium)',
+    file: 'src/admin/auth.ts',
+    from: '    const reserved = this.#reserve(address);\n    const stored = this.#store.internal(ADMIN_ACCOUNT_KEY);\n    let account',
+    to: '    const reserved = 0;\n    const stored = this.#store.internal(ADMIN_ACCOUNT_KEY);\n    let account',
+    tests: ['src/admin/auth.test.ts'],
+  },
+  {
+    name: 'UM49 a first-run code is taken twice',
+    file: 'src/admin/auth.ts',
+    from: '    this.#code = undefined;\n',
+    to: '',
+    tests: ['src/admin/auth.test.ts'],
+  },
+  {
+    name: 'UM50 an idle session lives on',
+    file: 'src/admin/auth.ts',
+    from: 'now - session.lastSeenAtMs >= SESSION_IDLE_MS ||',
+    to: 'false ||',
+    tests: ['src/admin/auth.test.ts'],
+  },
+  {
+    name: 'UM51 LC_ADMIN_RESET keeps the sessions',
+    file: 'src/admin/auth.ts',
+    from: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });\n    this.#sessions.clear();",
+    to: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });",
+    tests: ['src/admin/auth.test.ts'],
   },
 ];
 

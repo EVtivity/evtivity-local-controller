@@ -158,18 +158,32 @@ export class AdminAuth {
     return Math.max(ownWait, globalWait);
   }
 
-  #failed(address: string): void {
+  /**
+   * Counts an attempt as a failure before its password check runs (one synchronous step with the
+   * wait check), so parallel attempts during the argon2 verify are all counted (review). A
+   * success refunds it. Returns the global entry for the refund.
+   */
+  #reserve(address: string): number {
     const now = this.#now();
     const count = (this.#failures.get(address)?.count ?? 0) + 1;
     const wait =
       count < FREE_FAILURES ? 0 : Math.min(MAX_WAIT_MS, 1000 * 2 ** (count - FREE_FAILURES));
     this.#failures.set(address, { count, until: now + wait });
     this.#globalFailures.push(now);
+    return now;
+  }
+
+  /** A successful attempt: its address starts over and its global entry goes. */
+  #refund(address: string, at: number): void {
+    this.#failures.delete(address);
+    const index = this.#globalFailures.lastIndexOf(at);
+    if (index >= 0) this.#globalFailures.splice(index, 1);
   }
 
   async signIn(user: string, password: string, address: string): Promise<SignInResult> {
     const wait = this.#waitMs(address);
     if (wait > 0) return { ok: false, reason: 'wait', retryAfterMs: wait };
+    const reserved = this.#reserve(address);
     const stored = this.#store.internal(ADMIN_ACCOUNT_KEY);
     let account: { user?: unknown; hash?: unknown } = {};
     try {
@@ -181,10 +195,9 @@ export class AdminAuth {
     const hash = typeof account.hash === 'string' ? account.hash : await this.#dummy;
     const matches = await verifyPassword(password, hash);
     if (!matches || account.user !== user || typeof account.hash !== 'string') {
-      this.#failed(address);
       return { ok: false, reason: 'invalid' };
     }
-    this.#failures.delete(address);
+    this.#refund(address, reserved);
     const token = randomBytes(32).toString('base64url');
     const now = this.#now();
     const session: AdminSession = {
@@ -222,10 +235,11 @@ export class AdminAuth {
   /** Checks the password of the signed-in account again (a mode switch, a forced action). */
   async confirm(password: string, address: string): Promise<boolean> {
     if (this.#waitMs(address) > 0) return false;
+    const reserved = this.#reserve(address);
     const stored = this.#store.internal(ADMIN_ACCOUNT_KEY);
     const hash = stored === undefined ? undefined : (JSON.parse(stored) as { hash?: unknown }).hash;
     const ok = typeof hash === 'string' && (await verifyPassword(password, hash));
-    if (!ok) this.#failed(address);
+    if (ok) this.#refund(address, reserved);
     return ok;
   }
 
