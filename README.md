@@ -136,8 +136,9 @@ Universal mode:
 1. Start the controller with a bootstrap file that names no CSMS.
 2. Open `https://<gateway>:9443/` in a browser on the site network.
 3. Enter the first-run code from the file the controller wrote next to its store, and choose the admin password.
-4. Set the CSMS, the stations or the panel layout, and upload the server certificate.
-5. Point the stations at the controller. They keep their identity and password at the CSMS.
+4. Set the CSMS, the stations or the panel layout, and upload the server certificate. A stored panel layout turns power sharing on.
+5. For offline RFID authorization, add `AuthorizationCache` to `Functions` on the Offline page. A new controller only relays (`Proxy`).
+6. Point the stations at the controller. They keep their identity and password at the CSMS.
 
 EVtivity mode:
 

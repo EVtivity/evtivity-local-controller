@@ -37,11 +37,11 @@ Lost the password: restart the controller with `LC_ADMIN_RESET` set to a value i
 
 ## Pages (Universal mode)
 
-- **Status**: mode, CSMS, reachability, admitted and connected stations, the zone budget and queued messages.
+- **Status**: mode, CSMS, reachability, admitted and connected stations, power sharing on or off, the zone budget and queued messages.
 - **CSMS**: the CSMS URL (`wss://`) and its root CA. Applies after a restart. The bootstrap's CSMS, when it names one, wins.
 - **Members**: the station list, or open admission (any station the CSMS accepts, up to 200 at once). With a panel layout, exactly its stations are admitted and open admission is off.
-- **Panel Layout**: the electrical tree, edited node by node: a service transformer or a panel on top, sub-panels, circuits and stations. The budget is the top node's continuous capacity. Every edit is kept as a draft; a draft that forms a valid layout replaces the one in use. **Remove Layout** holds every station at 0 kW while power sharing is on. **Use Top Node Capacity** drops a budget kept from EVtivity mode. JSON import and export are on the same page.
-- **Offline**: `AcceptConnectionWithoutAuthentication`, `LocalBootNotificationResponse`, `CredentialsCacheLifeTime` and `OfflineTxForUnknownIdEnabled`.
+- **Panel Layout**: the electrical tree, edited node by node: a service transformer or a panel on top, sub-panels, circuits and stations. The budget is the top node's continuous capacity. Every edit is kept as a draft; a draft that forms a valid layout replaces the one in use. A stored layout turns power sharing on. **Remove Layout** turns it off and holds every station at 0 kW until you store a new layout or turn on open admission; the controller never releases a station to its full rating by itself. **Use Top Node Capacity** drops a budget kept from EVtivity mode. JSON import and export are on the same page.
+- **Offline**: `Functions`, `AcceptConnectionWithoutAuthentication`, `LocalBootNotificationResponse`, `CredentialsCacheLifeTime` and `OfflineTxForUnknownIdEnabled`. `Functions` is `Proxy` on a new store: the controller only relays, with no offline RFID authorization. Add `AuthorizationCache` or `LocalAuthorizationList` here. `LocalLoadBalancing` follows the panel layout: storing a layout adds it in place of `Proxy`, it stays while a removed layout holds the stations at 0 kW, and open admission after a removed layout takes it out. The page refuses to add or remove it by hand.
 - **Certificate**: the station-facing server certificate and key. It must match, be valid now and name the `OcppLcUrl` host.
 - **Held Messages**: transaction messages the CSMS refused. Retry or export them. They are never deleted.
 - **Updates**: an image `repository@sha256:digest` for the host update helper, installed when no station charges. No CSMS hears the controller's own update in Universal mode: the controller logs each status.

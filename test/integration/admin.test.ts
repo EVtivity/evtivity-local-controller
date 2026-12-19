@@ -247,6 +247,50 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     expect((rows ?? []).some((r) => r.event === 'layout_removed')).toBe(true);
   });
 
+  it('a stored layout turns power sharing on and its removal off with the hold (owner decision 2026-12-19)', async () => {
+    // A new store: Functions Proxy.
+    const client = await start();
+    await setUp(client);
+    expect((await client.send('GET', '/')).body).toContain('Power sharing</th><td>off');
+    const csrf = await client.csrf('/layout');
+    const stored = await client.send('POST', '/layout', {
+      csrf,
+      version: await version(client),
+      layout: JSON.stringify(LAYOUT),
+    });
+    expect(stored.status).toBe(200);
+    expect(lc?.controller.deviceModel.functions()).toEqual(['LocalLoadBalancing']);
+    expect((await client.send('GET', '/')).body).toContain('Power sharing</th><td>on');
+    expect((await client.send('GET', '/layout')).body).toContain('Power sharing: on');
+    // The Offline page cannot take power sharing out while the layout is stored.
+    const off = await client.send('POST', '/offline', {
+      csrf,
+      'LocalController.Functions': 'AuthorizationCache',
+    });
+    expect(off.status).toBe(400);
+    expect(off.body).toContain('the panel layout turns power sharing');
+    expect(lc?.controller.deviceModel.functions()).toEqual(['LocalLoadBalancing']);
+    // The other functions it still sets.
+    const cache = await client.send('POST', '/offline', {
+      csrf,
+      'LocalController.Functions': 'LocalLoadBalancing,AuthorizationCache',
+    });
+    expect(cache.status).toBe(200);
+    expect(
+      (await client.send('POST', '/layout/remove', { csrf, version: await version(client) }))
+        .status,
+    ).toBe(200);
+    // Off, with every station held at 0 kW: LocalLoadBalancing stays while the hold runs.
+    expect((await client.send('GET', '/')).body).toContain(
+      'Power sharing</th><td>off (every station held at 0 kW until a panel layout is stored)',
+    );
+    expect(lc?.controller.zoneBudgetKw()).toBe(0);
+    expect(lc?.controller.deviceModel.functions()).toEqual([
+      'LocalLoadBalancing',
+      'AuthorizationCache',
+    ]);
+  });
+
   it('needs the password for the certificate and writes one attempt row per address and window (M4, M5)', async () => {
     const client = await start();
     await setUp(client);

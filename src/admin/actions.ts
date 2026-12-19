@@ -25,6 +25,8 @@ import {
 export const STALE_LAYOUT = 'the layout changed since you opened it; open it again';
 import { readStoredZone } from '../load-balancer/stored-zone.js';
 import type { Logger } from '../lib/logger.js';
+import { parseFunctions } from '../device-model/variables.js';
+import { layoutFunctions, powerSharingLabel, setLayoutFunctions } from '../zone/power-sharing.js';
 import type { LayoutDraft } from './layout-editor.js';
 import type { AdminActions } from './server.js';
 
@@ -79,7 +81,25 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       d.dropCredentials(id);
     }
   };
+  const storedZone = () => readStoredZone(() => d.deviceModel.internal(LOCAL_ZONE_KEY));
+  const universal = (): boolean => d.mode.controllerMode() === 'universal';
+  /** Universal mode: `Functions` follows the stored layout (owner decision 2026-12-19). */
+  const matchFunctions = async (): Promise<void> => {
+    if (!universal()) return;
+    const functions = layoutFunctions(
+      d.deviceModel.functions().join(','),
+      storedZone().kind !== 'none',
+    );
+    if (functions !== null) await setLayoutFunctions(d.deviceModel, functions, d.logger);
+  };
+  const powerSharing = (): string =>
+    powerSharingLabel(
+      d.mode.controllerMode(),
+      universal() ? storedZone() : readStoredZone(() => undefined),
+      d.deviceModel.hasFunction('LocalLoadBalancing'),
+    );
   return {
+    powerSharing,
     mode: () => ({
       running: d.mode.controllerMode(),
       next: d.mode.nextMode(),
@@ -92,6 +112,7 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       Admission: d.admission.kind(),
       'Admitted stations': d.admission.list().join(', ') || 'none',
       'Connected stations': d.members.stationIds().sort().join(', ') || 'none',
+      'Power sharing': powerSharing(),
       'Zone budget (kW)': d.balancer.zoneBudgetKw().toFixed(1),
       'Queued messages': String(d.queueDepth()),
     }),
@@ -126,7 +147,10 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         [ADMISSION_KEY]: open ? 'open' : 'list',
         ...(open && zone === LAYOUT_REMOVED ? { [LOCAL_ZONE_KEY]: '' } : {}),
       });
-      if (open && zone === LAYOUT_REMOVED) d.balancer.reload();
+      if (open && zone === LAYOUT_REMOVED) {
+        await matchFunctions();
+        d.balancer.reload();
+      }
       await d.memberList.replace(parsed);
       enforceAdmission();
       return null;
@@ -159,6 +183,8 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         ...(compiled.ok ? { [LOCAL_ZONE_KEY]: JSON.stringify(compiled.body) } : {}),
       });
       if (!compiled.ok) return compiled.problems;
+      // The layout turns power sharing on: LocalLoadBalancing in place of Proxy.
+      await matchFunctions();
       d.balancer.reload();
       enforceAdmission();
       return [];
@@ -179,6 +205,10 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         [LOCAL_LAYOUT_KEY]: '',
         [LOCAL_ZONE_KEY]: LAYOUT_REMOVED,
       });
+      // Power sharing reads off, and the cycle keeps every member at 0 kW (U4) until a layout
+      // is stored again: the stations are never released to their rating. LocalLoadBalancing
+      // stays in Functions while that hold runs.
+      await matchFunctions();
       d.balancer.reload();
       enforceAdmission();
       return [];
@@ -207,6 +237,15 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         OFFLINE_VARIABLES.map(([c, v]) => [`${c}.${v}`, d.deviceModel.value(c, v) ?? '']),
       ),
     async setOffline(values) {
+      const submitted = values['LocalController.Functions'];
+      if (universal() && submitted !== undefined) {
+        const sharing = parseFunctions(submitted).includes('LocalLoadBalancing');
+        if (sharing !== (storedZone().kind !== 'none')) {
+          return [
+            'LocalController.Functions: in Universal mode the panel layout turns power sharing (LocalLoadBalancing) on and off; store or remove the layout instead',
+          ];
+        }
+      }
       const data = OFFLINE_VARIABLES.flatMap(([c, v]) => {
         const value = values[`${c}.${v}`];
         return value === undefined

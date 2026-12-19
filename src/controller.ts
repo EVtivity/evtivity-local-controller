@@ -51,6 +51,8 @@ import { MemberTakeover } from './zone/takeover.js';
 import { ProfileReports } from './zone/profile-reports.js';
 import { SERVER_TLS_KEY, parseStoredServerTls } from './lib/server-certificate.js';
 import { ZoneState } from './zone/state.js';
+import { layoutFunctions, powerSharingActive, setLayoutFunctions } from './zone/power-sharing.js';
+import { readStoredZone } from './load-balancer/stored-zone.js';
 
 /** How often the LC checks whether its server certificate needs renewal (D12). */
 export const LC_CERTIFICATE_CHECK_MS = 6 * 60 * 60 * 1000;
@@ -192,6 +194,16 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     keys.csmsCa ?? (sources.csmsFromStore ? deviceModel.internal(CSMS_CA_KEY) : undefined);
   const csmsConfigured = csmsUrl !== undefined && csmsCa !== undefined;
   logger.info({ mode, source: modeState.source(), csmsConfigured }, 'controller mode');
+  // Universal mode: the panel layout drives power sharing (owner decision 2026-12-19). A store
+  // from before, or one an EVtivity-mode run left, may name other functions: match them to the
+  // stored layout once, so the Offline page shows what runs.
+  if (mode === 'universal') {
+    const functions = layoutFunctions(
+      deviceModel.functions().join(','),
+      readStoredZone(() => sources.zoneText(deviceModel)).kind !== 'none',
+    );
+    if (functions !== null) await setLayoutFunctions(deviceModel, functions, logger);
+  }
   let stopped = false;
   // Store quota (plan 7.9, F14): at 80 percent a security event, at 100 percent the LC.140 drops,
   // no new offline station, and the stations answered locally are closed so they queue themselves.
@@ -300,7 +312,12 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       read: () => sources.zoneText(deviceModel),
       write: (json, hash) => sources.storeZone(deviceModel, json, hash),
     },
-    active: () => deviceModel.hasFunction('LocalLoadBalancing'),
+    active: () =>
+      powerSharingActive(
+        mode,
+        readStoredZone(() => sources.zoneText(deviceModel)),
+        deviceModel.hasFunction('LocalLoadBalancing'),
+      ),
     linkUp: budgetLinkUp,
     call: (stationId, action, payload) => {
       const session = members.session(stationId);

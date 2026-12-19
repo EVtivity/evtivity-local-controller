@@ -21,7 +21,7 @@ import { connectStation } from '../../src/testing/station.js';
 import { callMember, thirdPartyCsms } from '../../src/testing/third-party-csms.js';
 import { LAYOUT } from '../../src/testing/layout.js';
 import { compileLocalLayout } from '../../src/zone/local-layout.js';
-import { CSMS_ZONE_KEY } from '../../src/zone/effective.js';
+import { CSMS_ZONE_KEY, LAYOUT_REMOVED } from '../../src/zone/effective.js';
 import { MODES } from '../../src/testing/modes.js';
 
 const FUNCTIONS = {
@@ -204,6 +204,62 @@ function plainStation(action: string): unknown {
   }
   return { status: 'Accepted' };
 }
+
+// Owner decision 2026-12-19: in Universal mode the panel layout drives power sharing. Found on
+// the beta chaos stack: a stored layout on a new store (Functions Proxy) limited no station, so
+// four EVSEs on a 40 A layout drew about 140 A.
+describe('Universal mode: the panel layout turns power sharing on (owner decision 2026-12-19)', () => {
+  /** A Universal-mode controller on a new store's functions (Proxy), with `zone` stored. */
+  function startProxy(zone: string, reuse?: { dir: string; storeKey: Buffer }) {
+    return startTestController({
+      pki,
+      csmsUrl: csms.url,
+      mode: 'universal',
+      ...(reuse === undefined ? { seed: { 'lc:localZone': zone } } : { reuse }),
+    });
+  }
+
+  it('limits the layout stations although Functions was Proxy, and keeps doing so after a restart', async () => {
+    lc = await startProxy(localZone());
+    expect(lc.controller.deviceModel.functions()).toContain('LocalLoadBalancing');
+    expect(lc.controller.deviceModel.functions()).not.toContain('Proxy');
+    let one = await station('CS01');
+    if (!one.ok) throw new Error('CS01 refused');
+    let limits = limitsOf(one.socket);
+    startTx(one.socket, 'TX1');
+    await waitFor(() => (limits.at(-1) ?? 0) > 0, 'a limit while charging', 20_000);
+    // Never above the EVSE rating (31 A) nor the 63 A circuit at 80 percent.
+    expect(limits.every((l) => l <= 31 + 0.01)).toBe(true);
+    // A restart reads the same stored layout: power sharing stays on.
+    const first = lc;
+    one.socket.close();
+    await first.stopKeepingStore();
+    lc = await startProxy(localZone(), { dir: first.dir, storeKey: first.storeKey });
+    one = await station('CS01');
+    if (!one.ok) throw new Error('CS01 refused after the restart');
+    limits = limitsOf(one.socket);
+    startTx(one.socket, 'TX2');
+    await waitFor(() => limits.length > 0, 'a limit after the restart', 20_000);
+    expect(limits.every((l) => l <= 31 + 0.01)).toBe(true);
+  });
+
+  it('a removed layout holds the stations at 0 kW on a Proxy store, never at their rating', async () => {
+    lc = await startTestController({
+      pki,
+      csmsUrl: csms.url,
+      mode: 'universal',
+      seed: { 'lc:localZone': LAYOUT_REMOVED, 'lc:memberList': JSON.stringify(['CS01']) },
+    });
+    // A Proxy controller sends no call of its own: the hold needs LocalLoadBalancing.
+    expect(lc.controller.deviceModel.functions()).toEqual(['LocalLoadBalancing']);
+    const one = await station('CS01');
+    if (!one.ok) throw new Error('CS01 refused');
+    const limits = limitsOf(one.socket);
+    startTx(one.socket, 'TX1');
+    await waitFor(() => limits.length > 0, 'the hold', 20_000);
+    expect(limits.every((l) => l === 0)).toBe(true);
+  });
+});
 
 // The zone, the guard and the takeover are shared code: they run in both modes (owner
 // requirement). Universal mode stores the compiled local layout and meets a third-party CSMS;

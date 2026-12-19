@@ -32,6 +32,8 @@ import {
 export interface AdminActions {
   mode(): { running: ControllerMode; next: ControllerMode; fixed: boolean };
   status(): Record<string, string>;
+  /** "on" or "off": the panel layout in Universal mode, the CSMS in EVtivity mode. */
+  powerSharing(): string;
   csms(): { url: string | null; fromBootstrap: boolean };
   setCsms(url: string, caPem: string): Promise<string | null>;
   members(): { admission: string; list: string[]; open: boolean };
@@ -346,12 +348,13 @@ export class AdminServer {
       case '/layout':
         ok(
           'Panel Layout',
-          renderLayoutEditor(
-            actions.layoutDraft(),
-            csrf,
-            actions.layoutStatus(),
-            actions.layoutVersion(),
-          ),
+          `<p>Power sharing: ${esc(actions.powerSharing())}</p>` +
+            renderLayoutEditor(
+              actions.layoutDraft(),
+              csrf,
+              actions.layoutStatus(),
+              actions.layoutVersion(),
+            ),
         );
         return;
       case '/layout.json':
@@ -370,7 +373,10 @@ export class AdminServer {
               `<p><label>${esc(k)} <input name="${esc(k)}" value="${esc(v)}"></label></p>`,
           )
           .join('');
-        ok('Offline', form('/offline', csrf, inputs, 'Save'));
+        ok(
+          'Offline',
+          `${universal ? '<p class="note">LocalLoadBalancing follows the panel layout: storing a layout adds it, and it stays while a removed layout holds the stations at 0 kW. Open admission after a removed layout takes it out.</p>' : ''}${form('/offline', csrf, inputs, 'Save')}`,
+        );
         return;
       }
       case '/certificate':

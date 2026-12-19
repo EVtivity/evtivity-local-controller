@@ -388,7 +388,7 @@ export function renderLayoutEditor(
         `<p><textarea name="layout">${esc(draft === null ? '' : JSON.stringify(draft, null, 2))}</textarea></p>`,
         'Import JSON',
       ),
-    '<h2>Remove the layout</h2><p>While power sharing is on, every station is then held at 0 kW until you store a new layout or turn power sharing off on the Offline page. The controller never releases a station to its full rating by itself.</p>' +
+    '<h2>Remove the layout</h2><p>Power sharing then reads off, and every station is held at 0 kW until you store a new layout or turn on open admission on the Members page. The controller never releases a station to its full rating by itself.</p>' +
       form('/layout/remove', csrf, '', 'Remove Layout'),
     form(
       '/budget',
