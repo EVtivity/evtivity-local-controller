@@ -48,6 +48,20 @@ describe('room for a member at its rating (U5, Task 13)', () => {
     );
   });
 
+  it('focused review M-A: a lifted member with no rating counts at least what it might enforce, never 0', () => {
+    const unrated = structuredClone(root);
+    const visit = (node: typeof root): void => {
+      for (const s of node.stations)
+        if (s.stationId === 'CS02') (s as { maxPowerKw: number }).maxPowerKw = 0;
+      node.children.forEach(visit);
+    };
+    visit(unrated);
+    expect(roomForRating(unrated, 'CS01', [accepted('CS02', 13)], 69, 0)).toBe(false);
+    expect(roomForRating(unrated, 'CS01', [accepted('CS02', 13)], 69, 0, new Set(['CS02']))).toBe(
+      false,
+    );
+  });
+
   it('a member outside the zone needs no room', () => {
     expect(roomForRating(root, 'CS77', [], 0, 0)).toBe(true);
   });

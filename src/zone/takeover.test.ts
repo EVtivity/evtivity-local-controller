@@ -11,6 +11,7 @@ import {
   LOCAL_GENERATION_PROFILE_ID,
   MemberTakeover,
   TAKEOVER_RETRY_MS,
+  TAKEOVER_WAIT_MS,
   leadsLocalGeneration,
   zeroLocalGeneration,
 } from './takeover.js';
@@ -121,6 +122,7 @@ function station(protocol = 'ocpp2.1', profiles: StationProfile[] = [OURS, FOREI
       p.stackLevel === OURS.stackLevel &&
       p.evse === 0 &&
       state.ownAcceptedAt >= sinceMs,
+    limitAccepted: (_id, sinceMs) => state.ownAcceptedAt >= sinceMs,
     pin: (id) => {
       state.pinned.add(id);
       return `t-${id}`;
@@ -226,12 +228,20 @@ describe('member takeover (review H1, safety spec U11)', () => {
     expect(state.pinned.has('CS1')).toBe(false);
   });
 
-  it('third review M1: the controller limit accepted before this limited period counts as foreign', async () => {
-    const { state, takeover } = station('ocpp2.0.1', [OURS]);
+  it('focused review L-B: before the first accepted limit of the period it waits, then owns its profile and clears nothing', async () => {
+    const { state, scheduler, takeover } = station('ocpp2.0.1', [OURS]);
     state.ownAcceptedAt = -1;
     takeover.check('CS1');
     await settle();
-    expect(state.lifted).toEqual([`{"chargingProfileId":${String(LOAD_MANAGEMENT_PROFILE_ID)}}`]);
+    expect(state.calls.some((c) => c.startsWith('GetChargingProfiles'))).toBe(false);
+    expect(state.pinned.has('CS1')).toBe(true);
+    // The cycle has the limit accepted: the next try reads and finds only the controller's own.
+    state.ownAcceptedAt = 1;
+    scheduler.advance(TAKEOVER_WAIT_MS);
+    await settle();
+    expect(state.lifted).toEqual([]);
+    expect(state.profiles).toEqual([OURS]);
+    expect(state.pinned.has('CS1')).toBe(false);
   });
 
   it('third review M1: a LocalGeneration profile that reuses the controller id is replaced by the 0 kW one above it', async () => {

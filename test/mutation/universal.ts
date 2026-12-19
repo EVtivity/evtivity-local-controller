@@ -510,7 +510,7 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM68 the takeover releases a member it did not take over (H1)',
     file: 'src/zone/takeover.ts',
-    from: '    if (ok && this.#o.limits(stationId)) {',
+    from: '    if (ok === true && this.#o.limits(stationId)) {',
     to: '    if (true) {',
     tests: ['src/zone/takeover.test.ts'],
   },
@@ -803,8 +803,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM108 another lifted member counts at its accepted limit (third review H1)',
     file: 'src/load-balancer/clear-room.ts',
-    from: '    atRating.has(id) ? (ratings.get(id) ?? null) : mightEnforceKw(byStation.get(id), { nowMs });',
-    to: '    mightEnforceKw(byStation.get(id), { nowMs });',
+    from: '    if (!atRating.has(id)) return might;',
+    to: '    return might;',
     tests: ['src/load-balancer/clear-room.test.ts', 'src/load-balancer/index.test.ts'],
   },
   {
@@ -826,8 +826,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM112 the takeover owns a limit accepted before this period (third review M1)',
     file: 'src/load-balancer/index.ts',
-    from: '        (entry.limit.acceptedAtMs ?? Number.NEGATIVE_INFINITY) >= sinceMs',
-    to: '        true',
+    from: '    (entry.limit.acceptedAtMs ?? Number.NEGATIVE_INFINITY) >= sinceMs;',
+    to: '    true;',
     tests: ['src/load-balancer/index.test.ts'],
   },
   {
@@ -850,6 +850,34 @@ const MUTATIONS: Mutation[] = [
     from: "    if (!v16 && (req.id === LOCAL_GENERATION_PROFILE_ID || req.purpose === 'LocalGeneration')) {",
     to: '    if (false) {',
     tests: ['src/zone/member-guard.test.ts'],
+  },
+  {
+    name: 'UM116 a member whose send ended counts at its accepted limit at once (focused review M-B)',
+    file: 'src/load-balancer/index.ts',
+    from: '        pin.acceptFromCycle !== undefined || [...pin.holds].some((t) => !roomWaiters.has(t));',
+    to: '        false || [...pin.holds].some((t) => !roomWaiters.has(t));',
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'UM117 a lifted member with no rating counts at 0 kW (focused review M-A)',
+    file: 'src/load-balancer/clear-room.ts',
+    from: '    const kw = Math.max(ceiling, might ?? ceiling);\n    return kw > 0 ? kw : null;',
+    to: '    return other?.maxPowerKw ?? 0;',
+    tests: ['src/load-balancer/clear-room.test.ts'],
+  },
+  {
+    name: 'UM118 during a hold the controller disowns its own hold profile (focused review L-A)',
+    file: 'src/load-balancer/index.ts',
+    from: '            ? holdRate(entry).profileId',
+    to: '            ? undefined',
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'UM119 the takeover judges ownership before the first accepted limit (focused review L-B)',
+    file: 'src/zone/takeover.ts',
+    from: "    if (!this.#o.limitAccepted(stationId, since)) return 'wait';",
+    to: '',
+    tests: ['src/zone/takeover.test.ts'],
   },
 ];
 

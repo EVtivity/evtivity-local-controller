@@ -278,6 +278,21 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
       expect(started).toBe(false);
     });
 
+    it('focused review L-A: during a hold the controller owns its accepted hold profile', async () => {
+      await restartHeld(() => 'not json');
+      startSession('CS1', 'T1');
+      await run();
+      const sentId = (
+        sent.find((x) => x.stationId === 'CS1')?.payload['chargingProfile'] as {
+          id: number;
+        }
+      ).id;
+      const hold = { id: sentId, purpose: 'ChargingStationMaxProfile', stackLevel: 1, evse: 0 };
+      expect(lb.limitAcceptedSince('CS1', 0)).toBe(true);
+      expect(lb.ownsLimitProfile('CS1', hold, 0)).toBe(true);
+      expect(lb.ownsLimitProfile('CS1', { ...hold, id: sentId + 1 }, 0)).toBe(false);
+    });
+
     function held(): [string, number, unknown][] {
       return sent.map((s) => {
         const profile = s.payload['chargingProfile'] as {
@@ -573,6 +588,36 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
       expect(next.started).toBe(false);
       one.finish();
       await one.result;
+      for (let i = 0; i < 4; i++) await run(10_000);
+      expect(next.started).toBe(true);
+      expect(await other).toEqual({ sent: true, value: undefined });
+    });
+
+    it('focused review M-B: a member whose send ended counts at its rating until a later cycle has its limit back', async () => {
+      await lb.onZoneConfig(zoneConfig());
+      await run();
+      const one = lift(scheduler.now() + 120_000);
+      const next = { started: false };
+      const other = lb.liftLimit('CS2', scheduler.now() + 120_000, () => {
+        next.started = true;
+        return Promise.resolve();
+      });
+      await run(10_000);
+      expect(one.started()).toBe(true);
+      // A cycle starts and waits on its replies; CS1's send ends meanwhile.
+      let open: () => void = () => undefined;
+      replyGate = new Promise((resolve) => {
+        open = resolve;
+      });
+      lb.trigger();
+      scheduler.advance(0);
+      one.finish();
+      await one.result;
+      open();
+      replyGate = undefined;
+      await lb.idle();
+      // That cycle's accepted CS1 limit predates the end of the send: CS2 still waits.
+      expect(next.started).toBe(false);
       for (let i = 0; i < 4; i++) await run(10_000);
       expect(next.started).toBe(true);
       expect(await other).toEqual({ sent: true, value: undefined });

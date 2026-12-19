@@ -469,6 +469,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     readProfiles: (id, purpose) =>
       profileReports.read(id, purpose, (action, payload) => callMember(id, action, payload)),
     ownsLimit: (id, profile, sinceMs) => balancer.ownsLimitProfile(id, profile, sinceMs),
+    limitAccepted: (id, sinceMs) => balancer.limitAcceptedSince(id, sinceMs),
     pin: (id) => balancer.pin(id),
     release: (id, token) => {
       balancer.unpin(id, token);

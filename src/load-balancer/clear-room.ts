@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { AppliedAllocation } from '@evtivity/load-rules/load-limit-records';
-import { mightEnforceKw } from '@evtivity/load-rules/load-limit-might';
+import { mightEnforceKw, stationMaximumKw } from '@evtivity/load-rules/load-limit-might';
 import type { HierarchyNode } from '@evtivity/load-rules/load-management-model';
 import { nodeCapacityKw, ownFixedKw } from '@evtivity/load-rules/load-management-rules';
 import { conductorFactor } from '@evtivity/load-rules/load-allocation';
@@ -108,10 +108,20 @@ export function roomForRating(
   const ratingKw = station?.maxPowerKw ?? 0;
   if (!(ratingKw > 0)) return false;
   const byStation = new Map(entries.map((e) => [e.stationId, e]));
-  const ratings = new Map(configStations(root).map((s) => [s.stationId, s.maxPowerKw]));
-  /** What another member counts at: its rating while it is lifted, else what it might enforce. */
-  const otherKw = (id: string): number | null =>
-    atRating.has(id) ? (ratings.get(id) ?? null) : mightEnforceKw(byStation.get(id), { nowMs });
+  const stations = new Map(configStations(root).map((s) => [s.stationId, s]));
+  /**
+   * What another member counts at: what it might enforce, and while it is lifted at least its
+   * ceiling (`stationMaximumKw`, the circuit when no rating is set). A lifted member with no
+   * ceiling above 0 counts as unknown: no room (focused review M-A).
+   */
+  const otherKw = (id: string): number | null => {
+    const might = mightEnforceKw(byStation.get(id), { nowMs });
+    if (!atRating.has(id)) return might;
+    const other = stations.get(id);
+    const ceiling = other === undefined ? 0 : stationMaximumKw(other);
+    const kw = Math.max(ceiling, might ?? ceiling);
+    return kw > 0 ? kw : null;
+  };
   for (const node of path) {
     let counted = ratingKw + subtreeFixedKw(node);
     for (const other of configStations(node).map((s) => s.stationId)) {

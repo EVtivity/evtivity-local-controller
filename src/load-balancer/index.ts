@@ -108,6 +108,8 @@ export interface LoadBalancer {
    * limit accepted since `sinceMs`.
    */
   ownsLimitProfile(stationId: string, profile: StationProfile, sinceMs: number): boolean;
+  /** True once the member's limit was accepted since `sinceMs` (the takeover waits for it). */
+  limitAcceptedSince(stationId: string, sinceMs: number): boolean;
   /** Every profile id the controller may hold on a member (the guard's refusals). */
   controllerProfileIds(stationId: string): Set<number>;
   /**
@@ -254,6 +256,11 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       if (entry?.limit.state === 'accepted') pins.delete(stationId);
     }
   };
+  /** True when the entry's limit was accepted at or after `sinceMs`. */
+  const acceptedSince = (entry: AppliedAllocation | undefined, sinceMs: number): boolean =>
+    entry?.limit.state === 'accepted' &&
+    (entry.limit.acceptedAtMs ?? Number.NEGATIVE_INFINITY) >= sinceMs;
+
   /** Pins the member and resolves a token once there is room for its rating (see liftLimit). */
   /**
    * Lifts wait in line (third review H1): only the first waiter is pinned, so the cycle makes
@@ -763,18 +770,29 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       return configStations(stored.zone.root).some((s) => s.stationId === stationId);
     },
     ownsLimitProfile(stationId, profile, sinceMs) {
-      const zone = validZone(stored);
-      const station =
-        zone == null ? undefined : configStations(zone.root).find((s) => s.stationId === stationId);
       const entry = lastEntries.find((e) => e.stationId === stationId);
+      const zone = validZone(stored);
+      // The id the cycle sends the member now: the zone's, or during a hold the hold's
+      // (focused review L-A).
+      const expectedId =
+        zone != null
+          ? configStations(zone.root).find((s) => s.stationId === stationId)?.profileId
+          : stored.kind === 'unreadable'
+            ? holdRate(entry).profileId
+            : undefined;
       return (
-        station !== undefined &&
-        profile.id === station.profileId &&
+        expectedId !== undefined &&
+        profile.id === expectedId &&
         LIMIT_PURPOSES.has(profile.purpose) &&
         profile.stackLevel === LOAD_MANAGEMENT_STACK_LEVEL &&
         profile.evse === 0 &&
-        entry?.limit.state === 'accepted' &&
-        (entry.limit.acceptedAtMs ?? Number.NEGATIVE_INFINITY) >= sinceMs
+        acceptedSince(entry, sinceMs)
+      );
+    },
+    limitAcceptedSince(stationId, sinceMs) {
+      return acceptedSince(
+        lastEntries.find((e) => e.stationId === stationId),
+        sinceMs,
       );
     },
     controllerProfileIds(stationId) {

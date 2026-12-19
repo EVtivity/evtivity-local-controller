@@ -347,8 +347,12 @@ describe.each(MODES)('$name mode', (mode) => {
       // H1 and U11: on joining, the member's station maximum profiles are read (none here, so
       // nothing is cleared) and its smart charging read before it counts below its rating.
       await waitFor(() => calls1.some((c) => c.action === 'GetVariables'), 'the takeover');
-      expect(calls1[0]?.action).toBe('GetChargingProfiles');
-      expect(calls1[0]?.payload).toMatchObject({
+      // The takeover reads only once the member's limit is accepted (focused review L-B).
+      const read = calls1.find((c) => c.action === 'GetChargingProfiles');
+      expect(calls1.findIndex((c) => c.action === 'SetChargingProfile')).toBeLessThan(
+        calls1.findIndex((c) => c.action === 'GetChargingProfiles'),
+      );
+      expect(read?.payload).toMatchObject({
         chargingProfile: { chargingProfilePurpose: 'ChargingStationMaxProfile' },
       });
       expect(calls1.some((c) => c.action === 'ClearChargingProfile')).toBe(false);
@@ -711,30 +715,22 @@ describe.each(MODES)('$name mode', (mode) => {
       ]);
     }, 90_000);
 
-    it('third review M1: a station maximum that reuses the controller id at another level is cleared by its id', async () => {
+    it('third review M1: a station maximum that reuses the controller id at another level never survives', async () => {
       lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
       const spoof = foreignMax(false);
       spoof.profile['id'] = 1_000_000_000;
       spoof.profile['stackLevel'] = 9;
       const one = await sim('CS01', 'ocpp2.1', [spoof]);
       await sim('CS02', 'ocpp2.1');
+      // The controller's own limit under that id replaces it (K01.FR.05); a spoof still found
+      // after that is cleared by its id. Either way only the controller's level-1 profile stays.
       await waitFor(
-        () =>
-          one.station.calls.some(
-            (c) =>
-              c.action === 'ClearChargingProfile' &&
-              c.payload['chargingProfileId'] === 1_000_000_000,
-          ),
-        'the clear of the profile reusing the controller id',
+        () => lc?.logLines().some((l) => l['msg'] === 'member taken over') === true,
+        'the takeover',
         30_000,
       );
-      await waitFor(
-        () =>
-          one.station.profiles.every(
-            (p) => p.profile['stackLevel'] !== 9 || p.profile['id'] !== 1_000_000_000,
-          ),
-        'the spoofed profile gone',
-      );
+      const left = one.station.profiles.filter((p) => p.profile['id'] === 1_000_000_000);
+      expect(left.map((p) => p.profile['stackLevel'])).toEqual([1]);
     });
 
     it('H1: a member with smart charging off has it turned on before it counts below its rating', async () => {

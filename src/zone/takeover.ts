@@ -13,6 +13,9 @@ import type { ReadPurpose } from './profile-reports.js';
  */
 export const LOCAL_GENERATION_PROFILE_ID = LOAD_MANAGEMENT_PROFILE_ID - 1;
 
+/** How long a takeover waits for the period's first accepted limit before it reads again. */
+export const TAKEOVER_WAIT_MS = 2_000;
+
 /** How long a takeover that failed waits before it runs again. */
 export const TAKEOVER_RETRY_MS = 30_000;
 
@@ -46,6 +49,11 @@ export interface TakeoverOptions {
    * the controller uses is foreign.
    */
   ownsLimit(stationId: string, profile: StationProfile, sinceMs: number): boolean;
+  /**
+   * True once the member's limit was accepted since `sinceMs`: before that the controller's own
+   * profile cannot be told from a foreign one, so the takeover waits (focused review L-B).
+   */
+  limitAccepted(stationId: string, sinceMs: number): boolean;
   /** Counts the member at its rating until `release` (the zone's pin). */
   pin(stationId: string): string;
   release(stationId: string, token: string): void;
@@ -151,7 +159,7 @@ export class MemberTakeover {
   }
 
   async #run(stationId: string, token: string, epoch: number): Promise<void> {
-    let ok = false;
+    let ok: boolean | 'wait' = false;
     try {
       ok = await this.#takeOver(stationId);
     } catch (err) {
@@ -162,7 +170,7 @@ export class MemberTakeover {
       this.check(stationId);
       return;
     }
-    if (ok && this.#o.limits(stationId)) {
+    if (ok === true && this.#o.limits(stationId)) {
       this.#done.add(stationId);
       this.#running.delete(stationId);
       this.#o.release(stationId, token);
@@ -171,20 +179,23 @@ export class MemberTakeover {
     }
     // Still pinned at its rating: try again later while it stays connected and limited.
     this.#retry.get(stationId)?.cancel();
-    const timer = this.#o.scheduler.after(TAKEOVER_RETRY_MS, () => {
-      this.#retry.delete(stationId);
-      if (!this.#current(stationId, token, epoch)) return;
-      if (!this.#o.connected(stationId) || !this.#o.limits(stationId)) {
-        this.#running.delete(stationId);
-        this.#o.release(stationId, token);
-        return;
-      }
-      void this.#run(stationId, token, epoch);
-    });
+    const timer = this.#o.scheduler.after(
+      ok === 'wait' ? TAKEOVER_WAIT_MS : TAKEOVER_RETRY_MS,
+      () => {
+        this.#retry.delete(stationId);
+        if (!this.#current(stationId, token, epoch)) return;
+        if (!this.#o.connected(stationId) || !this.#o.limits(stationId)) {
+          this.#running.delete(stationId);
+          this.#o.release(stationId, token);
+          return;
+        }
+        void this.#run(stationId, token, epoch);
+      },
+    );
     this.#retry.set(stationId, timer);
   }
 
-  async #takeOver(stationId: string): Promise<boolean> {
+  async #takeOver(stationId: string): Promise<boolean | 'wait'> {
     const protocol = this.#o.protocolOf(stationId);
     if (protocol === 'ocpp1.6') {
       const cleared = await this.#o.clear(stationId, {
@@ -195,6 +206,7 @@ export class MemberTakeover {
     }
     const v21 = protocol === 'ocpp2.1';
     const since = this.#since.get(stationId) ?? this.#o.now();
+    if (!this.#o.limitAccepted(stationId, since)) return 'wait';
     const ours = (p: StationProfile): boolean => this.#o.ownsLimit(stationId, p, since);
     const maxes = await this.#o.readProfiles(stationId, 'ChargingStationMaxProfile');
     for (const foreign of maxes.filter((p) => !ours(p))) {
