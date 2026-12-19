@@ -8,35 +8,51 @@ import type { StoredZone } from '../load-balancer/stored-zone.js';
 import type { ControllerMode } from '../mode/index.js';
 
 /**
- * Whether the zone cycle runs (owner decision 2026-12-19). In Universal mode the panel layout
- * decides: a stored layout turns power sharing on, and a removed layout keeps the U4 hold (every
- * member at 0 kW) instead of releasing the members to their rating. An unreadable stored zone
- * runs too (fail closed). Only a store with no layout at all (`none`) leaves it off. In EVtivity
- * mode the CSMS decides through `LocalLoadBalancing` in `LocalController.Functions`.
+ * The functions that run (owner decision 2026-12-19), the one source for the zone cycle, the
+ * bridge's Proxy check, the authorization functions and the pages. In Universal mode the panel
+ * layout decides power sharing: while a layout is stored, or a removed layout's U4 hold runs (an
+ * unreadable stored zone too, fail closed), `LocalLoadBalancing` runs in place of `Proxy`
+ * whatever the stored `LocalController.Functions` holds; with no layout at all it does not run.
+ * A Proxy controller sends no call of its own, so a stored layout beside a stored `Proxy` must
+ * still run as not Proxy, or neither the limits nor the 0 kW hold could go out. In EVtivity mode
+ * the CSMS decides: the stored functions run as they are.
  *
- * Before this, Universal mode also read `LocalLoadBalancing`, which a new store does not hold
- * (`Proxy`): a stored layout limited no station, and the stations drew their full rating.
+ * Before this, Universal mode read `LocalLoadBalancing` from the stored functions, which a new
+ * store does not hold (`Proxy`): a stored layout limited no station, and the stations drew their
+ * full rating.
  */
+export function effectiveFunctions(
+  mode: ControllerMode,
+  zone: StoredZone,
+  stored: readonly LcFunction[],
+): LcFunction[] {
+  if (mode !== 'universal') return [...stored];
+  const matched = layoutFunctions(stored.join(','), zone.kind !== 'none');
+  return matched === null ? [...stored] : parseFunctions(matched);
+}
+
+/** Whether the zone cycle runs: `LocalLoadBalancing` among the functions that run. */
 export function powerSharingActive(
   mode: ControllerMode,
   zone: StoredZone,
-  hasLocalLoadBalancing: boolean,
+  stored: readonly LcFunction[],
 ): boolean {
-  return mode === 'universal' ? zone.kind !== 'none' : hasLocalLoadBalancing;
+  return effectiveFunctions(mode, zone, stored).includes('LocalLoadBalancing');
 }
 
 /**
- * The Status and Layout pages' line. A removed layout reads off, with the hold it keeps.
+ * The Status and Layout pages' line, from the same functions the cycle runs. A removed layout
+ * reads off, with the hold it keeps.
  */
 export function powerSharingLabel(
   mode: ControllerMode,
   zone: StoredZone,
-  hasLocalLoadBalancing: boolean,
+  stored: readonly LcFunction[],
 ): string {
   if (mode === 'universal' && zone.kind === 'unreadable') {
     return 'off (every station held at 0 kW until a panel layout is stored)';
   }
-  return powerSharingActive(mode, zone, hasLocalLoadBalancing) ? 'on' : 'off';
+  return powerSharingActive(mode, zone, stored) ? 'on' : 'off';
 }
 
 /**
@@ -59,9 +75,10 @@ export function layoutFunctions(current: string, limiting: boolean): string | nu
 }
 
 /**
- * Stores `functions` as `LocalController.Functions` through the device model's own validation.
- * Returns the problem, or null. A refused write changes nothing: power sharing follows the
- * stored layout either way (`powerSharingActive`), only the Offline page would show the old value.
+ * Stores `functions` as `LocalController.Functions` through the device model's own validation,
+ * so the Offline page shows what runs. Returns the problem, or null. A refused or failed write
+ * leaves the stored value behind, but nothing reads it alone in Universal mode: the cycle, the
+ * bridge and the pages read `effectiveFunctions`, which follows the stored layout.
  */
 export async function setLayoutFunctions(
   deviceModel: DeviceModel,

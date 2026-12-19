@@ -51,8 +51,9 @@ import { MemberTakeover } from './zone/takeover.js';
 import { ProfileReports } from './zone/profile-reports.js';
 import { SERVER_TLS_KEY, parseStoredServerTls } from './lib/server-certificate.js';
 import { ZoneState } from './zone/state.js';
-import { layoutFunctions, powerSharingActive, setLayoutFunctions } from './zone/power-sharing.js';
+import { effectiveFunctions, layoutFunctions, setLayoutFunctions } from './zone/power-sharing.js';
 import { readStoredZone } from './load-balancer/stored-zone.js';
+import type { LcFunction } from './device-model/variables.js';
 
 /** How often the LC checks whether its server certificate needs renewal (D12). */
 export const LC_CERTIFICATE_CHECK_MS = 6 * 60 * 60 * 1000;
@@ -197,6 +198,14 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   // Universal mode: the panel layout drives power sharing (owner decision 2026-12-19). A store
   // from before, or one an EVtivity-mode run left, may name other functions: match them to the
   // stored layout once, so the Offline page shows what runs.
+  // The functions that run, one source for the cycle, the bridge and the authorization paths.
+  const runningFunctions = (): LcFunction[] =>
+    effectiveFunctions(
+      mode,
+      readStoredZone(() => sources.zoneText(deviceModel)),
+      deviceModel.functions(),
+    );
+  const runs = (fn: LcFunction): boolean => runningFunctions().includes(fn);
   if (mode === 'universal') {
     const functions = layoutFunctions(
       deviceModel.functions().join(','),
@@ -272,8 +281,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   scheduler.after(60_000, purgeCredentials);
   const offlineQueue = new OfflineQueue(store);
   const authorizer = new LocalAuthorizer(store, {
-    listActive: () => deviceModel.hasFunction('LocalAuthorizationList'),
-    cacheActive: () => deviceModel.hasFunction('AuthorizationCache'),
+    listActive: () => runs('LocalAuthorizationList'),
+    cacheActive: () => runs('AuthorizationCache'),
     unknownAllowed: () => deviceModel.value('AuthCtrlr', 'OfflineTxForUnknownIdEnabled') === 'true',
     cacheLifetimeS: () => deviceModel.integer('AuthCacheCtrlr', 'LifeTime'),
     localNow: () => scheduler.now(),
@@ -312,12 +321,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       read: () => sources.zoneText(deviceModel),
       write: (json, hash) => sources.storeZone(deviceModel, json, hash),
     },
-    active: () =>
-      powerSharingActive(
-        mode,
-        readStoredZone(() => sources.zoneText(deviceModel)),
-        deviceModel.hasFunction('LocalLoadBalancing'),
-      ),
+    active: () => runs('LocalLoadBalancing'),
     linkUp: budgetLinkUp,
     call: (stationId, action, payload) => {
       const session = members.session(stationId);
@@ -385,7 +389,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       },
       acceptWithoutAuth: () =>
         deviceModel.value('LocalController', 'AcceptConnectionWithoutAuthentication') === 'true',
-      proxy: () => deviceModel.hasFunction('Proxy'),
+      proxy: () => runs('Proxy'),
       storeFull: () => storeFull,
     },
     cutOff,
@@ -406,7 +410,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   });
   function bridgeSession(pair: Parameters<SessionFactory>[0]): ReturnType<SessionFactory> {
     return createBridgeSession(pair, {
-      functions: () => deviceModel.functions(),
+      functions: runningFunctions,
       store,
       scheduler,
       logger,

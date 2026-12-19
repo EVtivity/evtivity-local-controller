@@ -10,7 +10,8 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { AdminClient } from '../../src/testing/admin-client.js';
 import { OWN_ID } from '../../src/testing/modes.js';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { DeviceModel } from '../../src/device-model/index.js';
 import type { WebSocket } from 'ws';
 import type { CsmsStub } from '../../src/testing/csms-stub.js';
 import { waitFor } from '../../src/testing/csms-stub.js';
@@ -75,7 +76,7 @@ let lc: TestController | undefined;
 
 beforeAll(async () => {
   pki = createTestPki();
-  csms = thirdPartyCsms({ pki, stations: { CS01: PASSWORD, CS02: PASSWORD } });
+  csms = thirdPartyCsms({ pki, stations: { CS01: PASSWORD, CS02: PASSWORD, CS03: PASSWORD } });
   await csms.start();
 });
 
@@ -209,6 +210,39 @@ function plainStation(action: string): unknown {
 // the beta chaos stack: a stored layout on a new store (Functions Proxy) limited no station, so
 // four EVSEs on a 40 A layout drew about 140 A.
 describe('Universal mode: the panel layout turns power sharing on (owner decision 2026-12-19)', () => {
+  /** Three 32 A stations on one 40 A circuit (100 percent continuous): 96 A of demand. */
+  function smallZone(): string {
+    const station = (stationId: string) => ({
+      stationId,
+      maxPowerKw: 22.08,
+      evses: [{ evseNumber: 1, kind: 'ac', ratingA: 32 }],
+    });
+    const compiled = compileLocalLayout({
+      strategy: 'equal_share',
+      root: {
+        type: 'panel',
+        id: 'main',
+        name: 'Main panel',
+        phases: 3,
+        voltageV: 230,
+        breakerRatingAmps: 40,
+        continuousLoadPercent: 100,
+        children: [
+          {
+            type: 'circuit',
+            id: 'c1',
+            name: 'Circuit 1',
+            breakerRatingAmps: 40,
+            continuousLoadPercent: 100,
+            stations: [station('CS01'), station('CS02'), station('CS03')],
+          },
+        ],
+      },
+    });
+    if (!compiled.ok) throw new Error(compiled.problems.join('; '));
+    return JSON.stringify(compiled.body);
+  }
+
   /** A Universal-mode controller on a new store's functions (Proxy), with `zone` stored. */
   function startProxy(zone: string, reuse?: { dir: string; storeKey: Buffer }) {
     return startTestController({
@@ -219,28 +253,63 @@ describe('Universal mode: the panel layout turns power sharing on (owner decisio
     });
   }
 
-  it('limits the layout stations although Functions was Proxy, and keeps doing so after a restart', async () => {
-    lc = await startProxy(localZone());
-    expect(lc.controller.deviceModel.functions()).toContain('LocalLoadBalancing');
-    expect(lc.controller.deviceModel.functions()).not.toContain('Proxy');
-    let one = await station('CS01');
-    if (!one.ok) throw new Error('CS01 refused');
-    let limits = limitsOf(one.socket);
-    startTx(one.socket, 'TX1');
-    await waitFor(() => (limits.at(-1) ?? 0) > 0, 'a limit while charging', 20_000);
-    // Never above the EVSE rating (31 A) nor the 63 A circuit at 80 percent.
-    expect(limits.every((l) => l <= 31 + 0.01)).toBe(true);
+  /** Connects CS01 to CS03, starts a transaction on each and returns their limit lists. */
+  async function chargeAll(): Promise<{ sockets: WebSocket[]; limits: number[][] }> {
+    const sockets: WebSocket[] = [];
+    const limits: number[][] = [];
+    for (const id of ['CS01', 'CS02', 'CS03']) {
+      const s = await station(id);
+      if (!s.ok) throw new Error(`${id} refused`);
+      sockets.push(s.socket);
+      limits.push(limitsOf(s.socket));
+      startTx(s.socket, `TX-${id}`);
+    }
+    return { sockets, limits };
+  }
+
+  /** The three stations together stay at or under the 40 A circuit. */
+  async function expectShared(limits: number[][]): Promise<void> {
+    await waitFor(
+      () => limits.every((l) => (l.at(-1) ?? 0) > 0),
+      'a limit on every charging station',
+      30_000,
+    );
+    const sum = limits.reduce((total, l) => total + (l.at(-1) ?? 0), 0);
+    expect(sum).toBeLessThanOrEqual(40 + 0.2);
+  }
+
+  it('shares a 40 A layout among three charging stations although Functions was Proxy, also after a restart', async () => {
+    lc = await startProxy(smallZone());
+    expect(lc.controller.deviceModel.functions()).toEqual(['LocalLoadBalancing']);
+    let run = await chargeAll();
+    await expectShared(run.limits);
     // A restart reads the same stored layout: power sharing stays on.
     const first = lc;
-    one.socket.close();
+    for (const socket of run.sockets) socket.close();
     await first.stopKeepingStore();
-    lc = await startProxy(localZone(), { dir: first.dir, storeKey: first.storeKey });
-    one = await station('CS01');
-    if (!one.ok) throw new Error('CS01 refused after the restart');
-    limits = limitsOf(one.socket);
-    startTx(one.socket, 'TX2');
-    await waitFor(() => limits.length > 0, 'a limit after the restart', 20_000);
-    expect(limits.every((l) => l <= 31 + 0.01)).toBe(true);
+    lc = await startProxy(smallZone(), { dir: first.dir, storeKey: first.storeKey });
+    run = await chargeAll();
+    await expectShared(run.limits);
+  });
+
+  it('review M1: a failed Functions write leaves Proxy stored, and the limits still go out', async () => {
+    const set = vi.spyOn(DeviceModel.prototype, 'set').mockImplementation((requests) =>
+      Promise.resolve(
+        requests.map((r) => ({
+          component: r.component,
+          variable: r.variable,
+          attributeStatus: 'Rejected' as const,
+        })),
+      ),
+    );
+    try {
+      lc = await startProxy(smallZone());
+      expect(lc.controller.deviceModel.functions()).toEqual(['Proxy']);
+      const run = await chargeAll();
+      await expectShared(run.limits);
+    } finally {
+      set.mockRestore();
+    }
   });
 
   it('a removed layout holds the stations at 0 kW on a Proxy store, never at their rating', async () => {
@@ -250,7 +319,7 @@ describe('Universal mode: the panel layout turns power sharing on (owner decisio
       mode: 'universal',
       seed: { 'lc:localZone': LAYOUT_REMOVED, 'lc:memberList': JSON.stringify(['CS01']) },
     });
-    // A Proxy controller sends no call of its own: the hold needs LocalLoadBalancing.
+    // A Proxy controller sends no call of its own: the hold runs with LocalLoadBalancing.
     expect(lc.controller.deviceModel.functions()).toEqual(['LocalLoadBalancing']);
     const one = await station('CS01');
     if (!one.ok) throw new Error('CS01 refused');

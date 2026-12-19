@@ -96,7 +96,7 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
     powerSharingLabel(
       d.mode.controllerMode(),
       universal() ? storedZone() : readStoredZone(() => undefined),
-      d.deviceModel.hasFunction('LocalLoadBalancing'),
+      d.deviceModel.functions(),
     );
   return {
     powerSharing,
