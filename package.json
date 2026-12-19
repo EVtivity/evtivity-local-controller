@@ -37,7 +37,7 @@
     "@evtivity/ocpp-protocol": "file:vendor/evtivity-ocpp-protocol-0.1.54.tgz",
     "better-sqlite3-multiple-ciphers": "13.2.0",
     "pino": "10.4.0",
-    "ws": "8.23.1",
+    "ws": "8.23.2",
     "zod": "4.6.7"
   },
   "devDependencies": {
