@@ -879,6 +879,22 @@ const MUTATIONS: Mutation[] = [
     to: '',
     tests: ['src/zone/takeover.test.ts'],
   },
+  {
+    name: 'UM120 a browser completes first-run setup and sign-in (Referrer-Policy keeps the Origin)',
+    file: 'src/admin/http.ts',
+    from: "    'referrer-policy': 'same-origin',",
+    to: "    'referrer-policy': 'no-referrer',",
+    tests: [],
+    command: INTEGRATION('admin-browser'),
+  },
+  {
+    name: 'UM121 the admin page never sends Referrer-Policy: no-referrer',
+    file: 'src/admin/http.ts',
+    from: "    'referrer-policy': 'same-origin',",
+    to: "    'referrer-policy': 'no-referrer',",
+    tests: [],
+    command: INTEGRATION('admin'),
+  },
 ];
 
 /**

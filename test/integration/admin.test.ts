@@ -98,6 +98,8 @@ describe('admin page first run and sign-in (plan 5.4, Task 17)', () => {
     expect(status.headers['content-security-policy']).toContain("frame-ancestors 'none'");
     expect(status.headers['cache-control']).toBe('no-store');
     expect(status.headers['x-content-type-options']).toBe('nosniff');
+    // no-referrer makes browsers post forms with `Origin: null`, which the CSRF check refuses.
+    expect(status.headers['referrer-policy']).toBe('same-origin');
   });
 
   it('answers an unknown name and a wrong password alike, and makes an address wait after 5 failures', async () => {
@@ -132,6 +134,10 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
           { origin: 'https://evil.test' },
         )
       ).status,
+    ).toBe(403);
+    // An opaque origin (what a no-referrer page or a sandboxed frame sends) is never this page.
+    expect(
+      (await client.send('POST', '/members', { csrf, list: 'CS01' }, { origin: 'null' })).status,
     ).toBe(403);
     const anonymous = new AdminClient(lc?.controller.adminPort ?? 0, pki.caCert);
     expect((await anonymous.send('POST', '/members', { csrf, list: 'CS01' })).status).toBe(403);

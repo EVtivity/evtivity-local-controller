@@ -42,13 +42,18 @@ export function cookie(req: IncomingMessage, name: string): string | undefined {
   return undefined;
 }
 
-/** Security headers of every answer (plan 5.4). */
+/**
+ * Security headers of every answer (plan 5.4). `Referrer-Policy: same-origin` sends no referrer to
+ * other sites while the browser keeps sending this page's real Origin on its own form posts, which
+ * the CSRF origin check needs. `no-referrer` would make Chromium send `Origin: null`, and the check
+ * refuses that.
+ */
 export function securityHeaders(): Record<string, string> {
   return {
     'content-security-policy':
       "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
     'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
+    'referrer-policy': 'same-origin',
     'cache-control': 'no-store',
     'strict-transport-security': 'max-age=31536000',
     'x-frame-options': 'DENY',
