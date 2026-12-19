@@ -29,6 +29,7 @@ import { parseFunctions } from '../device-model/variables.js';
 import { layoutFunctions, powerSharingLabel, setLayoutFunctions } from '../zone/power-sharing.js';
 import type { LayoutDraft } from './layout-editor.js';
 import type { AdminActions } from './server.js';
+import { admissionLabel, modeLabel } from './http.js';
 
 /** Store keys of the CSMS set up on the admin page (Universal mode). */
 export const CSMS_URL_KEY = 'lc:csmsUrl';
@@ -106,15 +107,25 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       fixed: d.mode.fixedByBootstrap(),
     }),
     status: () => ({
-      Mode: `${d.mode.controllerMode()} (next start: ${d.mode.nextMode()})`,
-      CSMS: d.csmsUrl ?? 'not set up',
-      'CSMS reachable': d.csmsReachable() ? 'yes' : 'no',
-      Admission: d.admission.kind(),
-      'Admitted stations': d.admission.list().join(', ') || 'none',
-      'Connected stations': d.members.stationIds().sort().join(', ') || 'none',
-      'Power sharing': powerSharing(),
+      Mode:
+        d.mode.nextMode() === d.mode.controllerMode()
+          ? modeLabel(d.mode.controllerMode())
+          : `${modeLabel(d.mode.controllerMode())}, ${modeLabel(d.mode.nextMode())} at the next start`,
+      CSMS: d.csmsUrl ?? 'Not set up',
+      'CSMS reachable': d.csmsReachable() ? 'Yes' : 'No',
+      Admission: admissionLabel(d.admission.kind()),
+      'Admitted stations': d.admission.list().join(', ') || 'None',
+      'Connected stations': d.members.stationIds().sort().join(', ') || 'None',
+      'Power sharing': powerSharing().replace(/^./, (c) => c.toUpperCase()),
       'Zone budget (kW)': d.balancer.zoneBudgetKw().toFixed(1),
       'Queued messages': String(d.queueDepth()),
+    }),
+    overview: () => ({
+      csmsReachable: d.csmsReachable(),
+      admitted: d.admission.list().length,
+      connected: d.members.stationIds().length,
+      budgetKw: d.balancer.zoneBudgetKw(),
+      queued: d.queueDepth(),
     }),
     csms: () => ({ url: d.csmsUrl ?? null, fromBootstrap: d.bootstrapCsmsUrl !== undefined }),
     async setCsms(url, caPem) {

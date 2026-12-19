@@ -100,6 +100,11 @@ describe('admin page first run and sign-in (plan 5.4, Task 17)', () => {
     expect(status.headers['x-content-type-options']).toBe('nosniff');
     // no-referrer makes browsers post forms with `Origin: null`, which the CSRF check refuses.
     expect(status.headers['referrer-policy']).toBe('same-origin');
+    // Styles come from the same-origin stylesheet only: the CSP allows no inline style.
+    expect(status.headers['content-security-policy']).toContain("style-src 'self';");
+    expect(status.headers['content-security-policy']).not.toContain('unsafe-inline');
+    expect(status.body).toContain('<link rel="stylesheet" href="/admin.css">');
+    expect(status.body).not.toMatch(/<style|style=/);
   });
 
   it('answers an unknown name and a wrong password alike, and makes an address wait after 5 failures', async () => {
@@ -116,6 +121,32 @@ describe('admin page first run and sign-in (plan 5.4, Task 17)', () => {
       await client.send('POST', '/sign-in', { user: 'admin', password: 'x' });
     const locked = await client.send('POST', '/sign-in', { user: 'admin', password: PASSWORD });
     expect(locked.status).toBe(429);
+  });
+});
+
+describe('admin page stylesheet (owner decision 2026-12-19)', () => {
+  it('serves the stylesheet same-origin under the CSP, before the first run and signed out', async () => {
+    const client = await start();
+    for (const signedIn of [false, true]) {
+      if (signedIn) await setUp(client);
+      const css = await client.send('GET', '/admin.css');
+      expect(css.status).toBe(200);
+      expect(css.headers['content-type']).toBe('text/css; charset=utf-8');
+      expect(css.headers['x-content-type-options']).toBe('nosniff');
+      expect(css.headers['content-security-policy']).toContain("style-src 'self';");
+      expect(css.body).toContain('prefers-color-scheme:dark');
+      const logo = await client.send('GET', '/logo.svg');
+      expect(logo.status).toBe(200);
+      expect(logo.headers['content-type']).toBe('image/svg+xml');
+      // The real EVtivity mark, byte for byte (assets/evtivity-logo.svg), never a redrawn one.
+      expect(logo.body).toBe(
+        readFileSync(join(import.meta.dirname, '../../assets/evtivity-logo.svg'), 'utf8'),
+      );
+    }
+    // It answers GET only: a POST to it is not a way around the origin and CSRF checks.
+    expect(
+      (await client.send('POST', '/admin.css', {}, { origin: 'https://evil.test' })).status,
+    ).toBe(403);
   });
 });
 
@@ -241,14 +272,19 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     ).toBe(200);
     const page = await client.send('GET', '/layout');
     expect(page.body).toContain('Row &lt;A&gt;');
-    expect(page.body).toContain('Layout in use: yes');
-    expect((await client.send('GET', '/')).body).toContain('layout');
+    expect(page.body).toContain('Layout in use: <span class="badge ok">Yes</span>');
+    expect((await client.send('GET', '/')).body).toContain(
+      'Admission</th><td>Stations of the panel layout',
+    );
     expect(lc?.controller.zoneBudgetKw()).toBeCloseTo(142.5, 6);
-    expect((await post('/layout/remove', {})).status).toBe(200);
+    // A removal needs its confirmation box: without it nothing changes.
+    expect((await post('/layout/remove', {})).status).toBe(400);
+    expect(lc?.controller.zoneBudgetKw()).toBeCloseTo(142.5, 6);
+    expect((await post('/layout/remove', { confirm: '1' })).status).toBe(200);
     // Power sharing holds every station at 0 kW: the budget counts as 0, no station is admitted
     // by the removed layout.
     expect(lc?.controller.zoneBudgetKw()).toBe(0);
-    expect((await client.send('GET', '/')).body).toContain('member_list');
+    expect((await client.send('GET', '/')).body).toContain('Admission</th><td>Station list');
     const rows = await lc?.controller.store.listAudit(50);
     expect((rows ?? []).some((r) => r.event === 'layout_removed')).toBe(true);
   });
@@ -257,7 +293,7 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     // A new store: Functions Proxy.
     const client = await start();
     await setUp(client);
-    expect((await client.send('GET', '/')).body).toContain('Power sharing</th><td>off');
+    expect((await client.send('GET', '/')).body).toContain('Power sharing</th><td>Off');
     const csrf = await client.csrf('/layout');
     const stored = await client.send('POST', '/layout', {
       csrf,
@@ -266,8 +302,10 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     });
     expect(stored.status).toBe(200);
     expect(lc?.controller.deviceModel.functions()).toEqual(['LocalLoadBalancing']);
-    expect((await client.send('GET', '/')).body).toContain('Power sharing</th><td>on');
-    expect((await client.send('GET', '/layout')).body).toContain('Power sharing: on');
+    expect((await client.send('GET', '/')).body).toContain('Power sharing</th><td>On');
+    expect((await client.send('GET', '/layout')).body).toContain(
+      'Power sharing: <span class="badge ok">On</span>',
+    );
     // The Offline page cannot take power sharing out while the layout is stored.
     const off = await client.send('POST', '/offline', {
       csrf,
@@ -283,12 +321,17 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     });
     expect(cache.status).toBe(200);
     expect(
-      (await client.send('POST', '/layout/remove', { csrf, version: await version(client) }))
-        .status,
+      (
+        await client.send('POST', '/layout/remove', {
+          csrf,
+          version: await version(client),
+          confirm: '1',
+        })
+      ).status,
     ).toBe(200);
     // Off, with every station held at 0 kW: LocalLoadBalancing stays while the hold runs.
     expect((await client.send('GET', '/')).body).toContain(
-      'Power sharing</th><td>off (every station held at 0 kW until a panel layout is stored)',
+      'Power sharing</th><td>Off (every station held at 0 kW until a panel layout is stored)',
     );
     expect(lc?.controller.zoneBudgetKw()).toBe(0);
     expect(lc?.controller.deviceModel.functions()).toEqual([
@@ -322,10 +365,16 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
       version: await version(client),
       layout: JSON.stringify(LAYOUT),
     });
-    await client.send('POST', '/layout/remove', { csrf, version: await version(client) });
+    await client.send('POST', '/layout/remove', {
+      csrf,
+      version: await version(client),
+      confirm: '1',
+    });
     const open = await client.send('POST', '/members', { csrf, list: '', open: '1' });
     expect(open.status).toBe(200);
-    expect((await client.send('GET', '/')).body).toContain('open');
+    expect((await client.send('GET', '/')).body).toContain(
+      'Admission</th><td>Any station the CSMS accepts',
+    );
   });
 
   it('switches the mode only with the password, and restarts', async () => {

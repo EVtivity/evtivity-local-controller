@@ -9,3 +9,4 @@ scripts
 *.md
 !package.json
 assets
+!assets/evtivity-logo.svg

@@ -882,6 +882,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       auth,
       actions,
       logger,
+      identity: bootstrap.identity,
       now: () => scheduler.now(),
     });
     adminPort = await admin.start();

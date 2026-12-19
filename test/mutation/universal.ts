@@ -895,6 +895,29 @@ const MUTATIONS: Mutation[] = [
     tests: [],
     command: INTEGRATION('admin'),
   },
+  {
+    name: 'UM122 a layout field label is not tied to its input',
+    file: 'src/admin/http.ts',
+    from: '<div class="field"><label for="${id}">',
+    to: '<div class="field"><label>',
+    tests: ['src/admin/layout-editor.test.ts'],
+  },
+  {
+    name: 'UM123 the admin page does not serve its stylesheet',
+    file: 'src/admin/server.ts',
+    from: "    if (req.method === 'GET' && path === STYLESHEET_PATH) {",
+    to: '    if (false) {',
+    tests: [],
+    command: INTEGRATION('admin'),
+  },
+  {
+    name: 'UM124 a layout removal applies without its confirmation box',
+    file: 'src/admin/server.ts',
+    from: "      body.get('confirm') !== '1'\n",
+    to: '      false\n',
+    tests: [],
+    command: INTEGRATION('admin'),
+  },
 ];
 
 /**

@@ -142,4 +142,28 @@ describe('panel layout editor (plan 5.2, Task 5)', () => {
     expect(html).toContain('&lt;b&gt;p&lt;/b&gt;');
     expect(html).toContain('value="tok&quot;en"');
   });
+
+  it('ties every field to its own label, with units and required marks (owner decision 2026-12-19)', () => {
+    const html = renderLayoutEditor(build(), 'tok', { active: true, problems: [] }, 3);
+    const controls = [...html.matchAll(/<(input|select|textarea)\b([^>]*)>/g)]
+      .map((m) => m[2] ?? '')
+      .filter((attrs) => !/type="hidden"/.test(attrs));
+    expect(controls.length).toBeGreaterThan(40);
+    const ids = controls.map((attrs) => /\bid="([^"]+)"/.exec(attrs)?.[1]);
+    // Every visible control has an id, each id once on the page.
+    expect(ids.every((id) => id !== undefined)).toBe(true);
+    expect(new Set(ids).size).toBe(ids.length);
+    const labelled = new Set([...html.matchAll(/<label for="([^"]+)"/g)].map((m) => m[1]));
+    expect(ids.filter((id) => !labelled.has(id))).toEqual([]);
+    // Labels name their unit and mark required fields; the breaker sits by its own input.
+    expect(html).toMatch(
+      /<label for="(f\d+)">Breaker rating <span class="unit">\(A\)<\/span> <span class="req" aria-hidden="true">\*<\/span><\/label><input id="\1" name="breakerRatingAmps" required/,
+    );
+    expect(html).toContain('Safety margin <span class="unit">(kW)</span>');
+    expect(html).toContain('Voltage <span class="unit">(V)</span>');
+    // A parse error names the field in plain words.
+    expect(() =>
+      applyLayoutEdit(build(), 'node', f({ id: 'c1', name: 'x', breakerRatingAmps: 'many' })),
+    ).toThrow('Breaker rating must be a number');
+  });
 });

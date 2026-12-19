@@ -40,6 +40,8 @@ WORKDIR /app
 COPY --from=prod-deps --chown=root:root /app/package.json ./package.json
 COPY --from=prod-deps --chown=root:root /app/node_modules ./node_modules
 COPY --from=build --chown=root:root /app/dist ./dist
+# The admin page serves the EVtivity logo mark from here.
+COPY --chown=root:root assets/evtivity-logo.svg ./assets/evtivity-logo.svg
 # The store lives on this volume, owned by the non-root user; nothing else is writable. Run with
 # a read-only root filesystem and a tmpfs on /tmp (compose read_only: true, or
 # docker run --read-only --tmpfs /tmp).
