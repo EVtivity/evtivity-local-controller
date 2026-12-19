@@ -177,8 +177,11 @@ const MUTATIONS: Mutation[] = [
 // reference first (valid_ref), so write_image's own check is a second layer no test can tell.
 
 // The member firmware relay, the update flow and the idle check are shared code: per mode, the
-// firmware tests of both modes. The updater shell test has no mode.
+// firmware tests of both modes. The updater shell test has no mode, and publishing
+// (src/firmware/publish.ts) is EVtivity mode only: PublishFirmware comes on the own connection.
 runMutations(
-  inBothModes(MUTATIONS, (m) => m.command === undefined, { modeCommand: integration('firmware') }),
+  inBothModes(MUTATIONS, (m) => m.command === undefined && m.file !== 'src/firmware/publish.ts', {
+    modeCommand: integration('firmware'),
+  }),
   process.argv,
 );

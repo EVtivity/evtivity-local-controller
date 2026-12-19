@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
-import { PENDING_START_TIMEOUT_MS, ZoneState, type ZoneEvent } from './state.js';
+import {
+  PENDING_START_TIMEOUT_MS,
+  READING_CLOCK_SKEW_MS,
+  ZoneState,
+  readingAtMs,
+  type ZoneEvent,
+} from './state.js';
 
 const power = (value: number | string, unit?: string) => [
   {
@@ -206,5 +212,43 @@ describe('a 1.6 start without its transactionId (I11)', () => {
     // A session with its id keeps counting whatever its age.
     state.observeReply('CS1', 'StartTransaction', { connectorId: 1 }, { transactionId: 7 });
     expect(state.chargingSessions('CS1', 10 * PENDING_START_TIMEOUT_MS)).toHaveLength(1);
+  });
+});
+
+describe('the time of a power reading (review Info)', () => {
+  const mv = (timestamp: string | undefined) => [
+    {
+      ...(timestamp === undefined ? {} : { timestamp }),
+      sampledValue: [{ measurand: 'Power.Active.Import', value: '1000' }],
+    },
+  ];
+  const NOW = Date.parse('2026-12-18T12:00:00Z');
+
+  it('takes the reading time from its own timestamp when it is plausible', () => {
+    expect(readingAtMs(mv('2026-12-18T11:50:00Z'), NOW)).toBe(NOW - 600_000);
+  });
+
+  it('counts a time ahead within the clock skew, or none, as now', () => {
+    expect(readingAtMs(mv('2026-12-18T12:00:30Z'), NOW)).toBe(NOW);
+    expect(readingAtMs(mv(undefined), NOW)).toBe(NOW);
+    expect(readingAtMs(mv('not a time'), NOW)).toBe(NOW);
+  });
+
+  it('counts a time far ahead of the controller as now', () => {
+    expect(readingAtMs(mv('2026-12-18T12:00:00Z'), NOW - READING_CLOCK_SKEW_MS - 1)).toBe(
+      NOW - READING_CLOCK_SKEW_MS - 1,
+    );
+  });
+
+  it('a buffered reading sent late keeps its own time in the zone state', () => {
+    const state = new ZoneState();
+    state.setCeilings(new Map([['CS1', new Map([[1, 22]])]]));
+    state.observeCall(
+      'CS1',
+      'MeterValues',
+      { evseId: 1, meterValue: mv('2026-12-18T11:50:00Z') },
+      NOW,
+    );
+    expect(state.readings('CS1').get(1)).toEqual({ kw: 1, atMs: NOW - 600_000 });
   });
 });

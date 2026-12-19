@@ -19,8 +19,8 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import { AdminClient } from '../../src/testing/admin-client.js';
-import { type CsmsStub, waitFor } from '../../src/testing/csms-stub.js';
-import type { TestController } from '../../src/testing/controller.js';
+import { type CsmsStub, waitFor, waitForValue } from '../../src/testing/csms-stub.js';
+import { startTestController, type TestController } from '../../src/testing/controller.js';
 import { MODES, OWN_ID } from '../../src/testing/modes.js';
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
 import { connectStation } from '../../src/testing/station.js';
@@ -103,11 +103,16 @@ describe.each(MODES)('$name mode', (mode) => {
     client: AdminClient | null,
     requestId: number,
     location: string,
+    force = false,
   ): Promise<string> {
     if (client === null) {
       const reply = await csmsCall('UpdateFirmware', {
         requestId,
         firmware: { location, retrieveDateTime: new Date().toISOString() },
+        // The controller's own forced install (installWhileCharging, plan 5.5).
+        ...(force
+          ? { customData: { vendorId: 'com.evtivity.lc', installWhileCharging: true } }
+          : {}),
       });
       const reason = (reply['statusInfo'] as { reasonCode?: string } | undefined)?.reasonCode;
       return `${String(reply['status'])}${reason === undefined ? '' : ` (${reason})`}`;
@@ -117,6 +122,7 @@ describe.each(MODES)('$name mode', (mode) => {
       csrf,
       location,
       password: ADMIN_PASSWORD,
+      ...(force ? { force: '1' } : {}),
     });
     return /Update request: ([^<]*)\./.exec(reply.body)?.[1] ?? reply.body;
   }
@@ -207,7 +213,8 @@ describe.each(MODES)('$name mode', (mode) => {
       lc = await mode.start(stub, { pki, members: ['CS01'] });
       const cs01 = await member('CS01');
       const memberSide = await stub.waitForConnection('CS01');
-      const frame = `[2,"u-1","UpdateFirmware",{"requestId":5,"firmware":{"location":"http://127.0.0.1:${String(originPort)}/fw/station-2.0.bin","retrieveDateTime":"2026-12-15T10:00:00Z"}}]`;
+      // Byte for byte, spaces included (LC03.FR.020).
+      const frame = `[2,"u-1","UpdateFirmware",{"requestId":5, "retries": 2,"firmware":{"location":"http://127.0.0.1:${String(originPort)}/fw/station-2.0.bin","retrieveDateTime":"2026-12-15T10:00:00Z"}}]`;
       memberSide.socket.send(frame);
       await waitFor(() => cs01.frames.includes(frame), 'the relayed UpdateFirmware', 10_000);
       const status =
@@ -310,7 +317,9 @@ describe.each(MODES)('$name mode', (mode) => {
           `${JSON.stringify({ requestId, status, ...(reasonCode === undefined ? {} : { reasonCode }) })}\n`,
         );
       };
+      // One status per step: Downloading alone never allows an install (U1, the digest check).
       line(first, 'Downloading');
+      await waitFor(() => firmwareStatuses().includes('Downloading'), 'Downloading', 15_000);
       line(first, 'Downloaded');
       await waitFor(
         () => firmwareStatuses().includes('InstallScheduled'),
@@ -380,6 +389,163 @@ describe.each(MODES)('$name mode', (mode) => {
         15_000,
       );
     });
+
+    /** A controller with the update spool, its admin session (Universal mode) and CS01. */
+    async function updating(seed: Record<string, string> = {}) {
+      const updates = join(pki.dir, `updates-${mode.name}-${String(Date.now())}`);
+      mkdirSync(updates);
+      const before = stub.connections.length;
+      lc = await mode.start(stub, {
+        pki,
+        members: ['CS01'],
+        updatesDir: updates,
+        admin: !own,
+        seed,
+      });
+      const client = own ? null : await admin(lc);
+      const statuses = (): unknown[] =>
+        own
+          ? ownCalls('FirmwareStatusNotification', before).map((p) => p['status'])
+          : loggedStatuses(lc);
+      const requested = (): number =>
+        (JSON.parse(readFileSync(join(updates, 'request.json'), 'utf8')) as { requestId: number })
+          .requestId;
+      const line = (status: string): void => {
+        appendFileSync(
+          join(updates, 'status.jsonl'),
+          `${JSON.stringify({ requestId: requested(), status })}\n`,
+        );
+      };
+      const installAllowed = (): boolean => existsSync(join(updates, 'install.json'));
+      return { updates, client, statuses, line, installAllowed };
+    }
+
+    /** Requests an update and lets the updater report it downloaded and verified. */
+    async function downloaded(
+      u: Awaited<ReturnType<typeof updating>>,
+      force = false,
+    ): Promise<void> {
+      expect(await requestUpdate(u.client, 41, IMAGE, force)).toBe('Accepted');
+      await waitFor(() => existsSync(join(u.updates, 'request.json')), 'the request', 10_000);
+      u.line('Downloading');
+      u.line('Downloaded');
+    }
+
+    it('U2: a forced install goes ahead while a member charges', async () => {
+      const u = await updating();
+      const cs01 = await member('CS01');
+      send(cs01.socket, 'TransactionEvent', tx('Started', 'tx-f'));
+      send(cs01.socket, 'StatusNotification', {
+        timestamp: new Date().toISOString(),
+        connectorStatus: 'Occupied',
+        evseId: 1,
+        connectorId: 1,
+      });
+      await waitFor(
+        () => stub.connection('CS01')?.frames.some((f) => f.includes('tx-f')) ?? false,
+        'the relayed start',
+      );
+      await downloaded(u, true);
+      await waitFor(u.installAllowed, 'the forced install permission', 15_000);
+      expect(u.statuses()).not.toContain('InstallScheduled');
+      cs01.socket.close();
+    });
+
+    it('U2: a session counts as charging even when its connector status reads Available', async () => {
+      const u = await updating();
+      const cs01 = await member('CS01');
+      send(cs01.socket, 'TransactionEvent', tx('Started', 'tx-a'));
+      send(cs01.socket, 'StatusNotification', {
+        timestamp: new Date().toISOString(),
+        connectorStatus: 'Available',
+        evseId: 1,
+        connectorId: 1,
+      });
+      await waitFor(
+        () => stub.connection('CS01')?.frames.some((f) => f.includes('"Available"')) ?? false,
+        'the relayed status',
+      );
+      await downloaded(u);
+      await waitFor(() => u.statuses().includes('InstallScheduled'), 'InstallScheduled', 15_000);
+      expect(u.installAllowed()).toBe(false);
+      cs01.socket.close();
+    });
+
+    it('U2: a member away whose stored status is in use counts as charging', async () => {
+      const u = await updating();
+      const cs01 = await member('CS01');
+      send(cs01.socket, 'StatusNotification', {
+        timestamp: new Date().toISOString(),
+        connectorStatus: 'Occupied',
+        evseId: 1,
+        connectorId: 1,
+      });
+      await waitForValue(
+        async () => ((await lc?.controller.store.listStatus('CS01'))?.length === 1 ? true : null),
+        'the stored status',
+      );
+      cs01.socket.close();
+      await waitFor(() => lc?.controller.members.session('CS01') === undefined, 'CS01 away');
+      await downloaded(u);
+      await waitFor(() => u.statuses().includes('InstallScheduled'), 'InstallScheduled', 15_000);
+      expect(u.installAllowed()).toBe(false);
+    });
+
+    it('U2: a member away whose stored status cannot be read counts as charging (fail closed)', async () => {
+      const u = await updating();
+      await lc?.controller.store.putStatus({
+        stationId: 'CS01',
+        evseId: 1,
+        connectorId: 1,
+        action: 'StatusNotification',
+        payload: '{not json',
+        sent: true,
+      });
+      await downloaded(u);
+      await waitFor(() => u.statuses().includes('InstallScheduled'), 'InstallScheduled', 15_000);
+      expect(u.installAllowed()).toBe(false);
+    });
+
+    // Universal mode only: its restart OnIdle comes from the admin page (a mode switch), which
+    // needs a mode the bootstrap does not fix; EVtivity mode's comes from the CSMS Reset below.
+    it.runIf(!own)(
+      'U2: a restart OnIdle from the admin page waits while a member charges',
+      async () => {
+        lc = await startTestController({
+          pki,
+          csmsUrl: stub.url,
+          mode: null,
+          admin: true,
+          members: ['CS01'],
+          seed: { 'lc:mode': 'universal' },
+        });
+        const client = await admin(lc);
+        const cs01 = await member('CS01');
+        send(cs01.socket, 'TransactionEvent', tx('Started', 'tx-r'));
+        await waitFor(
+          () => stub.connection('CS01')?.frames.some((f) => f.includes('tx-r')) ?? false,
+          'the relayed start',
+        );
+        const csrf = await client.csrf('/mode');
+        await client.send('POST', '/mode', { csrf, mode: 'evtivity', password: ADMIN_PASSWORD });
+        await waitFor(
+          () =>
+            lc?.logLines().some((l) => l['msg'] === 'reset OnIdle scheduled; members charge') ===
+            true,
+          'the scheduled restart',
+        );
+        expect(lc.stops).toEqual([]);
+        send(cs01.socket, 'TransactionEvent', tx('Ended', 'tx-r'));
+        send(cs01.socket, 'StatusNotification', {
+          timestamp: new Date().toISOString(),
+          connectorStatus: 'Available',
+          evseId: 1,
+          connectorId: 1,
+        });
+        await waitFor(() => lc?.stops.includes('reset OnIdle') === true, 'the restart', 15_000);
+        cs01.socket.close();
+      },
+    );
 
     // EVtivity mode only: Reset is a CSMS call to the controller itself. Universal mode restarts
     // OnIdle through the admin page mode switch, tested in mode-switch.test.ts ("restarts only

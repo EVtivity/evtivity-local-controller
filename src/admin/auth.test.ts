@@ -22,8 +22,9 @@ let dir: string;
 let now: number;
 let values: Map<string, string>;
 
-function auth(): AdminAuth {
+function auth(failureAddressesMax?: number): AdminAuth {
   return new AdminAuth({
+    ...(failureAddressesMax === undefined ? {} : { failureAddressesMax }),
     store: {
       internal: (key) => values.get(key),
       setInternal: (entries) => {
@@ -39,8 +40,8 @@ function auth(): AdminAuth {
 
 const code = (): string => readFileSync(join(dir, 'code'), 'utf8').trim();
 
-async function ready(): Promise<AdminAuth> {
-  const a = auth();
+async function ready(failureAddressesMax?: number): Promise<AdminAuth> {
+  const a = auth(failureAddressesMax);
   await a.startFirstRun();
   expect(await a.setup(code(), PASSWORD)).toBe('ok');
   return a;
@@ -122,6 +123,20 @@ describe('admin first run (plan 5.4, Task 17)', () => {
 });
 
 describe('admin sign-in and sessions (plan 5.4, Task 17)', () => {
+  it('tracks failures for a bounded number of addresses, dropping finished waits first (review Info)', async () => {
+    const a = await ready(2);
+    const fail = (address: string) => a.signIn('admin', 'wrong-password', address);
+    for (let i = 0; i < FREE_FAILURES - 1; i++) await fail('10.0.0.1');
+    for (let i = 0; i < FREE_FAILURES; i++) await fail('10.0.0.2');
+    expect(await fail('10.0.0.2')).toMatchObject({ reason: 'wait' });
+    // A third address: the map is full, so 10.0.0.1 (no wait left) goes, 10.0.0.2 stays.
+    await fail('10.0.0.3');
+    expect(await fail('10.0.0.2')).toMatchObject({ reason: 'wait' });
+    // 10.0.0.1 starts over: its next failure is its first, with no wait after it.
+    await fail('10.0.0.1');
+    expect(await fail('10.0.0.1')).toEqual({ ok: false, reason: 'invalid' });
+  });
+
   it('answers an unknown name and a wrong password alike', async () => {
     const a = await ready();
     expect(await a.signIn('root', PASSWORD, '10.0.0.1')).toEqual({ ok: false, reason: 'invalid' });

@@ -35,6 +35,31 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+/** How far ahead of the controller's clock a station's reading time may be and still count. */
+export const READING_CLOCK_SKEW_MS = 60_000;
+
+/**
+ * When a power reading was taken (review Info): the meterValue's own timestamp when it is
+ * plausible, so a reading the station buffered and sends late counts as old. A time more than
+ * READING_CLOCK_SKEW_MS ahead of the controller, or none, counts as now; a time ahead within the
+ * skew counts as now too. A station clock far behind makes its readings old: the zone then counts
+ * it at its ceiling (fail closed).
+ */
+export function readingAtMs(meterValue: unknown, nowMs: number): number {
+  if (!Array.isArray(meterValue)) return nowMs;
+  let latest: number | null = null;
+  for (const mv of meterValue as unknown[]) {
+    if (!isObject(mv) || !Array.isArray(mv['sampledValue'])) continue;
+    const hasPower = (mv['sampledValue'] as unknown[]).some(
+      (sv) => isObject(sv) && sv['measurand'] === POWER && sv['phase'] == null,
+    );
+    const at = typeof mv['timestamp'] === 'string' ? Date.parse(mv['timestamp']) : Number.NaN;
+    if (hasPower && Number.isFinite(at)) latest = latest === null ? at : Math.max(latest, at);
+  }
+  if (latest === null || latest > nowMs + READING_CLOCK_SKEW_MS) return nowMs;
+  return Math.min(latest, nowMs);
+}
+
 /** Unit multipliers a reading may carry: an integer power of ten from 10^-3 to 10^3. */
 const MULTIPLIER_MAX = 3;
 
@@ -172,7 +197,7 @@ export class ZoneState {
     if (read == null) return;
     const kw = read === 'invalid' || read > ceiling ? ceiling : read;
     const map = this.#readings.get(stationId) ?? new Map<number, ZoneReading>();
-    map.set(evse, { kw, atMs: nowMs });
+    map.set(evse, { kw, atMs: readingAtMs(meterValue, nowMs) });
     this.#readings.set(stationId, map);
   }
 

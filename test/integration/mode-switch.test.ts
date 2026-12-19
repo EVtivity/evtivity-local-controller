@@ -13,6 +13,7 @@ import { AdminClient } from '../../src/testing/admin-client.js';
 import { CsmsStub, acceptingCsms, waitFor } from '../../src/testing/csms-stub.js';
 import { startTestController, type TestController } from '../../src/testing/controller.js';
 import { LAYOUT } from '../../src/testing/layout.js';
+import { plainTakeoverAnswer } from '../../src/testing/sim-station.js';
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
 import { connectStation } from '../../src/testing/station.js';
 import { compileLocalLayout } from '../../src/zone/local-layout.js';
@@ -214,7 +215,10 @@ describe('mode switches (plan 4.4, Task 23)', () => {
     const socket: WebSocket = station.socket;
     socket.on('message', (raw: Buffer) => {
       const msg = JSON.parse(raw.toString()) as unknown[];
-      if (msg[0] === 2) socket.send(JSON.stringify([3, msg[1], { status: 'Accepted' }]));
+      if (msg[0] === 2) {
+        const reply = plainTakeoverAnswer(String(msg[2])) ?? { status: 'Accepted' };
+        socket.send(JSON.stringify([3, msg[1], reply]));
+      }
     });
     await stub.waitForConnection('CS01');
     const event = (type: string, seqNo: number) =>

@@ -173,6 +173,10 @@ function limitsOf(socket: WebSocket, status: () => string): number[] {
       socket.send(JSON.stringify([3, msg[1], { status: 'Unknown' }]));
       return;
     }
+    if (msg[0] === 2 && msg[2] === 'GetChargingProfiles') {
+      socket.send(JSON.stringify([3, msg[1], { status: 'NoProfiles' }]));
+      return;
+    }
     if (msg[0] === 2 && msg[2] === 'GetVariables') {
       socket.send(
         JSON.stringify([

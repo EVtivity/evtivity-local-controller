@@ -81,6 +81,9 @@ function sameText(a: string, b: string): boolean {
  * only their SHA-256 is kept), per-address and global failure limits, the same answer for an
  * unknown account and a wrong password.
  */
+/** The most addresses whose failed sign-ins the page tracks at once. */
+export const FAILURE_ADDRESSES_MAX = 10_000;
+
 export class AdminAuth {
   readonly #store: AdminAuthStore;
   readonly #now: () => number;
@@ -93,7 +96,16 @@ export class AdminAuth {
   /** A hash to verify against when no account exists, so the reply takes the same time. */
   #dummy: Promise<string> | undefined;
 
-  constructor(o: { store: AdminAuthStore; now: () => number; codeFile: string; logger: Logger }) {
+  readonly #failureAddressesMax: number;
+
+  constructor(o: {
+    store: AdminAuthStore;
+    now: () => number;
+    codeFile: string;
+    logger: Logger;
+    failureAddressesMax?: number;
+  }) {
+    this.#failureAddressesMax = o.failureAddressesMax ?? FAILURE_ADDRESSES_MAX;
     this.#store = o.store;
     this.#now = o.now;
     this.#codeFile = o.codeFile;
@@ -187,11 +199,29 @@ export class AdminAuth {
   #reserve(address: string): number {
     const now = this.#now();
     const count = (this.#failures.get(address)?.count ?? 0) + 1;
+    if (!this.#failures.has(address)) this.#makeFailureRoom(now);
     const wait =
       count < FREE_FAILURES ? 0 : Math.min(MAX_WAIT_MS, 1000 * 2 ** (count - FREE_FAILURES));
     this.#failures.set(address, { count, until: now + wait });
     this.#globalFailures.push(now);
     return now;
+  }
+
+  /**
+   * Keeps the per-address failure map at most `failureAddressesMax` entries (review Info): first
+   * the addresses whose wait is over go, then the oldest. The global limit still counts every
+   * failure, so many addresses gain nothing from pushing others out.
+   */
+  #makeFailureRoom(now: number): void {
+    if (this.#failures.size < this.#failureAddressesMax) return;
+    for (const [key, entry] of this.#failures) {
+      if (entry.until <= now) this.#failures.delete(key);
+    }
+    while (this.#failures.size >= this.#failureAddressesMax) {
+      const oldest = this.#failures.keys().next().value;
+      if (oldest === undefined) break;
+      this.#failures.delete(oldest);
+    }
   }
 
   /** A successful attempt: its address starts over and its global entry goes. */

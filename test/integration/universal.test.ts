@@ -6,12 +6,16 @@
 // the controller has no own connection and takes its configuration from its store (the admin
 // page's settings).
 
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { AdminClient } from '../../src/testing/admin-client.js';
+import { OWN_ID } from '../../src/testing/modes.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { WebSocket } from 'ws';
 import type { CsmsStub } from '../../src/testing/csms-stub.js';
 import { waitFor } from '../../src/testing/csms-stub.js';
 import { startTestController, type TestController } from '../../src/testing/controller.js';
+import { SimStation, plainTakeoverAnswer } from '../../src/testing/sim-station.js';
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
 import { connectStation } from '../../src/testing/station.js';
 import { callMember, thirdPartyCsms } from '../../src/testing/third-party-csms.js';
@@ -89,7 +93,10 @@ afterEach(async () => {
 function answering(socket: WebSocket, status = 'Accepted'): void {
   socket.on('message', (raw: Buffer) => {
     const msg = JSON.parse(raw.toString()) as unknown[];
-    if (msg[0] === 2) socket.send(JSON.stringify([3, msg[1], { status }]));
+    if (msg[0] === 2) {
+      const reply = plainTakeoverAnswer(String(msg[2])) ?? { status };
+      socket.send(JSON.stringify([3, msg[1], reply]));
+    }
   });
 }
 
@@ -171,6 +178,7 @@ describe('Universal mode wiring (plan 4.2, 4.3, Tasks 1, 4 and 6)', () => {
 
 /** A plain station's answers: smart charging on, every request accepted (the takeover reads it). */
 function plainStation(action: string): unknown {
+  if (action === 'GetChargingProfiles') return { status: 'NoProfiles' };
   if (action === 'GetVariables') {
     return {
       getVariableResult: [
@@ -217,10 +225,12 @@ describe.each(MODES)('$name mode', (mode) => {
     zone: string,
     universalMembers: string[] | undefined,
     evtivityMembers: string[],
+    admin = false,
   ): Promise<TestController> {
     if (mode.name === 'universal') {
       return mode.start(zoneCsms, {
         pki,
+        admin,
         seed: {
           ...FUNCTIONS,
           'lc:localZone': zone,
@@ -310,7 +320,7 @@ describe.each(MODES)('$name mode', (mode) => {
       const one = await station('CS01');
       if (!one.ok) throw new Error('CS01 refused');
       const calls1 = callsOf(one.socket, 'CS01', (action) =>
-        action === 'GetVariables'
+        action === 'GetVariables' || action === 'GetChargingProfiles'
           ? plainStation(action)
           : action === 'SetVariables'
             ? {
@@ -334,13 +344,14 @@ describe.each(MODES)('$name mode', (mode) => {
 
     it('refuses a CSMS station maximum profile and never lets the station see it', async () => {
       const { calls1, csms1 } = await zoneWithTwo();
-      // H1: on joining, the member's station maximum profiles are cleared by purpose and its smart
-      // charging read before it counts below its rating.
+      // H1 and U11: on joining, the member's station maximum profiles are read (none here, so
+      // nothing is cleared) and its smart charging read before it counts below its rating.
       await waitFor(() => calls1.some((c) => c.action === 'GetVariables'), 'the takeover');
-      expect(calls1[0]?.action).toBe('ClearChargingProfile');
-      expect(calls1[0]?.payload).toEqual({
-        chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' },
+      expect(calls1[0]?.action).toBe('GetChargingProfiles');
+      expect(calls1[0]?.payload).toMatchObject({
+        chargingProfile: { chargingProfilePurpose: 'ChargingStationMaxProfile' },
       });
+      expect(calls1.some((c) => c.action === 'ClearChargingProfile')).toBe(false);
       const reply = await callMember(csms1, 'SetChargingProfile', {
         evseId: 0,
         chargingProfile: {
@@ -473,5 +484,297 @@ describe.each(MODES)('$name mode', (mode) => {
         ),
       ).toBe(false);
     });
+  });
+
+  describe('the one limit path (second review, safety spec U9 to U11)', () => {
+    /** A foreign station maximum the member holds when it joins (stack level 3, 63 A). */
+    const foreignMax = (v16: boolean) => ({
+      evse: 0,
+      profile: {
+        [v16 ? 'chargingProfileId' : 'id']: 77,
+        stackLevel: 3,
+        chargingProfilePurpose: v16 ? 'ChargePointMaxProfile' : 'ChargingStationMaxProfile',
+        chargingProfileKind: 'Absolute',
+        chargingSchedule: v16
+          ? { chargingRateUnit: 'A', chargingSchedulePeriod: [{ startPeriod: 0, limit: 63 }] }
+          : [
+              {
+                id: 1,
+                chargingRateUnit: 'A',
+                chargingSchedulePeriod: [{ startPeriod: 0, limit: 63 }],
+              },
+            ],
+      },
+    });
+
+    async function sim(
+      id: string,
+      protocol: string,
+      profiles: { evse: number; profile: Record<string, unknown> }[] = [],
+    ): Promise<{ socket: WebSocket; station: SimStation }> {
+      const joined = await station(id, protocol);
+      if (!joined.ok) throw new Error(`${id} refused`);
+      return {
+        socket: joined.socket,
+        station: new SimStation(joined.socket, { protocol, profiles }),
+      };
+    }
+
+    it('R2-H1: a clear by an unknown id with station maximum criteria goes out only after the other member makes room', async () => {
+      lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
+      const one = await sim('CS01', 'ocpp2.1');
+      const two = await sim('CS02', 'ocpp2.1');
+      const csms1 = await zoneCsms.waitForConnection('CS01');
+      await zoneCsms.waitForConnection('CS02');
+      const timeline: { id: string; action: string; payload: Record<string, unknown> }[] = [];
+      for (const [id, s] of [
+        ['CS01', one],
+        ['CS02', two],
+      ] as const) {
+        s.socket.on('message', (raw: Buffer) => {
+          const msg = JSON.parse(raw.toString()) as unknown[];
+          if (msg[0] === 2) {
+            timeline.push({
+              id,
+              action: String(msg[2]),
+              payload: msg[3] as Record<string, unknown>,
+            });
+          }
+        });
+      }
+      startTx(one.socket, 'TX1');
+      startTx(two.socket, 'TX2');
+      await waitFor(
+        () => two.station.limitsA().some((l) => l > 18.6),
+        'CS02 above the room CS01 needs',
+        20_000,
+      );
+      const payload = {
+        chargingProfileId: 424242,
+        chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' },
+      };
+      const reply = callMember(csms1, 'ClearChargingProfile', payload, 30_000);
+      const isClear = (t: { id: string; action: string; payload: Record<string, unknown> }) =>
+        t.id === 'CS01' &&
+        t.action === 'ClearChargingProfile' &&
+        t.payload['chargingProfileId'] === 424242;
+      await waitFor(() => timeline.some(isClear), 'the clear at CS01', 30_000);
+      const before = timeline
+        .slice(0, timeline.findIndex(isClear))
+        .filter((t) => t.id === 'CS02' && t.action === 'SetChargingProfile');
+      // (34.776 - 22) kW over 230 V x 3 is 18.5 A: CS01's rating fits beside CS02.
+      expect(limitA(before.at(-1)?.payload ?? {})).toBeLessThanOrEqual(18.6);
+      expect((await reply)[2]).toEqual({ status: 'Accepted' });
+    });
+
+    it('R2-H2: a member that reconnects while the other charges gets its takeover clear only with room', async () => {
+      lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
+      const first = await sim('CS01', 'ocpp2.1');
+      const two = await sim('CS02', 'ocpp2.1');
+      startTx(first.socket, 'TX1');
+      startTx(two.socket, 'TX2');
+      // Both charge and share the circuit: 25.2 A each.
+      await waitFor(
+        () =>
+          (first.station.limitsA().at(-1) ?? 0) > 24 && (two.station.limitsA().at(-1) ?? 0) > 24,
+        'both at their share',
+        30_000,
+      );
+      first.socket.terminate();
+      const timeline: { id: string; action: string; payload: Record<string, unknown> }[] = [];
+      two.socket.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString()) as unknown[];
+        if (msg[0] === 2)
+          timeline.push({
+            id: 'CS02',
+            action: String(msg[2]),
+            payload: msg[3] as Record<string, unknown>,
+          });
+      });
+      const again = await station('CS01', 'ocpp2.1');
+      if (!again.ok) throw new Error('CS01 refused');
+      again.socket.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString()) as unknown[];
+        if (msg[0] === 2)
+          timeline.push({
+            id: 'CS01',
+            action: String(msg[2]),
+            payload: msg[3] as Record<string, unknown>,
+          });
+      });
+      // It comes back holding a foreign 63 A station maximum the takeover must clear.
+      const back = new SimStation(again.socket, {
+        protocol: 'ocpp2.1',
+        profiles: [foreignMax(false)],
+      });
+      startTx(again.socket, 'TX1');
+      const isClear = (t: { id: string; action: string }) =>
+        t.id === 'CS01' && t.action === 'ClearChargingProfile';
+      await waitFor(() => timeline.some(isClear), 'the takeover clear at CS01', 30_000);
+      const before = timeline
+        .slice(0, timeline.findIndex(isClear))
+        .filter((t) => t.id === 'CS02' && t.action === 'SetChargingProfile');
+      expect(limitA(before.at(-1)?.payload ?? {})).toBeLessThanOrEqual(18.6);
+      // Only the foreign profile went, by its id.
+      expect(back.calls.find((c) => c.action === 'ClearChargingProfile')?.payload).toEqual({
+        chargingProfileId: 77,
+      });
+      await waitFor(
+        () => back.profiles.every((p) => p.profile['id'] !== 77),
+        'the foreign maximum gone',
+      );
+    });
+
+    it('R2-H3: a member with a foreign LocalGeneration profile gets the 0 kW one above it', async () => {
+      lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
+      const generation = {
+        evse: 0,
+        profile: {
+          id: 8,
+          stackLevel: 4,
+          chargingProfilePurpose: 'LocalGeneration',
+          chargingProfileKind: 'Absolute',
+          chargingSchedule: [
+            {
+              id: 1,
+              chargingRateUnit: 'W',
+              chargingSchedulePeriod: [{ startPeriod: 0, limit: 50000 }],
+            },
+          ],
+        },
+      };
+      const one = await sim('CS01', 'ocpp2.1', [generation]);
+      await waitFor(
+        () =>
+          one.station.profiles.some(
+            (p) =>
+              p.profile['chargingProfilePurpose'] === 'LocalGeneration' &&
+              p.profile['id'] !== 8 &&
+              (p.profile['stackLevel'] as number) > 4,
+          ),
+        'the 0 kW LocalGeneration profile above the foreign one',
+        20_000,
+      );
+      const own = one.station.profiles.find(
+        (p) => p.profile['chargingProfilePurpose'] === 'LocalGeneration' && p.profile['id'] !== 8,
+      );
+      const period = (
+        (own?.profile['chargingSchedule'] as Record<string, unknown>[])[0]?.[
+          'chargingSchedulePeriod'
+        ] as { limit: number }[]
+      )[0];
+      expect(period?.limit).toBe(0);
+      // No clear can remove a LocalGeneration profile; none was sent for it.
+      expect(one.station.calls.some((c) => c.action === 'ClearChargingProfile')).toBe(false);
+    });
+
+    it('H1: a member with smart charging off has it turned on before it counts below its rating', async () => {
+      lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
+      let enabled = 'false';
+      const joined = await station('CS01', 'ocpp2.1');
+      if (!joined.ok) throw new Error('CS01 refused');
+      const one = new SimStation(joined.socket, {
+        protocol: 'ocpp2.1',
+        answer: (action, payload) => {
+          if (action === 'GetVariables') {
+            return {
+              getVariableResult: [
+                {
+                  attributeStatus: 'Accepted',
+                  attributeValue: enabled,
+                  component: { name: 'SmartChargingCtrlr' },
+                  variable: { name: 'Enabled' },
+                },
+              ],
+            };
+          }
+          if (action === 'SetVariables') {
+            const item = (payload['setVariableData'] as Record<string, unknown>[])[0];
+            enabled = String(item?.['attributeValue']);
+            return {
+              setVariableResult: [
+                {
+                  attributeStatus: 'Accepted',
+                  component: { name: 'SmartChargingCtrlr' },
+                  variable: { name: 'Enabled' },
+                },
+              ],
+            };
+          }
+          return undefined;
+        },
+      });
+      await waitFor(() => enabled === 'true', 'smart charging turned on', 20_000);
+      const set = one.calls.find((c) => c.action === 'SetVariables');
+      expect(set?.payload).toEqual({
+        setVariableData: [
+          {
+            component: { name: 'SmartChargingCtrlr' },
+            variable: { name: 'Enabled' },
+            attributeValue: 'true',
+          },
+        ],
+      });
+    });
+
+    it('U4: while the zone is held no takeover clear goes out; once the hold ends it does, with room', async () => {
+      lc = await startZone('{"schemaVersion":1,', ['CS01', 'CS02'], ['CS01', 'CS02'], true);
+      const one = await sim('CS01', 'ocpp2.1', [foreignMax(false)]);
+      // CS02 holds an accepted limit once the zone runs; a member that never answers would count
+      // at its rating and leave CS01 no room (R7).
+      await sim('CS02', 'ocpp2.1');
+      await waitFor(
+        () =>
+          lc?.logLines().some((l) => l['msg'] === 'takeover clear not sent: no room or held') ===
+          true,
+        'the held takeover clear',
+        20_000,
+      );
+      expect(one.station.calls.some((c) => c.action === 'ClearChargingProfile')).toBe(false);
+      expect(one.station.limitsA().every((l) => l === 0)).toBe(true);
+      // The hold ends: a valid zone is stored the mode's way.
+      const zone = compileLocalLayout(LAYOUT);
+      if (!zone.ok) throw new Error('layout');
+      if (mode.name === 'evtivity') {
+        const link = await zoneCsms.waitForConnection(OWN_ID);
+        link.socket.send(
+          JSON.stringify([
+            2,
+            'zc-1',
+            'DataTransfer',
+            { vendorId: 'com.evtivity.lc', messageId: 'ZoneConfig', data: zone.body },
+          ]),
+        );
+        await waitFor(
+          () => link.frames.some((f) => f.startsWith('[3,"zc-1"')),
+          'the ZoneConfig reply',
+        );
+        expect(link.frames.find((f) => f.startsWith('[3,"zc-1"'))).toContain('Accepted');
+      } else {
+        const controller = lc;
+        const client = new AdminClient(controller.controller.adminPort ?? 0, pki.caCert);
+        const code = readFileSync(join(controller.dir, 'admin-first-run-code'), 'utf8').trim();
+        await client.send('POST', '/setup', { code, password: 'a-long-admin-password-1' });
+        await client.send('POST', '/sign-in', {
+          user: 'admin',
+          password: 'a-long-admin-password-1',
+        });
+        const page = await client.send('GET', '/layout');
+        const version = /name="version" value="(\d+)"/.exec(page.body)?.[1] ?? '';
+        const csrf = await client.csrf('/layout');
+        const saved = await client.send('POST', '/layout', {
+          csrf,
+          version,
+          layout: JSON.stringify(LAYOUT),
+        });
+        expect(saved.status).toBe(200);
+      }
+      await waitFor(
+        () => one.station.calls.some((c) => c.action === 'ClearChargingProfile'),
+        'the takeover clear after the hold',
+        40_000,
+      );
+      expect(one.station.profiles.some((p) => p.profile['id'] === 77)).toBe(false);
+    }, 60_000);
   });
 });
