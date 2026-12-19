@@ -39,6 +39,7 @@ import { readStoredZone, validZone, type StoredZone } from './stored-zone.js';
 import { entryAfterReply } from './limit-replies.js';
 import { HOLD_FALLBACK_PROFILE_ID, carryHeldRecords, holdRate } from './zone-hold.js';
 import { roomForRating } from './clear-room.js';
+import { LOCAL_GENERATION_PROFILE_ID } from '../zone/takeover.js';
 import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
 
 /**
@@ -47,6 +48,9 @@ import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
  * CSMS cycle runs), records every limit before sending it (I3) and sends lowered limits first,
  * raised ones only once every lowered limit was accepted (R8).
  */
+/** What `liftLimit` did: `send` ran (and its result), or it never ran (no room, held). */
+export type LiftResult<T> = { sent: true; value: T } | { sent: false };
+
 export interface LoadBalancer {
   /** Reads the stored configuration and budget; call once at start. */
   init(): Promise<void>;
@@ -77,22 +81,26 @@ export interface LoadBalancer {
   /** A cycle soon (a session started or ended, a member booted or connected). */
   trigger(): void;
   /**
-   * The member command guard (Universal mode plan 6.3, U5): counts the member at its rating from
-   * now on (pinned, like a boot every cycle) and resolves a token once a finished cycle has every
-   * cut accepted and room for it at its rating on every node of its path; null at the deadline,
-   * or at once while the zone holds every member at 0 kW. Without a zone it resolves a token at
-   * once: the controller holds no limit on the member. Each request holds the pin on its own
-   * (review M1): the member stays pinned while any request waits or any clear is out, and until
-   * a cycle that started after the last clear finished has its limit accepted again.
+   * The one limit path (safety spec U9): every action that removes, replaces or can lift the
+   * controller's limit on a member runs `send` through here. The member counts at its rating from
+   * the call on (pinned, like a boot every cycle); `send` runs once a finished cycle has every cut
+   * accepted and room for the member at its rating on every node of its path and every phase.
+   * At the deadline, or at once while the zone holds every member at 0 kW, `send` never runs.
+   * Without a zone `send` runs at once: the controller holds no limit on the member. Each call
+   * holds the pin on its own (review M1): the member stays pinned while any call waits or sends,
+   * and until a cycle that started after the last send finished has its limit accepted again.
    */
-  makeRoom(stationId: string, deadlineMs: number): Promise<string | null>;
-  /** The clear of `token` went out and was answered or timed out. */
-  clearDone(stationId: string, token: string): void;
+  liftLimit<T>(
+    stationId: string,
+    deadlineMs: number,
+    send: () => Promise<T>,
+  ): Promise<LiftResult<T>>;
   /**
-   * Counts the member at its rating until `clearDone` with the returned token (the takeover of a
-   * newly limited member, review H1).
+   * Counts the member at its rating until `unpin` with the returned token (the takeover of a
+   * newly limited member, review H1). A pin only raises what the zone counts; it lifts nothing.
    */
   pin(stationId: string): string;
+  unpin(stationId: string, token: string): void;
   /** Every profile id the controller may hold on a member (the guard's refusals). */
   controllerProfileIds(stationId: string): Set<number>;
   /**
@@ -219,6 +227,47 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       if (entry?.limit.state === 'accepted') pins.delete(stationId);
     }
   };
+  /** Pins the member and resolves a token once there is room for its rating (see liftLimit). */
+  const makeRoom = (stationId: string, deadlineMs: number): Promise<string | null> => {
+    if (!o.active() || stored.kind === 'none') return Promise.resolve(randomUUID());
+    if (stored.kind === 'unreadable' || closed) return Promise.resolve(null);
+    const token = randomUUID();
+    const pin = pins.get(stationId) ?? { holds: new Set<string>() };
+    pin.holds.add(token);
+    pins.set(stationId, pin);
+    let resolveWaiter: (value: string | null) => void = () => undefined;
+    const decided = new Promise<string | null>((resolve) => {
+      resolveWaiter = resolve;
+    });
+    const waiterEntry: {
+      stationId: string;
+      deadlineMs: number;
+      resolve: (token: string | null) => void;
+      timer?: TimerHandle;
+    } = { stationId, deadlineMs, resolve: resolveWaiter };
+    roomWaiters.set(token, waiterEntry);
+    // A deadline with no cycle finishing after it still answers this request, and only it.
+    waiterEntry.timer = o.scheduler.after(Math.max(0, deadlineMs - o.scheduler.now()), () => {
+      const waiter = roomWaiters.get(token);
+      if (waiter === undefined) return;
+      roomWaiters.delete(token);
+      release(stationId, token);
+      waiter.resolve(null);
+    });
+    soon();
+    return decided;
+  };
+
+  /** The send of `token` ended: only a cycle that starts after it can prove the limit back. */
+  const clearDone = (stationId: string, token: string): void => {
+    const pin = pins.get(stationId);
+    if (pin === undefined || !pin.holds.has(token)) return;
+    pin.holds.delete(token);
+    // Only a cycle that starts after this clear went out can prove the limit is back.
+    pin.acceptFromCycle = cyclesStarted + 1;
+    soon();
+  };
+
   /** 1.6 members held in a cut-off reserve (OCPP ids): whether their reserve limit holds. */
   const reserve = new Map<string, boolean>();
 
@@ -643,34 +692,18 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       return 'Accepted';
     },
     trigger: soon,
-    makeRoom(stationId, deadlineMs) {
-      if (!o.active() || stored.kind === 'none') return Promise.resolve(randomUUID());
-      if (stored.kind === 'unreadable' || closed) return Promise.resolve(null);
-      const token = randomUUID();
-      const pin = pins.get(stationId) ?? { holds: new Set<string>() };
-      pin.holds.add(token);
-      pins.set(stationId, pin);
-      let resolveWaiter: (value: string | null) => void = () => undefined;
-      const decided = new Promise<string | null>((resolve) => {
-        resolveWaiter = resolve;
-      });
-      const waiterEntry: {
-        stationId: string;
-        deadlineMs: number;
-        resolve: (token: string | null) => void;
-        timer?: TimerHandle;
-      } = { stationId, deadlineMs, resolve: resolveWaiter };
-      roomWaiters.set(token, waiterEntry);
-      // A deadline with no cycle finishing after it still answers this request, and only it.
-      waiterEntry.timer = o.scheduler.after(Math.max(0, deadlineMs - o.scheduler.now()), () => {
-        const waiter = roomWaiters.get(token);
-        if (waiter === undefined) return;
-        roomWaiters.delete(token);
-        release(stationId, token);
-        waiter.resolve(null);
-      });
-      soon();
-      return decided;
+    async liftLimit<T>(
+      stationId: string,
+      deadlineMs: number,
+      send: () => Promise<T>,
+    ): Promise<LiftResult<T>> {
+      const token = await makeRoom(stationId, deadlineMs);
+      if (token === null) return { sent: false };
+      try {
+        return { sent: true, value: await send() };
+      } finally {
+        clearDone(stationId, token);
+      }
     },
     pin(stationId) {
       const token = randomUUID();
@@ -680,13 +713,8 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       soon();
       return token;
     },
-    clearDone(stationId, token) {
-      const pin = pins.get(stationId);
-      if (pin === undefined || !pin.holds.has(token)) return;
-      pin.holds.delete(token);
-      // Only a cycle that starts after this clear went out can prove the limit is back.
-      pin.acceptFromCycle = cyclesStarted + 1;
-      soon();
+    unpin(stationId, token) {
+      clearDone(stationId, token);
     },
     limitsMember(stationId) {
       if (!o.active() || stored.kind === 'none') return false;
@@ -694,7 +722,11 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       return configStations(stored.zone.root).some((s) => s.stationId === stationId);
     },
     controllerProfileIds(stationId) {
-      const ids = new Set<number>([LOAD_MANAGEMENT_PROFILE_ID, HOLD_FALLBACK_PROFILE_ID]);
+      const ids = new Set<number>([
+        LOAD_MANAGEMENT_PROFILE_ID,
+        HOLD_FALLBACK_PROFILE_ID,
+        LOCAL_GENERATION_PROFILE_ID,
+      ]);
       const zone = validZone(stored);
       for (const s of zone == null ? [] : configStations(zone.root)) {
         if (s.stationId === stationId) ids.add(s.profileId);

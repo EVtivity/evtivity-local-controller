@@ -80,3 +80,47 @@ describe('Universal mode state model guards (plan 6.2)', () => {
     ]);
   });
 });
+
+/**
+ * The one limit path (safety spec U9): a ClearChargingProfile the controller sends a member goes
+ * out only inside `liftLimit`, and only the load balancer reaches the room primitives. The guard
+ * and the own connection only name the action; they never send it to a member.
+ */
+export function limitPathFindings(files: Map<string, string>): string[] {
+  const findings: string[] = [];
+  const naming = ['src/zone/member-guard.ts', 'src/own-handlers/index.ts'];
+  for (const [file, text] of files) {
+    if (file.startsWith('src/testing/')) continue;
+    if (file !== 'src/load-balancer/index.ts' && /\b(makeRoom|clearDone)\b/.test(text)) {
+      findings.push(`${file} reaches the room primitives`);
+    }
+    if (naming.includes(file)) continue;
+    for (const match of text.matchAll(/'ClearChargingProfile'/g)) {
+      const before = text.slice(Math.max(0, match.index - 200), match.index);
+      if (!/\.liftLimit\(/.test(before)) findings.push(`${file} sends a clear outside liftLimit`);
+    }
+  }
+  return findings;
+}
+
+describe('the one limit path (safety spec U9)', () => {
+  it('every clear the controller sends a member goes through liftLimit', () => {
+    expect(limitPathFindings(sources())).toEqual([]);
+  });
+
+  it('fails on a clear or a room primitive outside it (mutation check)', () => {
+    const files = sources();
+    files.set(
+      'src/zone/sneak.ts',
+      "export const s = (call: (a: string) => void) => call('ClearChargingProfile');",
+    );
+    files.set(
+      'src/bridge/sneak.ts',
+      'export const s = (lb: { makeRoom(): void }) => lb.makeRoom();',
+    );
+    expect(limitPathFindings(files)).toEqual([
+      'src/zone/sneak.ts sends a clear outside liftLimit',
+      'src/bridge/sneak.ts reaches the room primitives',
+    ]);
+  });
+});

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { ActionRegistry, ActionRegistry16, ActionRegistry201 } from '@evtivity/ocpp-protocol';
+import { clearRemovesLimit, clearRequest } from './clear-effect.js';
 
 /**
  * The member command guard (Universal mode plan, sections 6.3 and 7; invariant U5): the one
@@ -50,19 +51,6 @@ export const GUARD_REASON = 'LocalControllerLimit';
  * the schema enumerates them; any other value, in any spelling, is refused (fail closed).
  */
 const FORWARDED_PURPOSES = new Set(['TxProfile', 'TxDefaultProfile', 'PriorityCharging']);
-/**
- * Purposes a clear may name and still leave the controller's limit (exact schema spelling). Any
- * other value counts as one that may remove it, so the clear waits for room.
- */
-const OTHER_PURPOSES = new Set([
-  'TxProfile',
-  'TxDefaultProfile',
-  'PriorityCharging',
-  'LocalGeneration',
-]);
-/** The stack level of the controller's limit profile (`LOAD_MANAGEMENT_STACK_LEVEL`). */
-const LIMIT_STACK_LEVEL = 1;
-
 function obj(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -71,25 +59,6 @@ function obj(value: unknown): Record<string, unknown> | undefined {
 
 const refused2x = { status: 'Rejected', statusInfo: { reasonCode: GUARD_REASON } };
 const refused16 = { status: 'Rejected' };
-
-/**
- * True when a clear with these criteria may remove the controller's limit (fail closed): by one of
- * its ids or an id that is not a plain integer, or with no id, unless it names another purpose,
- * another stack level or another EVSE in the exact form the schema gives them.
- */
-export function clearRemovesLimit(
-  id: unknown,
-  purpose: unknown,
-  stackLevel: unknown,
-  evse: unknown,
-  controllerIds: ReadonlySet<number>,
-): boolean {
-  if (id !== undefined) return !Number.isInteger(id) || controllerIds.has(id as number);
-  const otherPurpose = typeof purpose === 'string' && OTHER_PURPOSES.has(purpose);
-  const otherLevel = Number.isInteger(stackLevel) && stackLevel !== LIMIT_STACK_LEVEL;
-  const otherEvse = Number.isInteger(evse) && evse !== 0;
-  return !(otherPurpose || otherLevel || otherEvse);
-}
 
 const INT32_MAX = 2_147_483_647;
 const INT32_MIN = -2_147_483_648;
@@ -123,6 +92,8 @@ const GUARDED_ACTIONS = new Set([
   'ChangeConfiguration',
   'SetNetworkProfile',
 ]);
+
+const GUARDED_FOLDED = new Set([...GUARDED_ACTIONS].map((a) => a.toLowerCase()));
 
 type Registry = Record<string, { validateRequest: (data: unknown) => boolean } | undefined>;
 
@@ -270,6 +241,12 @@ export function memberGuard(
   controllerIds: ReadonlySet<number>,
 ): GuardDecision {
   const v16 = protocol === 'ocpp1.6';
+  // An action spelled like a guarded one in another case or with spaces is not one the guard
+  // decides on, but a lenient station may read it as one (review R2-L1): refused.
+  const folded = action.trim().toLowerCase();
+  if (!GUARDED_ACTIONS.has(action) && GUARDED_FOLDED.has(folded)) {
+    return { kind: 'refuse', reason: `not the exact spelling of a guarded action` };
+  }
   if (GUARDED_ACTIONS.has(action) && !schemaValid(protocol, action, payload)) {
     return { kind: 'refuse', reason: `not a valid ${action}` };
   }
@@ -317,24 +294,7 @@ export function memberGuard(
     if (!fields.every(([value, minimum]) => fits(value, minimum))) {
       return { kind: 'refuse', reason: 'an integer field is outside its range' };
     }
-    const removes = v16
-      ? clearRemovesLimit(
-          payload['id'],
-          payload['chargingProfilePurpose'],
-          payload['stackLevel'],
-          payload['connectorId'],
-          controllerIds,
-        )
-      : (() => {
-          const criteria = obj(payload['chargingProfileCriteria']);
-          return clearRemovesLimit(
-            payload['chargingProfileId'],
-            criteria?.['chargingProfilePurpose'],
-            criteria?.['stackLevel'],
-            criteria?.['evseId'],
-            controllerIds,
-          );
-        })();
+    const removes = clearRemovesLimit(clearRequest(v16, payload), controllerIds);
     return removes ? { kind: 'forwardAfterRoom' } : { kind: 'forwardCanonical' };
   }
   if (action === 'SetVariables' && !v16) {
@@ -366,7 +326,9 @@ export function memberGuard(
           sameName(variable?.['name'], 'Enabled') &&
           item?.['attributeValue'] !== 'true') ||
         (sameName(component?.['name'], 'OCPPCommCtrlr') &&
-          sameName(variable?.['name'], 'NetworkConfigurationPriority'));
+          sameName(variable?.['name'], 'NetworkConfigurationPriority')) ||
+        // 2.1 network connection profiles as device model variables (review R2-L2).
+        sameName(component?.['name'], 'NetworkConfiguration');
       if (disablesLimits) {
         refused.set(index, {
           attributeType: item?.['attributeType'] ?? 'Actual',
@@ -380,7 +342,11 @@ export function memberGuard(
     if (refused.size === 0) {
       const touchesSmartCharging = items.some((raw) => {
         const name = obj(obj(raw)?.['component'])?.['name'];
-        return sameName(name, 'SmartChargingCtrlr') || sameName(name, 'OCPPCommCtrlr');
+        return (
+          sameName(name, 'SmartChargingCtrlr') ||
+          sameName(name, 'OCPPCommCtrlr') ||
+          sameName(name, 'NetworkConfiguration')
+        );
       });
       return touchesSmartCharging ? { kind: 'forwardCanonical' } : { kind: 'forward' };
     }

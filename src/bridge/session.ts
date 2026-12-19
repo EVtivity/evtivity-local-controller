@@ -104,6 +104,11 @@ export interface BridgeDeps {
    * and makes room in the zone before a clear that removes the controller's limit goes out.
    */
   guard?: MemberGuardHooks;
+  /**
+   * The controller's reads of the member's profiles (safety spec U11): a ReportChargingProfiles
+   * it takes answers the controller's own GetChargingProfiles and never reaches the CSMS.
+   */
+  reports?: { take(stationId: string, payload: Record<string, unknown>): boolean };
   observe?: {
     call(stationId: string, action: string, payload: Record<string, unknown>): void;
     result(
@@ -126,12 +131,14 @@ export interface MemberGuardHooks {
     payload: Record<string, unknown>,
   ): GuardDecision;
   /**
-   * Resolves a token once the zone counts the member at its rating within every limit, or null
-   * at the deadline (the hold then ends by itself).
+   * The one limit path (safety spec U9): runs `send` once the zone counts the member at its
+   * rating within every limit; `sent: false` at the deadline or while the zone is held.
    */
-  makeRoom(stationId: string, deadlineMs: number): Promise<string | null>;
-  /** The station answered (or never answered) the clear of `token`: the limit goes out again. */
-  clearDone(stationId: string, token: string): void;
+  liftLimit(
+    stationId: string,
+    deadlineMs: number,
+    send: () => Promise<void>,
+  ): Promise<{ sent: boolean }>;
 }
 
 /** Time kept from the CSMS's MessageTimeout for the reply after a clear waited for room. */
@@ -340,7 +347,8 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     { forwarded: number[]; refused: Map<number, Record<string, unknown>> }
   >();
   /** Clears that may remove the controller's limit, forwarded after room was made. */
-  const guardClears = new Map<string, { timer: TimerHandle; token: string }>();
+  /** CSMS clears out at the station: each ends when the station answers or times out. */
+  const guardClears = new Map<string, { timer: TimerHandle; done: () => void }>();
   /** The zone state reads only: an error there is logged and never stops the relay. */
   /** 1.6 StartTransaction calls relayed in Proxy mode, until the CSMS's reply (U2). */
   const proxyStarts = new Map<string, Record<string, unknown>>();
@@ -623,6 +631,10 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     }
     if (message !== null && isCall(message)) {
       const [, id, action, payload] = message;
+      if (action === 'ReportChargingProfiles' && deps.reports?.take(stationId, payload) === true) {
+        pair.station.send(JSON.stringify(createCallResult(id, {})));
+        return;
+      }
       observeSafely(() => deps.observe?.call(stationId, action, payload));
       const local =
         offline !== undefined &&
@@ -648,7 +660,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
     if (clear === undefined) return;
     clear.timer.cancel();
     guardClears.delete(id);
-    deps.guard?.clearDone(stationId, clear.token);
+    clear.done();
   };
 
   /** Answers a CSMS call on the member's CSMS socket without the station (the guard). */
@@ -715,32 +727,33 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       case 'forwardAfterRoom': {
         const deadline =
           deps.scheduler.now() + deps.messageTimeoutS() * 1000 - GUARD_REPLY_MARGIN_MS;
-        guard.makeRoom(stationId, deadline).then(
-          (token) => {
+        // The clear goes to the station only through the one limit path (U9); the limit goes out
+        // again once the station answered it, or after the timeout.
+        const send = (): Promise<void> =>
+          new Promise<void>((done) => {
             if (stopped) {
-              if (token !== null) guard.clearDone(stationId, token);
+              done();
               return;
             }
-            if (token === null) {
-              deps.logger.warn({ stationId, action }, 'no room to clear the controller limit');
-              answerCsms(
-                createCallError(
-                  id,
-                  errorCodeForProtocol('GenericError', protocol),
-                  'local controller limit in force; no room to clear it now',
-                ),
-              );
-
-              return;
-            }
-            // The limit goes out again once the station answered the clear, or after the timeout.
             guardClears.set(id, {
-              token,
+              done,
               timer: deps.scheduler.after(deps.messageTimeoutS() * 1000, () => {
                 endGuardClear(id);
               }),
             });
             toStation(JSON.stringify([2, id, action, payload]));
+          });
+        guard.liftLimit(stationId, deadline, send).then(
+          (result) => {
+            if (result.sent || stopped) return;
+            deps.logger.warn({ stationId, action }, 'no room to clear the controller limit');
+            answerCsms(
+              createCallError(
+                id,
+                errorCodeForProtocol('GenericError', protocol),
+                'local controller limit in force; no room to clear it now',
+              ),
+            );
           },
           (err: unknown) => {
             deps.logger.error({ err, stationId }, 'room for a clear not made; clear refused');

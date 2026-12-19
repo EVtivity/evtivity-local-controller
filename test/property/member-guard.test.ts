@@ -160,8 +160,11 @@ const PURPOSES = [
 
 /** Whether a clear with these fields removes a profile of `ids` at stack 1 on EVSE 0 (the oracle). */
 function clearRemoves(payload: Record<string, unknown>, ids: ReadonlySet<number>): boolean {
+  // An independent reading of OCPP 2.1 K10: a known id clears that profile (FR.03); the
+  // controller does not know every id on the station, so a foreign id may name none and the
+  // station then clears by the criteria as a logical AND (FR.04).
   const id = payload['chargingProfileId'];
-  if (id !== undefined) return typeof id === 'number' && ids.has(id);
+  if (id !== undefined && (typeof id !== 'number' || ids.has(id))) return true;
   const c = (payload['chargingProfileCriteria'] ?? {}) as Record<string, unknown>;
   const purpose = c['chargingProfilePurpose'];
   const purposeHits =
@@ -363,6 +366,10 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
         const payload = pick<Record<string, unknown>>([
           {},
           { chargingProfileId: pick([7, LOAD_MANAGEMENT_PROFILE_ID]) },
+          {
+            chargingProfileId: pick([7, 424242, LOAD_MANAGEMENT_PROFILE_ID]),
+            chargingProfileCriteria: { chargingProfilePurpose: pick(PURPOSES) },
+          },
           { chargingProfileCriteria: { chargingProfilePurpose: pick(PURPOSES) } },
           { chargingProfileCriteria: { stackLevel: pick([0, 1, 2]) } },
           { chargingProfileCriteria: { evseId: pick([0, 1]) } },
@@ -374,20 +381,21 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
         }
         if (decision.kind === 'forwardAfterRoom') {
           const deadline = scheduler.now() + 25_000;
-          const room = lb.makeRoom(id, deadline);
-          let token: string | null | undefined;
-          void room.then((t) => {
-            token = t;
-          });
-          while (token === undefined) await cycle(5_000);
-          if (token !== null) {
-            if (removes) {
-              mayHold.set(id, ratingOf(id));
-              const over = overLimit();
-              if (over !== null) failures.push(`clear at ${id}: ${over}`);
-            }
-            lb.clearDone(id, token);
-          }
+          let result: { sent: boolean } | undefined;
+          // The clear reaches the station only through the one limit path (U9).
+          void lb
+            .liftLimit(id, deadline, () => {
+              if (removes) {
+                mayHold.set(id, ratingOf(id));
+                const over = overLimit();
+                if (over !== null) failures.push(`clear at ${id}: ${over}`);
+              }
+              return Promise.resolve();
+            })
+            .then((r) => {
+              result = r;
+            });
+          while (result === undefined) await cycle(5_000);
         }
         break;
       }

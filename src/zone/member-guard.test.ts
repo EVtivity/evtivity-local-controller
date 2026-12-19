@@ -3,7 +3,6 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  clearRemovesLimit,
   memberGuard,
   mergeSetVariablesResult,
   profileRefused,
@@ -102,13 +101,22 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
           { chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' } },
           { chargingProfileCriteria: { stackLevel: 1 } },
           { chargingProfileCriteria: { evseId: 0 } },
+          // An id the station may not hold clears by the criteria (K10.FR.04, review R2-H1).
+          { chargingProfileId: 7 },
+          {
+            chargingProfileId: 424242,
+            chargingProfileCriteria: { chargingProfilePurpose: 'ChargingStationMaxProfile' },
+          },
         ]) {
           expect(memberGuard(protocol, 'ClearChargingProfile', payload, IDS)).toEqual({
             kind: 'forwardAfterRoom',
           });
         }
         for (const payload of [
-          { chargingProfileId: 7 },
+          {
+            chargingProfileId: 7,
+            chargingProfileCriteria: { chargingProfilePurpose: 'TxProfile' },
+          },
           { chargingProfileCriteria: { chargingProfilePurpose: 'TxProfile' } },
           { chargingProfileCriteria: { stackLevel: 2 } },
           { chargingProfileCriteria: { evseId: 1 } },
@@ -221,6 +229,16 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
         ['SetChargingProfile', profile2x({ id: '7' })],
         ['SetChargingProfile', profile2x({ id: 4_294_967_396 })],
         ['ClearChargingProfile', { chargingProfileId: 4_294_967_396 }],
+        // 4294967296 wraps to EVSE 0 in an int32 station: the controller's limit (UM39).
+        [
+          'ClearChargingProfile',
+          {
+            chargingProfileCriteria: {
+              chargingProfilePurpose: 'ChargingStationMaxProfile',
+              evseId: 4_294_967_296,
+            },
+          },
+        ],
         ['ClearChargingProfile', { chargingProfileCriteria: { stackLevel: '2' } }],
         [
           'ClearChargingProfile',
@@ -382,13 +400,15 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
         { id: 1_000_000_000 },
         { chargingProfilePurpose: 'ChargePointMaxProfile' },
         { connectorId: 0, stackLevel: 1 },
+        { id: 7 },
+        { id: 424242, chargingProfilePurpose: 'ChargePointMaxProfile' },
       ]) {
         expect(memberGuard('ocpp1.6', 'ClearChargingProfile', payload, IDS)).toEqual({
           kind: 'forwardAfterRoom',
         });
       }
       for (const payload of [
-        { id: 7 },
+        { id: 7, chargingProfilePurpose: 'TxProfile' },
         { chargingProfilePurpose: 'TxDefaultProfile' },
         { connectorId: 1 },
         { stackLevel: 3 },
@@ -443,6 +463,71 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
     });
   });
 
+  describe('second review: spelling, network configuration and setpoints', () => {
+    it('R2-L1: refuses an action spelled like a guarded one in another case or with spaces', () => {
+      for (const action of ['clearchargingprofile', ' SetChargingProfile', 'SETVARIABLES ']) {
+        expect(memberGuard('ocpp2.1', action, {}, IDS)).toMatchObject({ kind: 'refuse' });
+      }
+      expect(memberGuard('ocpp2.1', 'GetVariables', { getVariableData: [] }, IDS)).toEqual({
+        kind: 'forward',
+      });
+    });
+
+    it('R2-L2: refuses 2.1 NetworkConfiguration SetVariables items, in any name case', () => {
+      for (const name of ['NetworkConfiguration', 'networkconfiguration']) {
+        const item = {
+          component: { name, instance: '1' },
+          variable: { name: 'OcppCsmsUrl' },
+          attributeValue: 'wss://elsewhere.example/ocpp',
+        };
+        expect(
+          reaches(memberGuard('ocpp2.1', 'SetVariables', { setVariableData: [item] }, IDS)),
+        ).toBe(false);
+      }
+    });
+
+    it('forwards a 2.1 setpoint TxProfile and leaves the controller limit in place', () => {
+      // The composite schedule takes the lowest charging limit and setpoint among the leading
+      // profiles of each purpose (OCPP 2.1 Part 2, K. Smart Charging, combining profiles), so the
+      // controller's station maximum still caps a setpoint.
+      const payload = {
+        evseId: 1,
+        chargingProfile: {
+          id: 7,
+          stackLevel: 0,
+          chargingProfilePurpose: 'TxProfile',
+          chargingProfileKind: 'Absolute',
+          chargingSchedule: [
+            {
+              id: 1,
+              chargingRateUnit: 'W',
+              chargingSchedulePeriod: [
+                { startPeriod: 0, operationMode: 'CentralSetpoint', setpoint: 99000 },
+              ],
+            },
+          ],
+        },
+      };
+      expect(memberGuard('ocpp2.1', 'SetChargingProfile', payload, IDS)).toEqual({
+        kind: 'forwardCanonical',
+      });
+      expect(
+        memberGuard(
+          'ocpp2.1',
+          'SetChargingProfile',
+          {
+            ...payload,
+            chargingProfile: {
+              ...payload.chargingProfile,
+              chargingProfilePurpose: 'ChargingStationMaxProfile',
+            },
+          },
+          IDS,
+        ),
+      ).toMatchObject({ kind: 'answer' });
+    });
+  });
+
   describe('the checks behind the schema (defense in depth)', () => {
     it('refuses a profile whose id is not a plain integer or whose purpose is not spelled exactly', () => {
       const p = profile2x().chargingProfile;
@@ -452,13 +537,6 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
         true,
       );
       expect(profileRefused(p, false, IDS)).toBe(false);
-    });
-
-    it('takes a clear with an odd purpose spelling, level or EVSE as one that may remove the limit', () => {
-      expect(clearRemovesLimit(undefined, 'txprofile', undefined, undefined, IDS)).toBe(true);
-      expect(clearRemovesLimit(undefined, 'TxProfile', undefined, undefined, IDS)).toBe(false);
-      expect(clearRemovesLimit(undefined, undefined, '2', undefined, IDS)).toBe(true);
-      expect(clearRemovesLimit('7', undefined, undefined, undefined, IDS)).toBe(true);
     });
   });
 });

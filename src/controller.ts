@@ -48,6 +48,7 @@ import { AdminAuth } from './admin/auth.js';
 import { AdminServer } from './admin/server.js';
 import { memberGuard } from './zone/member-guard.js';
 import { MemberTakeover } from './zone/takeover.js';
+import { ProfileReports } from './zone/profile-reports.js';
 import { SERVER_TLS_KEY, parseStoredServerTls } from './lib/server-certificate.js';
 import { ZoneState } from './zone/state.js';
 
@@ -280,6 +281,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const zone: { balancer?: LoadBalancer } = {};
   // A session start or end also wakes a scheduled OnIdle reset and a waiting install (U2).
   const firmwareWake: { poke?: () => void } = {};
+  // The controller's own reads of members' profiles (U11), answered on the member sessions.
+  const profileReports = new ProfileReports(scheduler);
   // The takeover of newly limited members (review H1), set once the members exist.
   const takeoverRef: { current?: MemberTakeover } = {};
   const zoneState = new ZoneState((stationId, event) => {
@@ -423,11 +426,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         limits: (stationId) => balancer.limitsMember(stationId),
         decide: (stationId, protocol, action, payload) =>
           memberGuard(protocol, action, payload, balancer.controllerProfileIds(stationId)),
-        makeRoom: (stationId, deadlineMs) => balancer.makeRoom(stationId, deadlineMs),
-        clearDone: (stationId, token) => {
-          balancer.clearDone(stationId, token);
-        },
+        liftLimit: (stationId, deadlineMs, send) => balancer.liftLimit(stationId, deadlineMs, send),
       },
+      reports: profileReports,
       observe: {
         call: (stationId, action, payload) => {
           zoneState.observeCall(stationId, action, payload, scheduler.now());
@@ -439,20 +440,40 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     });
   }
 
+  /** An LC call to a connected member. */
+  const callMember = (
+    id: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const session = members.session(id);
+    return session === undefined
+      ? Promise.reject(new Error('the station is not connected'))
+      : session.callStation(action, payload);
+  };
   takeoverRef.current = new MemberTakeover({
     limits: (id) => balancer.limitsMember(id),
     connected: (id) => members.session(id) !== undefined,
     protocolOf: (id) => protocols.get(id),
-    call: (id, action, payload) => {
-      const session = members.session(id);
-      return session === undefined
-        ? Promise.reject(new Error('the station is not connected'))
-        : session.callStation(action, payload);
+    call: callMember,
+    // The takeover's clears go out only through the one limit path (U9).
+    clear: async (id, payload) => {
+      const deadline =
+        scheduler.now() + deviceModel.integer('OCPPCommCtrlr', 'MessageTimeout', 'Default') * 1000;
+      const result = await balancer.liftLimit(id, deadline, () =>
+        callMember(id, 'ClearChargingProfile', payload),
+      );
+      if (!result.sent) logger.info({ stationId: id }, 'takeover clear not sent: no room or held');
+      return result.sent ? result.value : null;
     },
+    readProfiles: (id, purpose) =>
+      profileReports.read(id, purpose, (action, payload) => callMember(id, action, payload)),
+    controllerIds: (id) => balancer.controllerProfileIds(id),
     pin: (id) => balancer.pin(id),
     release: (id, token) => {
-      balancer.clearDone(id, token);
+      balancer.unpin(id, token);
     },
+    now: () => scheduler.now(),
     scheduler,
     logger,
   });
