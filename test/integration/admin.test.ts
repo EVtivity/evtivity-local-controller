@@ -280,6 +280,11 @@ describe('admin page changes (plan 5.4, U2, U8, Tasks 18 and 19)', () => {
     // A removal needs its confirmation box: without it nothing changes.
     expect((await post('/layout/remove', {})).status).toBe(400);
     expect(lc?.controller.zoneBudgetKw()).toBeCloseTo(142.5, 6);
+    const refused = (await lc?.controller.store.listAudit(50)) ?? [];
+    expect(
+      refused.some((r) => r.event === 'layout_removed_refused' && r.detail === 'not confirmed'),
+    ).toBe(true);
+    expect(refused.some((r) => r.event === 'layout_removed')).toBe(false);
     expect((await post('/layout/remove', { confirm: '1' })).status).toBe(200);
     // Power sharing holds every station at 0 kW: the budget counts as 0, no station is admitted
     // by the removed layout.

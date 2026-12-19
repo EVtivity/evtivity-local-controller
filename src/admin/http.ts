@@ -133,7 +133,7 @@ export interface PageFrame {
   signOut: string;
 }
 
-/** The EVtivity logo mark (assets/evtivity-logo.svg), served by the admin server at this path. */
+/** The EVtivity logo mark (LOGO_SVG in logo.ts), served by the admin server at this path. */
 export const LOGO_PATH = '/logo.svg';
 
 const LOGO = (size: number): string =>

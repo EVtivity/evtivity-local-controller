@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -43,6 +42,7 @@ import {
   type FieldOptions,
   type PageFrame,
 } from './http.js';
+import { LOGO_SVG } from './logo.js';
 import { ADMIN_CSS } from './style.js';
 
 /** What the admin page reads and changes; the controller implements it (plan 5.4). */
@@ -175,9 +175,6 @@ export class AdminServer {
   /** Per address: the window of the last written attempt row and the attempts not written. */
   readonly #attempts = new Map<string, { startedAtMs: number; suppressed: number }>();
 
-  /** The EVtivity logo mark, read once from assets/ (the image ships it beside dist/). */
-  readonly #logo = readFileSync(new URL('../../assets/evtivity-logo.svg', import.meta.url));
-
   constructor(options: AdminServerOptions) {
     this.#o = options;
     this.#server = createServer(
@@ -266,7 +263,7 @@ export class AdminServer {
     }
     if (req.method === 'GET' && path === LOGO_PATH) {
       res.writeHead(200, { ...securityHeaders(), 'content-type': 'image/svg+xml' });
-      res.end(this.#logo);
+      res.end(LOGO_SVG);
       return;
     }
     if (req.method === 'GET' && path === STYLESHEET_PATH) {
@@ -863,6 +860,12 @@ export class AdminServer {
         path === '/layout/station/remove') &&
       body.get('confirm') !== '1'
     ) {
+      // A refused change gets its audit row like the others (the event of the change, refused).
+      const event =
+        path === '/layout/remove'
+          ? 'layout_removed'
+          : `layout_${path.slice('/layout/'.length).replace('/', '_')}`;
+      await this.#audit(req, account, `${event}_refused`, 'not confirmed');
       await done('Panel Layout', ['Tick the box to confirm the removal.'], '/layout');
       return;
     }
