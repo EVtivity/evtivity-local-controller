@@ -52,6 +52,8 @@ function station(protocol = 'ocpp2.1', profiles: StationProfile[] = [OURS, FOREI
     heldBack: 0,
     gates: [] as Promise<void>[],
     pinned: new Set<string>(),
+    /** When the station accepted the controller's own limit. */
+    ownAcceptedAt: 0,
   };
   const scheduler = new ManualScheduler(0);
   const act = async (
@@ -113,7 +115,12 @@ function station(protocol = 'ocpp2.1', profiles: StationProfile[] = [OURS, FOREI
       await act('GetChargingProfiles', { purpose });
       return state.profiles.filter((p) => p.purpose === purpose);
     },
-    controllerIds: () => new Set([LOAD_MANAGEMENT_PROFILE_ID, LOCAL_GENERATION_PROFILE_ID]),
+    ownsLimit: (_id, p, sinceMs) =>
+      p.id === LOAD_MANAGEMENT_PROFILE_ID &&
+      p.purpose === OURS.purpose &&
+      p.stackLevel === OURS.stackLevel &&
+      p.evse === 0 &&
+      state.ownAcceptedAt >= sinceMs,
     pin: (id) => {
       state.pinned.add(id);
       return `t-${id}`;
@@ -207,6 +214,40 @@ describe('member takeover (review H1, safety spec U11)', () => {
     await settle();
     expect(state.pinned.has('CS1')).toBe(true);
     expect(takeover.confirmed('CS1')).toBe(false);
+  });
+
+  it('third review M1: a station maximum that reuses the controller id at another level is cleared by its id', async () => {
+    const spoof: StationProfile = { ...OURS, stackLevel: 9 };
+    const { state, takeover } = station('ocpp2.0.1', [spoof]);
+    takeover.check('CS1');
+    await settle();
+    expect(state.lifted).toEqual([`{"chargingProfileId":${String(LOAD_MANAGEMENT_PROFILE_ID)}}`]);
+    expect(state.profiles).toEqual([]);
+    expect(state.pinned.has('CS1')).toBe(false);
+  });
+
+  it('third review M1: the controller limit accepted before this limited period counts as foreign', async () => {
+    const { state, takeover } = station('ocpp2.0.1', [OURS]);
+    state.ownAcceptedAt = -1;
+    takeover.check('CS1');
+    await settle();
+    expect(state.lifted).toEqual([`{"chargingProfileId":${String(LOAD_MANAGEMENT_PROFILE_ID)}}`]);
+  });
+
+  it('third review M1: a LocalGeneration profile that reuses the controller id is replaced by the 0 kW one above it', async () => {
+    const spoof: StationProfile = {
+      id: LOCAL_GENERATION_PROFILE_ID,
+      purpose: 'LocalGeneration',
+      stackLevel: 9,
+      evse: 0,
+    };
+    const { state, takeover } = station('ocpp2.1', [OURS, spoof]);
+    takeover.check('CS1');
+    await settle();
+    expect(state.profiles.filter((p) => p.purpose === 'LocalGeneration')).toEqual([
+      { ...spoof, stackLevel: 10 },
+    ]);
+    expect(state.pinned.has('CS1')).toBe(false);
   });
 
   it('OCPP 2.0.1 has no LocalGeneration: it is never read there', async () => {
@@ -313,7 +354,10 @@ describe('the 0 kW LocalGeneration profile (U11)', () => {
     });
     expect(leadsLocalGeneration([])).toBe(true);
     expect(leadsLocalGeneration([FOREIGN_GEN])).toBe(false);
-    expect(leadsLocalGeneration([FOREIGN_GEN, own(4)])).toBe(false);
-    expect(leadsLocalGeneration([FOREIGN_GEN, own(5)])).toBe(true);
+    expect(leadsLocalGeneration([FOREIGN_GEN, own(4)], 4)).toBe(false);
+    expect(leadsLocalGeneration([FOREIGN_GEN, own(5)], 5)).toBe(true);
+    // Third review M1: the controller's id at a level it did not set is another profile.
+    expect(leadsLocalGeneration([own(9)], undefined)).toBe(false);
+    expect(leadsLocalGeneration([FOREIGN_GEN, own(5)], 6)).toBe(false);
   });
 });

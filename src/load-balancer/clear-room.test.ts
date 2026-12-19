@@ -40,6 +40,14 @@ describe('room for a member at its rating (U5, Task 13)', () => {
     expect(roomForRating(root, 'CS01', [accepted('CS02', 0)], 20, 0)).toBe(false);
   });
 
+  it('third review H1: another member being lifted counts at its rating, not its accepted limit', () => {
+    // CS02 holds an accepted 0 kW limit, but its own clear is out: it may draw its 22 kW.
+    expect(roomForRating(root, 'CS01', [accepted('CS02', 0)], 69, 0)).toBe(true);
+    expect(roomForRating(root, 'CS01', [accepted('CS02', 0)], 69, 0, new Set(['CS02']))).toBe(
+      false,
+    );
+  });
+
   it('a member outside the zone needs no room', () => {
     expect(roomForRating(root, 'CS77', [], 0, 0)).toBe(true);
   });

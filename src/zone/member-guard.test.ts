@@ -9,6 +9,7 @@ import {
   READING_INTERVAL_MAX_S,
   type GuardDecision,
 } from './member-guard.js';
+import { LOCAL_GENERATION_PROFILE_ID } from './takeover.js';
 
 const IDS = new Set([1_000_000_000, 2_147_483_646]);
 const reaches = (d: GuardDecision): boolean =>
@@ -471,6 +472,24 @@ describe('member command guard (Universal mode plan 6.3 and 7, U5)', () => {
       expect(memberGuard('ocpp2.1', 'GetVariables', { getVariableData: [] }, IDS)).toEqual({
         kind: 'forward',
       });
+    });
+
+    it('third review L1: refuses any action that is not plain letters and digits', () => {
+      for (const action of ['ClearChargingProfile\u0000', 'Clear.ChargingProfile', 'Reset ', '']) {
+        expect(memberGuard('ocpp2.1', action, {}, IDS)).toMatchObject({ kind: 'refuse' });
+      }
+    });
+
+    it('third review L2: answers a clear of LocalGeneration Unknown, as K10.FR.09 says, never forwarding it', () => {
+      for (const payload of [
+        { chargingProfileId: LOCAL_GENERATION_PROFILE_ID },
+        { chargingProfileCriteria: { chargingProfilePurpose: 'LocalGeneration' } },
+      ]) {
+        expect(memberGuard('ocpp2.1', 'ClearChargingProfile', payload, IDS)).toEqual({
+          kind: 'answer',
+          payload: { status: 'Unknown' },
+        });
+      }
     });
 
     it('R2-L2: refuses 2.1 NetworkConfiguration SetVariables items, in any name case', () => {

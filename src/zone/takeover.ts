@@ -40,8 +40,12 @@ export interface TakeoverOptions {
   ): Promise<Record<string, unknown> | null>;
   /** The station's profiles of one purpose (GetChargingProfiles and its reports, 2.x). */
   readProfiles(stationId: string, purpose: ReadPurpose): Promise<StationProfile[]>;
-  /** Every profile id the controller may hold on the member. */
-  controllerIds(stationId: string): ReadonlySet<number>;
+  /**
+   * True only for the controller's own limit profile (third review M1): its id, purpose, stack
+   * level and EVSE 0, accepted by the station since `sinceMs`. A profile that only reuses an id
+   * the controller uses is foreign.
+   */
+  ownsLimit(stationId: string, profile: StationProfile, sinceMs: number): boolean;
   /** Counts the member at its rating until `release` (the zone's pin). */
   pin(stationId: string): string;
   release(stationId: string, token: string): void;
@@ -74,6 +78,10 @@ export class MemberTakeover {
   readonly #running = new Map<string, string>();
   /** The limited period of each member: a run counts only for the period it started in. */
   readonly #epoch = new Map<string, number>();
+  /** When each member's limited period started (its takeover counts only from then). */
+  readonly #since = new Map<string, number>();
+  /** The stack level of the 0 kW LocalGeneration profile the station accepted this period. */
+  readonly #ownGeneration = new Map<string, number>();
   /** Runs that failed and wait for their retry: a change of what is limited starts them now. */
   readonly #retry = new Map<string, TimerHandle>();
 
@@ -95,6 +103,8 @@ export class MemberTakeover {
     this.#retry.get(stationId)?.cancel();
     this.#retry.delete(stationId);
     this.#done.delete(stationId);
+    this.#since.delete(stationId);
+    this.#ownGeneration.delete(stationId);
     this.#epoch.set(stationId, (this.#epoch.get(stationId) ?? 0) + 1);
     const token = this.#running.get(stationId);
     this.#running.delete(stationId);
@@ -130,6 +140,7 @@ export class MemberTakeover {
     if (this.#done.has(stationId) || this.#running.has(stationId)) return;
     if (!this.#o.connected(stationId) || !this.#o.limits(stationId)) return;
     const pinToken = this.#o.pin(stationId);
+    if (!this.#since.has(stationId)) this.#since.set(stationId, this.#o.now());
     this.#running.set(stationId, pinToken);
     void this.#run(stationId, pinToken, this.#epoch.get(stationId) ?? 0);
   }
@@ -183,9 +194,10 @@ export class MemberTakeover {
       return cleared?.['status'] === 'Accepted' || cleared?.['status'] === 'Unknown';
     }
     const v21 = protocol === 'ocpp2.1';
-    const ours = this.#o.controllerIds(stationId);
+    const since = this.#since.get(stationId) ?? this.#o.now();
+    const ours = (p: StationProfile): boolean => this.#o.ownsLimit(stationId, p, since);
     const maxes = await this.#o.readProfiles(stationId, 'ChargingStationMaxProfile');
-    for (const foreign of maxes.filter((p) => !ours.has(p.id))) {
+    for (const foreign of maxes.filter((p) => !ours(p))) {
       const payload = { chargingProfileId: foreign.id };
       // A clear by an id the station holds removes exactly that profile (K10.FR.03).
       const removes = clearedBy(
@@ -199,8 +211,12 @@ export class MemberTakeover {
     if (v21 && !(await this.#outrankLocalGeneration(stationId))) return false;
     // Confirmed only by a read after the cleanup.
     const after = await this.#o.readProfiles(stationId, 'ChargingStationMaxProfile');
-    if (after.some((p) => !ours.has(p.id))) return false;
-    if (v21 && !leadsLocalGeneration(await this.#o.readProfiles(stationId, 'LocalGeneration'))) {
+    if (after.some((p) => !ours(p))) return false;
+    const generation = this.#ownGeneration.get(stationId);
+    if (
+      v21 &&
+      !leadsLocalGeneration(await this.#o.readProfiles(stationId, 'LocalGeneration'), generation)
+    ) {
       return false;
     }
     const ref = { component: { name: 'SmartChargingCtrlr' }, variable: { name: 'Enabled' } };
@@ -220,26 +236,44 @@ export class MemberTakeover {
   /** Sets the 0 kW LocalGeneration profile above every foreign one (U11); true when it leads. */
   async #outrankLocalGeneration(stationId: string): Promise<boolean> {
     const found = await this.#o.readProfiles(stationId, 'LocalGeneration');
-    if (leadsLocalGeneration(found)) return true;
-    const top = Math.max(
-      ...found.filter((p) => p.id !== LOCAL_GENERATION_PROFILE_ID).map((p) => p.stackLevel),
-    );
+    const own = this.#ownGeneration.get(stationId);
+    if (leadsLocalGeneration(found, own)) return true;
+    // Above every other one, a profile reusing the controller's id included: the set replaces
+    // that one by its id (K01.FR.05).
+    const top = Math.max(...found.filter((p) => !isOwnGeneration(p, own)).map((p) => p.stackLevel));
     const reply = await this.#o.call(stationId, 'SetChargingProfile', {
       evseId: 0,
       chargingProfile: zeroLocalGeneration(top + 1, this.#o.now()),
     });
-    return reply['status'] === 'Accepted';
+    if (reply['status'] !== 'Accepted') return false;
+    this.#ownGeneration.set(stationId, top + 1);
+    return true;
   }
 }
 
+/** The controller's own 0 kW LocalGeneration profile: its id, EVSE 0 and the level it set. */
+function isOwnGeneration(p: StationProfile, ownLevel: number | undefined): boolean {
+  return (
+    ownLevel !== undefined &&
+    p.id === LOCAL_GENERATION_PROFILE_ID &&
+    p.purpose === 'LocalGeneration' &&
+    p.evse === 0 &&
+    p.stackLevel === ownLevel
+  );
+}
+
 /**
- * True when no LocalGeneration profile can add capacity: none other than the controller's, or
- * the controller's 0 kW one at a higher stack level than every other (the leading one, Part 2 3.6).
+ * True when no LocalGeneration profile can add capacity: none at all, or the controller's 0 kW
+ * one (set this period at `ownLevel`) above every other (the leading one, Part 2 3.6). A profile
+ * that only reuses the controller's id is another one (third review M1).
  */
-export function leadsLocalGeneration(profiles: readonly StationProfile[]): boolean {
-  const foreign = profiles.filter((p) => p.id !== LOCAL_GENERATION_PROFILE_ID);
+export function leadsLocalGeneration(
+  profiles: readonly StationProfile[],
+  ownLevel?: number,
+): boolean {
+  const foreign = profiles.filter((p) => !isOwnGeneration(p, ownLevel));
   if (foreign.length === 0) return true;
-  const own = profiles.find((p) => p.id === LOCAL_GENERATION_PROFILE_ID);
+  const own = profiles.find((p) => isOwnGeneration(p, ownLevel));
   return own !== undefined && foreign.every((p) => p.stackLevel < own.stackLevel);
 }
 

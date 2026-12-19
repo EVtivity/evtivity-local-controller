@@ -558,6 +558,39 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
       expect(cs1Sends(after)).toBe(0);
     });
 
+    it('third review H1: two lifts never share one room; the second waits for the first to end', async () => {
+      await lb.onZoneConfig(zoneConfig());
+      await run();
+      // Two idle members at 0 kW: the room fits one rating at a time on the 40 kW circuit.
+      const one = lift(scheduler.now() + 60_000);
+      const next = { started: false };
+      const other = lb.liftLimit('CS2', scheduler.now() + 60_000, () => {
+        next.started = true;
+        return Promise.resolve();
+      });
+      await run(10_000);
+      expect(one.started()).toBe(true);
+      expect(next.started).toBe(false);
+      one.finish();
+      await one.result;
+      for (let i = 0; i < 4; i++) await run(10_000);
+      expect(next.started).toBe(true);
+      expect(await other).toEqual({ sent: true, value: undefined });
+    });
+
+    it('third review M1: owns only its accepted limit profile, by id, purpose, level and EVSE 0', async () => {
+      await lb.onZoneConfig(zoneConfig());
+      await run();
+      const own = { id: 100, purpose: 'ChargingStationMaxProfile', stackLevel: 1, evse: 0 };
+      expect(lb.ownsLimitProfile('CS1', own, 0)).toBe(true);
+      expect(lb.ownsLimitProfile('CS1', { ...own, stackLevel: 9 }, 0)).toBe(false);
+      expect(lb.ownsLimitProfile('CS1', { ...own, id: 101 }, 0)).toBe(false);
+      expect(lb.ownsLimitProfile('CS1', { ...own, evse: 1 }, 0)).toBe(false);
+      expect(lb.ownsLimitProfile('CS1', { ...own, purpose: 'TxDefaultProfile' }, 0)).toBe(false);
+      // Accepted before the limited period started: not shown to be the controller's now.
+      expect(lb.ownsLimitProfile('CS1', own, scheduler.now() + 1)).toBe(false);
+    });
+
     it('a lift past its deadline never sends and releases only its own hold', async () => {
       await lb.onZoneConfig(zoneConfig());
       await run();

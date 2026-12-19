@@ -3,6 +3,7 @@
 
 import { ActionRegistry, ActionRegistry16, ActionRegistry201 } from '@evtivity/ocpp-protocol';
 import { clearRemovesLimit, clearRequest } from './clear-effect.js';
+import { LOCAL_GENERATION_PROFILE_ID } from './takeover.js';
 
 /**
  * The member command guard (Universal mode plan, sections 6.3 and 7; invariant U5): the one
@@ -243,6 +244,11 @@ export function memberGuard(
   const v16 = protocol === 'ocpp1.6';
   // An action spelled like a guarded one in another case or with spaces is not one the guard
   // decides on, but a lenient station may read it as one (review R2-L1): refused.
+  // Every OCPP action name is plain letters and digits; anything else (a NUL, a space, a dot) is
+  // a name a station may read another way (third review L1).
+  if (!/^[A-Za-z0-9]+$/.test(action)) {
+    return { kind: 'refuse', reason: 'not an action name' };
+  }
   const folded = action.trim().toLowerCase();
   if (!GUARDED_ACTIONS.has(action) && GUARDED_FOLDED.has(folded)) {
     return { kind: 'refuse', reason: `not the exact spelling of a guarded action` };
@@ -294,7 +300,13 @@ export function memberGuard(
     if (!fields.every(([value, minimum]) => fits(value, minimum))) {
       return { kind: 'refuse', reason: 'an integer field is outside its range' };
     }
-    const removes = clearRemovesLimit(clearRequest(v16, payload), controllerIds);
+    const req = clearRequest(v16, payload);
+    // No clear removes a LocalGeneration profile (K10.FR.06, K10.FR.09, 2.1); the controller's
+    // 0 kW one never leaves this way: answered as the station must answer (third review L2).
+    if (!v16 && (req.id === LOCAL_GENERATION_PROFILE_ID || req.purpose === 'LocalGeneration')) {
+      return { kind: 'answer', payload: { status: 'Unknown' } };
+    }
+    const removes = clearRemovesLimit(req, controllerIds);
     return removes ? { kind: 'forwardAfterRoom' } : { kind: 'forwardCanonical' };
   }
   if (action === 'SetVariables' && !v16) {

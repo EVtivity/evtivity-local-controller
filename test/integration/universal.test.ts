@@ -668,6 +668,75 @@ describe.each(MODES)('$name mode', (mode) => {
       expect(one.station.calls.some((c) => c.action === 'ClearChargingProfile')).toBe(false);
     });
 
+    it('third review H1: two clears at once go out one after the other, never into the same room', async () => {
+      lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
+      const timeline: { id: string; action: string }[] = [];
+      const joined: Record<string, SimStation> = {};
+      for (const id of ['CS01', 'CS02']) {
+        const s = await sim(id, 'ocpp2.1');
+        joined[id] = s.station;
+        s.socket.on('message', (raw: Buffer) => {
+          const msg = JSON.parse(raw.toString()) as unknown[];
+          if (msg[0] === 2) timeline.push({ id, action: String(msg[2]) });
+        });
+      }
+      const csms1 = await zoneCsms.waitForConnection('CS01');
+      const csms2 = await zoneCsms.waitForConnection('CS02');
+      // Both idle at 0 kW; the circuit (34.8 kW) holds one 22 kW rating, not two.
+      await waitFor(
+        () =>
+          (joined['CS01']?.limitsA().length ?? 0) > 0 &&
+          (joined['CS02']?.limitsA().length ?? 0) > 0,
+        'the idle limits',
+        20_000,
+      );
+      const replies = Promise.all([
+        callMember(csms1, 'ClearChargingProfile', {}, 60_000),
+        callMember(csms2, 'ClearChargingProfile', {}, 60_000),
+      ]);
+      const clears = (): { id: string; at: number }[] =>
+        timeline.map((t, at) => ({ ...t, at })).filter((t) => t.action === 'ClearChargingProfile');
+      await waitFor(() => clears().length === 2, 'both clears', 60_000);
+      const [first, second] = clears();
+      if (first === undefined || second === undefined) throw new Error('clears');
+      // Between them the first member got its limit back.
+      expect(
+        timeline
+          .slice(first.at + 1, second.at)
+          .some((t) => t.id === first.id && t.action === 'SetChargingProfile'),
+      ).toBe(true);
+      expect((await replies).map((r) => r[2])).toEqual([
+        { status: 'Accepted' },
+        { status: 'Accepted' },
+      ]);
+    }, 90_000);
+
+    it('third review M1: a station maximum that reuses the controller id at another level is cleared by its id', async () => {
+      lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
+      const spoof = foreignMax(false);
+      spoof.profile['id'] = 1_000_000_000;
+      spoof.profile['stackLevel'] = 9;
+      const one = await sim('CS01', 'ocpp2.1', [spoof]);
+      await sim('CS02', 'ocpp2.1');
+      await waitFor(
+        () =>
+          one.station.calls.some(
+            (c) =>
+              c.action === 'ClearChargingProfile' &&
+              c.payload['chargingProfileId'] === 1_000_000_000,
+          ),
+        'the clear of the profile reusing the controller id',
+        30_000,
+      );
+      await waitFor(
+        () =>
+          one.station.profiles.every(
+            (p) => p.profile['stackLevel'] !== 9 || p.profile['id'] !== 1_000_000_000,
+          ),
+        'the spoofed profile gone',
+      );
+    });
+
     it('H1: a member with smart charging off has it turned on before it counts below its rating', async () => {
       lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);
       let enabled = 'false';

@@ -99,6 +99,8 @@ export function roomForRating(
   entries: readonly AppliedAllocation[],
   budgetKw: number,
   nowMs: number,
+  /** Other members that count at their rating (a lift of theirs waits, sends or was let out). */
+  atRating: ReadonlySet<string> = new Set(),
 ): boolean {
   const path = pathTo(root, stationId);
   if (path === null) return true;
@@ -106,11 +108,15 @@ export function roomForRating(
   const ratingKw = station?.maxPowerKw ?? 0;
   if (!(ratingKw > 0)) return false;
   const byStation = new Map(entries.map((e) => [e.stationId, e]));
+  const ratings = new Map(configStations(root).map((s) => [s.stationId, s.maxPowerKw]));
+  /** What another member counts at: its rating while it is lifted, else what it might enforce. */
+  const otherKw = (id: string): number | null =>
+    atRating.has(id) ? (ratings.get(id) ?? null) : mightEnforceKw(byStation.get(id), { nowMs });
   for (const node of path) {
     let counted = ratingKw + subtreeFixedKw(node);
     for (const other of configStations(node).map((s) => s.stationId)) {
       if (other === stationId) continue;
-      const might = mightEnforceKw(byStation.get(other), { nowMs });
+      const might = otherKw(other);
       if (might == null) return false;
       counted += might;
     }
@@ -119,8 +125,6 @@ export function roomForRating(
   }
   // Per phase: every three-phase node on the path, the member at its rating (review M1).
   const kwOf = (id: string): number =>
-    id === stationId
-      ? ratingKw
-      : (mightEnforceKw(byStation.get(id), { nowMs }) ?? Number.POSITIVE_INFINITY);
+    id === stationId ? ratingKw : (otherKw(id) ?? Number.POSITIVE_INFINITY);
   return phaseOver(path, kwOf) === null;
 }

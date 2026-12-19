@@ -40,6 +40,7 @@ import { entryAfterReply } from './limit-replies.js';
 import { HOLD_FALLBACK_PROFILE_ID, carryHeldRecords, holdRate } from './zone-hold.js';
 import { roomForRating } from './clear-room.js';
 import { LOCAL_GENERATION_PROFILE_ID } from '../zone/takeover.js';
+import { LIMIT_PURPOSES, type StationProfile } from '../zone/clear-effect.js';
 import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
 
 /**
@@ -101,6 +102,12 @@ export interface LoadBalancer {
    */
   pin(stationId: string): string;
   unpin(stationId: string, token: string): void;
+  /**
+   * True only for the controller's own limit profile on the member (third review M1): its
+   * current id, a station maximum purpose, the load management stack level and EVSE 0, with the
+   * limit accepted since `sinceMs`.
+   */
+  ownsLimitProfile(stationId: string, profile: StationProfile, sinceMs: number): boolean;
   /** Every profile id the controller may hold on a member (the guard's refusals). */
   controllerProfileIds(stationId: string): Set<number>;
   /**
@@ -204,21 +211,41 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   ): void => {
     lastEntries = entries;
     const zone = validZone(stored);
-    for (const [token, waiter] of roomWaiters) {
+    // Review H1 (third review): a member whose lift sends, was let out, waits for its limit to
+    // come back or is held by a takeover counts at its rating in every other room check. Waiters
+    // are answered one at a time, each one let out joining that set, so two lifts never share
+    // the same room.
+    const lifting = new Set<string>();
+    for (const [stationId, pin] of pins) {
+      const active =
+        pin.acceptFromCycle !== undefined || [...pin.holds].some((t) => !roomWaiters.has(t));
+      if (active) lifting.add(stationId);
+    }
+    for (;;) {
+      const head = roomWaiters.entries().next().value;
+      if (head === undefined) break;
+      const [token, waiter] = head;
       const room =
         zone != null &&
         !cutsPending &&
-        roomForRating(zone.root, waiter.stationId, entries, zoneKw(), nowMs);
+        roomForRating(zone.root, waiter.stationId, entries, zoneKw(), nowMs, lifting);
       if (room) {
         roomWaiters.delete(token);
         waiter.timer?.cancel();
+        // The head is pinned already; it stays pinned while its send runs.
+        const pin = pins.get(waiter.stationId) ?? { holds: new Set<string>() };
+        pin.holds.add(token);
+        pins.set(waiter.stationId, pin);
+        lifting.add(waiter.stationId);
         waiter.resolve(token);
+        pinHead();
       } else if (nowMs >= waiter.deadlineMs) {
         roomWaiters.delete(token);
         waiter.timer?.cancel();
         release(waiter.stationId, token);
         waiter.resolve(null);
-      }
+        pinHead();
+      } else break;
     }
     for (const [stationId, pin] of pins) {
       if (pin.holds.size > 0 || pin.acceptFromCycle === undefined) continue;
@@ -228,13 +255,25 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     }
   };
   /** Pins the member and resolves a token once there is room for its rating (see liftLimit). */
+  /**
+   * Lifts wait in line (third review H1): only the first waiter is pinned, so the cycle makes
+   * room for one rating at a time and two waiters never block each other at their ratings.
+   */
+  const pinHead = (): void => {
+    const head = roomWaiters.entries().next().value;
+    if (head === undefined) return;
+    const [token, waiter] = head;
+    const pin = pins.get(waiter.stationId) ?? { holds: new Set<string>() };
+    if (pin.holds.has(token)) return;
+    pin.holds.add(token);
+    pins.set(waiter.stationId, pin);
+    soon();
+  };
+
   const makeRoom = (stationId: string, deadlineMs: number): Promise<string | null> => {
     if (!o.active() || stored.kind === 'none') return Promise.resolve(randomUUID());
     if (stored.kind === 'unreadable' || closed) return Promise.resolve(null);
     const token = randomUUID();
-    const pin = pins.get(stationId) ?? { holds: new Set<string>() };
-    pin.holds.add(token);
-    pins.set(stationId, pin);
     let resolveWaiter: (value: string | null) => void = () => undefined;
     const decided = new Promise<string | null>((resolve) => {
       resolveWaiter = resolve;
@@ -253,7 +292,9 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       roomWaiters.delete(token);
       release(stationId, token);
       waiter.resolve(null);
+      pinHead();
     });
+    pinHead();
     soon();
     return decided;
   };
@@ -720,6 +761,21 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       if (!o.active() || stored.kind === 'none') return false;
       if (stored.kind === 'unreadable') return true;
       return configStations(stored.zone.root).some((s) => s.stationId === stationId);
+    },
+    ownsLimitProfile(stationId, profile, sinceMs) {
+      const zone = validZone(stored);
+      const station =
+        zone == null ? undefined : configStations(zone.root).find((s) => s.stationId === stationId);
+      const entry = lastEntries.find((e) => e.stationId === stationId);
+      return (
+        station !== undefined &&
+        profile.id === station.profileId &&
+        LIMIT_PURPOSES.has(profile.purpose) &&
+        profile.stackLevel === LOAD_MANAGEMENT_STACK_LEVEL &&
+        profile.evse === 0 &&
+        entry?.limit.state === 'accepted' &&
+        (entry.limit.acceptedAtMs ?? Number.NEGATIVE_INFINITY) >= sinceMs
+      );
     },
     controllerProfileIds(stationId) {
       const ids = new Set<number>([
