@@ -9,18 +9,23 @@ set -euo pipefail
 # Usage:
 #   scripts/release.sh v0.1.54                          # Bump, check, commit and tag locally
 #   scripts/release.sh v0.1.54 --push                   # Same, then push the commit and the tag
-#   scripts/release.sh v0.1.54-beta.1 --push --branch v0154
+#   scripts/release.sh v0.1.55-beta.1 --push            # On next
 #
-# A stable release pushes its commit to main, a beta to its v<digits> release branch. The push
-# is `HEAD:refs/heads/<branch>` plus the tag in one atomic push (no force). The script refuses
-# a dirty tree, an existing tag, a version not newer than the latest stable tag or the latest
+# Branches (owner decision 2026-12-18, like the public CSMS): a beta is cut from next and pushes
+# to next, a stable is cut from main and pushes to main. A stable needs main to hold origin/next:
+# main is fast-forwarded to it when main is behind, and refused when main has commits next lacks.
+# The push is `HEAD:refs/heads/<branch>` plus the tag in one atomic push (no force). After a pushed
+# stable, next follows main (release_next_follow_main: a fast-forward, or a merge commit
+# `chore(release): merge main into next`, never forced); a failure there does not fail the release
+# and prints the command to rerun. The script refuses a dirty tree, a beta outside next, a stable
+# outside main, an existing tag, a version not newer than the latest stable tag or the latest
 # tag, bundled shared packages in vendor/ that are not the tag's version or that package.json and
 # package-lock.json do not match (scripts/refresh-vendor.sh builds them), and a tag the public
 # CSMS repository does not have. It bumps package.json and the lockfile root, runs
 # typecheck, lint, format check, unit tests (the requirement list check included) and the
 # release script tests, commits `release: version X.Y.Z` (a beta commits
 # `release: prepare X.Y.Z`, never naming the channel) and tags. Any failure before the commit
-# restores every file it changed. Pushing the tag starts .github/workflows/release.yml.
+# restores every file it changed and moves main back. Pushing the tag starts .github/workflows/release.yml.
 #
 # Env: EVTIVITY_CSMS_REPO overrides the public CSMS repository URL (tests use a local repo).
 
@@ -31,7 +36,7 @@ source "$SCRIPT_DIR/release-version.sh"
 PUSH=false
 TAG=""
 BRANCH_ARG=""
-USAGE="Usage: scripts/release.sh vX.Y.Z[-beta.N] [--push] [--branch <release branch>]"
+USAGE="Usage: scripts/release.sh vX.Y.Z[-beta.N] [--push] [--branch next|main]"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -92,6 +97,54 @@ if git remote get-url origin >/dev/null 2>&1; then
   fi
 fi
 
+if git remote get-url origin >/dev/null 2>&1; then
+  NEXT_REF="refs/remotes/origin/$RELEASE_NEXT_BRANCH"
+else
+  NEXT_REF="refs/heads/$RELEASE_NEXT_BRANCH"
+fi
+START_COMMIT=$(git rev-parse HEAD)
+BACKUP_DIR=""
+RELEASE_COMMITTED=false
+release_cleanup() {
+  local status=$?
+  if [ "$status" -ne 0 ] && [ "$RELEASE_COMMITTED" = false ]; then
+    if [ -n "$BACKUP_DIR" ]; then
+      echo ""
+      echo "Release failed: restoring package.json and package-lock.json."
+      cp -p "$BACKUP_DIR/package.json" package.json
+      cp -p "$BACKUP_DIR/package-lock.json" package-lock.json
+    fi
+    if [ "$(git rev-parse HEAD)" != "$START_COMMIT" ]; then
+      echo "Release failed: moving main back to ${START_COMMIT:0:12}."
+      git reset -q --keep "$START_COMMIT"
+    fi
+  fi
+  [ -z "$BACKUP_DIR" ] || rm -rf "$BACKUP_DIR"
+}
+trap release_cleanup EXIT
+
+# A stable is cut from main holding next: fast-forward main to next when main is behind it.
+if ! release_tag_is_prerelease "$TAG"; then
+  if ! NEXT_COMMIT=$(git rev-parse -q --verify "$NEXT_REF^{commit}"); then
+    echo "Error: there is no $RELEASE_NEXT_BRANCH branch. A stable release is cut from main holding $RELEASE_NEXT_BRANCH."
+    exit 1
+  fi
+  if git merge-base --is-ancestor "$NEXT_COMMIT" HEAD; then
+    :
+  elif git merge-base --is-ancestor HEAD "$NEXT_COMMIT"; then
+    git merge -q --ff-only "$NEXT_COMMIT"
+    echo "main fast-forwarded to $RELEASE_NEXT_BRANCH (${NEXT_COMMIT:0:12})."
+  else
+    echo "Error: main has commits $RELEASE_NEXT_BRANCH lacks. Merge $RELEASE_NEXT_BRANCH into main (plain merge, never force), then release again."
+    exit 1
+  fi
+  if git rev-parse -q --verify refs/remotes/origin/main >/dev/null &&
+    ! git merge-base --is-ancestor refs/remotes/origin/main HEAD; then
+    echo "Error: main lacks commits of origin/main. Update main from origin first."
+    exit 1
+  fi
+fi
+
 if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
   echo "Error: tag $TAG already exists. Release tags are never moved or reused."
   exit 1
@@ -124,18 +177,6 @@ echo "CSMS:    $TAG is commit $CSMS_COMMIT"
 echo ""
 
 BACKUP_DIR=$(mktemp -d)
-RELEASE_COMMITTED=false
-release_cleanup() {
-  local status=$?
-  if [ "$status" -ne 0 ] && [ "$RELEASE_COMMITTED" = false ]; then
-    echo ""
-    echo "Release failed: restoring package.json and package-lock.json."
-    cp -p "$BACKUP_DIR/package.json" package.json
-    cp -p "$BACKUP_DIR/package-lock.json" package-lock.json
-  fi
-  rm -rf "$BACKUP_DIR"
-}
-trap release_cleanup EXIT
 cp -p package.json package-lock.json "$BACKUP_DIR/"
 
 echo "Setting the version to $VERSION..."
@@ -173,9 +214,18 @@ echo "Committed $RELEASE_SUBJECT and tagged $TAG."
 
 if [ "$PUSH" = false ]; then
   echo "Not pushed. To publish: git push --atomic origin HEAD:refs/heads/$PUSH_BRANCH refs/tags/$TAG"
-  echo "To discard instead: git tag -d $TAG && git reset --hard HEAD~1"
+  echo "To discard instead: git tag -d $TAG && git reset --hard $START_COMMIT"
+  if ! release_tag_is_prerelease "$TAG"; then
+    echo "After the push, bring $RELEASE_NEXT_BRANCH up to main: bash scripts/release-version.sh release_next_follow_main"
+  fi
   exit 0
 fi
 
 git push -q --atomic origin "HEAD:refs/heads/$PUSH_BRANCH" "refs/tags/$TAG"
 echo "Pushed the release commit to $PUSH_BRANCH and $TAG. The release workflow builds and publishes the image and creates the GitHub release."
+
+if ! release_tag_is_prerelease "$TAG"; then
+  if ! release_next_follow_main; then
+    echo "next follow FAILED: the release stands. Bring $RELEASE_NEXT_BRANCH up to main with: bash scripts/release-version.sh release_next_follow_main"
+  fi
+fi

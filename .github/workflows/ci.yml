@@ -1,12 +1,12 @@
-# CI: runs on pushes to main and the v<digits> release branches, on pull requests to main and on
+# CI: runs on pushes to main and next, on pull requests to main and next and on
 # demand. A push whose commit subject carries " [skip ci]" skips it (GitHub's own rule).
 name: CI
 
 on:
   push:
-    branches: [main, 'v[0-9]*']
+    branches: [main, next]
   pull_request:
-    branches: [main]
+    branches: [main, next]
   workflow_dispatch:
 
 permissions:

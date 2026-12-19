@@ -39,10 +39,13 @@ check "next patch beta newer than stable" ok release_is_newer v0.1.1-beta.1 v0.1
 check "minor beats patch" ok release_is_newer v0.2.0 v0.1.99
 check "equal is not newer" fail release_is_newer v0.1.0 v0.1.0
 check "stable to main" main release_push_branch v0.1.0
+check "stable from detached checkout to main" main release_push_branch v0.1.0 ""
+check "stable from next refused" fail release_push_branch v0.1.0 next
 check "stable from release branch refused" fail release_push_branch v0.1.0 v010
-check "beta to release branch" v020 release_push_branch v0.2.0-beta.1 v020
+check "beta to next" next release_push_branch v0.2.0-beta.1 next
+check "beta from detached checkout to next" next release_push_branch v0.2.0-beta.1
 check "beta to main refused" fail release_push_branch v0.2.0-beta.1 main
-check "beta without branch refused" fail release_push_branch v0.2.0-beta.1
+check "beta from a v<digits> branch refused" fail release_push_branch v0.2.0-beta.1 v020
 check "beta to other branch refused" fail release_push_branch v0.2.0-beta.1 feature
 
 # Tag ordering helpers, in a throwaway repository.

@@ -14,7 +14,7 @@ You indicate agreement by signing the CLA in your pull request, as the pull requ
 2. Create a feature branch from `main`.
 3. Make your changes.
 4. Run `npm run typecheck && npm run lint && npm run format:check && npm test && npm run test:scripts` before submitting. The husky hooks run lint-staged and the commit message check.
-5. Open a pull request against `main`. Maintainers run the integration tests before merging changes to the relay, offline operation, power sharing or updates.
+5. Open a pull request against `main`, even while a beta is in progress on `next`. Maintainers carry merged changes to `next`. Maintainers run the integration tests before merging changes to the relay, offline operation, power sharing or updates.
 
 ## What We Accept
 

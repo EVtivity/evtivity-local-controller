@@ -64,9 +64,11 @@ release_sort_key() {
 
 # release_is_newer <tag> <than>: exit 0 when <tag> has higher semver precedence than <than>.
 release_is_newer() {
-  local a b i
-  a=($(release_sort_key "${1:-}")) || return 1
-  b=($(release_sort_key "${2:-}")) || return 1
+  local a b i keys
+  keys=$(release_sort_key "${1:-}") || return 1
+  read -ra a <<< "$keys"
+  keys=$(release_sort_key "${2:-}") || return 1
+  read -ra b <<< "$keys"
   [ "${#a[@]}" -eq 4 ] && [ "${#b[@]}" -eq 4 ] || return 1
   for i in 0 1 2 3; do
     if [ "${a[$i]}" -gt "${b[$i]}" ]; then return 0; fi
@@ -102,8 +104,14 @@ release_previous_tag() {
   '
 }
 
+# Branches (owner decision 2026-12-18, like the public CSMS): `main` holds stable releases, the
+# long-lived `next` branch every beta. A stable release is cut from `main` holding `next` (or
+# fast-forwarded to it), and `next` then follows `main`, so `next` is never behind `main`.
+RELEASE_NEXT_BRANCH=next
+
 # release_push_branch <tag> [<branch>]: print the branch a release of <tag> pushes to. Stable
-# goes to main; a beta goes to its `v<digits>` release branch and never to main (F23).
+# goes to main; a beta goes to next and never to main (F23). An empty <branch> (a detached
+# checkout) takes the channel's branch.
 release_push_branch() {
   local tag="${1:?release_push_branch needs a tag}" branch="${2:-}"
   if ! release_tag_is_valid "$tag"; then
@@ -111,22 +119,51 @@ release_push_branch() {
     return 1
   fi
   if release_tag_is_prerelease "$tag"; then
-    if [ -z "$branch" ]; then
-      echo "Error: a beta is pushed to its release branch. Check out the branch or pass --branch <release branch>." >&2
+    if [ -n "$branch" ] && [ "$branch" != "$RELEASE_NEXT_BRANCH" ]; then
+      echo "Error: a beta is cut from $RELEASE_NEXT_BRANCH, not $branch." >&2
       return 1
     fi
-    if ! [[ "$branch" =~ ^v[0-9]+$ ]]; then
-      echo "Error: a beta is cut from a v<digits> release branch, not $branch." >&2
-      return 1
-    fi
-    printf '%s\n' "$branch"
+    printf '%s\n' "$RELEASE_NEXT_BRANCH"
   else
     if [ -n "$branch" ] && [ "$branch" != main ]; then
-      echo "Error: a stable release is cut from main, not $branch. Merge $branch into main first." >&2
+      echo "Error: a stable release is cut from main, not $branch." >&2
       return 1
     fi
     printf '%s\n' main
   fi
+}
+
+# release_next_follow_main: after a stable release, bring origin/next up to origin/main. Run from
+# the repo root. A missing next is created at main, a next that holds main is left alone, a next
+# that main contains is fast-forwarded, otherwise main is merged into next with a merge commit
+# `chore(release): merge main into next` (built with git merge-tree, no checkout). Pushes are
+# never forced; a conflict pushes nothing and names the files. Prints one line. Also run it after
+# merging a pull request on main, so the next beta carries it.
+release_next_follow_main() {
+  local nb="$RELEASE_NEXT_BRANCH" main next tree merge out
+  git fetch --quiet origin || { echo "next follow: cannot fetch origin" >&2; return 1; }
+  main=$(git rev-parse -q --verify "refs/remotes/origin/main^{commit}") ||
+    { echo "next follow: no origin/main" >&2; return 1; }
+  next=$(git rev-parse -q --verify "refs/remotes/origin/$nb^{commit}") || next=""
+  if [ -n "$next" ] && git merge-base --is-ancestor "$main" "$next"; then
+    echo "$nb already holds main ${main:0:12}"
+    return 0
+  fi
+  if [ -z "$next" ] || git merge-base --is-ancestor "$next" "$main"; then
+    git push --quiet origin "$main:refs/heads/$nb" || { echo "next follow: push of $nb failed" >&2; return 1; }
+    if [ -z "$next" ]; then echo "$nb created at main ${main:0:12}"; else echo "$nb fast-forwarded to main ${main:0:12}"; fi
+    return 0
+  fi
+  if ! out=$(git merge-tree --write-tree --name-only "$next" "$main"); then
+    out=$(printf '%s\n' "$out" | sed -n '2,/^$/p' | sed '/^$/d' | head -10 | paste -sd ' ' -)
+    echo "next follow: conflict merging main ${main:0:12} into $nb ($out), merge it by hand (plain merge, never force): nothing pushed" >&2
+    return 1
+  fi
+  tree=$(printf '%s\n' "$out" | head -1)
+  merge=$(git commit-tree "$tree" -p "$next" -p "$main" -m "chore(release): merge main into $nb") ||
+    { echo "next follow: cannot create the merge commit" >&2; return 1; }
+  git push --quiet origin "$merge:refs/heads/$nb" || { echo "next follow: push of $nb failed" >&2; return 1; }
+  echo "merged main ${main:0:12} into $nb"
 }
 
 # release_set_version <tag>: write the tag's version into package.json and the root entries of
@@ -237,7 +274,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     release_tag_is_valid | release_tag_is_prerelease | release_tag_channel | \
       release_base_version | release_sort_key | release_is_newer | release_latest_stable_tag | \
       release_latest_tag | release_previous_tag | release_push_branch | release_csms_tag_commit | \
-      release_check_shared_packages) "$fn" "$@" ;;
+      release_check_shared_packages | release_next_follow_main) "$fn" "$@" ;;
     *)
       echo "Unknown function: $fn" >&2
       exit 1

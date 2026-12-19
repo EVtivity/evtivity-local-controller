@@ -104,11 +104,15 @@ for tag in v0.1.54-alpha.1 v0.1.54-rc.1 v0.1.54-beta v0.1.54-nightly.1 v0.1.54+1
 done
 out=$(run "$repo" v0.1.54-beta.1)
 expect "beta from main refused" 1 "$?"
-expect_output "beta from main message" "release branch" "$out"
+expect_output "beta from main message" "a beta is cut from next, not main" "$out"
 git -C "$repo" checkout -q -b v0154
+out=$(run "$repo" v0.1.54-beta.1)
+expect "beta from a v<digits> branch refused" 1 "$?"
+expect_output "beta from a v<digits> branch message" "a beta is cut from next, not v0154" "$out"
+git -C "$repo" checkout -q -b next
 out=$(run "$repo" v0.1.54)
-expect "stable from a release branch refused" 1 "$?"
-expect_output "stable from a release branch message" "cut from main" "$out"
+expect "stable from next refused" 1 "$?"
+expect_output "stable from next message" "cut from main, not next" "$out"
 echo dirty > "$repo/dirty.txt"
 out=$(run "$repo" v0.1.54-beta.1)
 expect "dirty tree refused" 1 "$?"
@@ -117,7 +121,7 @@ rm "$repo/dirty.txt"
 
 # Shared packages (LCD-75): vendor/ at another version, or a lock file that does not match it.
 repo=$(new_repo stale 0.1.54-beta.1)
-git -C "$repo" checkout -q -b v0154
+git -C "$repo" checkout -q -b next
 : > "$STUB_NPM_LOG"
 out=$(run "$repo" v0.1.54-beta.2 --push)
 expect "vendor of another beta refused" 1 "$?"
@@ -129,7 +133,7 @@ expect "version untouched after a refusal" 0.0.0 "$(node -p 'require(process.arg
 expect "nothing pushed after a refusal" "" "$(git -C "$TMP/stale.git" tag -l)"
 
 repo=$(new_repo relocked 0.1.54-beta.1)
-git -C "$repo" checkout -q -b v0154
+git -C "$repo" checkout -q -b next
 node -e '
   const fs = require("fs");
   const file = process.argv[1];
@@ -144,14 +148,14 @@ expect_output "lock mismatch named" "with the integrity of vendor/evtivity-ocpp-
 
 # The CSMS release must exist.
 repo=$(new_repo nocsms 0.1.55-beta.1)
-git -C "$repo" checkout -q -b v0155
+git -C "$repo" checkout -q -b next
 out=$(run "$repo" v0.1.55-beta.1)
 expect "missing CSMS release refused" 1 "$?"
 expect_output "missing CSMS release message" "does not exist in $CSMS" "$out"
 
 # A failing check restores the bumped files.
 repo=$(new_repo failing 0.1.54-beta.1)
-git -C "$repo" checkout -q -b v0154
+git -C "$repo" checkout -q -b next
 out=$(STUB_NPM_FAIL=lint run "$repo" v0.1.54-beta.1)
 expect "failing check stops the release" 1 "$?"
 expect_output "failing check named" "Lint failed" "$out"
@@ -161,7 +165,7 @@ expect "no tag after a failed check" "" "$(git -C "$repo" tag -l)"
 
 # A beta without --push: bump, checks, commit and tag, nothing pushed.
 repo=$(new_repo beta 0.1.54-beta.1)
-git -C "$repo" checkout -q -b v0154
+git -C "$repo" checkout -q -b next
 : > "$STUB_NPM_LOG"
 out=$(run "$repo" v0.1.54-beta.1)
 expect "beta release" 0 "$?"
@@ -177,17 +181,19 @@ expect "nothing pushed without --push" "" "$(git -C "$TMP/beta.git" tag -l)"
 out=$(run "$repo" v0.1.54-beta.1)
 expect "existing tag refused" 1 "$?"
 
-# A beta with --push: the release branch and the tag in one push.
+# A beta with --push: next and the tag in one push.
 repo=$(new_repo betapush 0.1.54-beta.1)
-git -C "$repo" checkout -q -b v0154
+git -C "$repo" checkout -q -b next
 out=$(run "$repo" v0.1.54-beta.1 --push)
 expect "beta push" 0 "$?"
-expect "release branch pushed" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$TMP/betapush.git" rev-parse v0154)"
+expect "next pushed" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$TMP/betapush.git" rev-parse next)"
 expect "beta tag pushed" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$TMP/betapush.git" rev-parse v0.1.54-beta.1)"
 expect "main untouched by a beta" "$(git -C "$repo" rev-parse HEAD~1)" "$(git -C "$TMP/betapush.git" rev-parse main)"
 
-# A stable from main with --push, after its beta: not newer is refused, the stable goes through.
+# A stable from main with --push, after its beta: not newer is refused, the stable goes through,
+# and next follows main.
 repo=$(new_repo stable 0.1.54)
+git -C "$repo" push -q origin main:next
 git -C "$repo" tag v0.1.54-beta.1
 git -C "$repo" push -q origin v0.1.54-beta.1
 out=$(run "$repo" v0.1.53)
@@ -197,6 +203,94 @@ expect "stable push" 0 "$?"
 expect "stable commit subject" "release: version 0.1.54" "$(git -C "$repo" log -1 --format=%s)"
 expect "main pushed" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$TMP/stable.git" rev-parse main)"
 expect "stable tag pushed" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$TMP/stable.git" rev-parse v0.1.54)"
+expect "next follows main" "$(git -C "$repo" rev-parse HEAD)" "$(git -C "$TMP/stable.git" rev-parse next)"
+expect_output "next fast-forward reported" "next fast-forwarded to main" "$out"
+
+# A stable needs next.
+repo=$(new_repo nonext 0.1.54)
+out=$(run "$repo" v0.1.54)
+expect "stable without next refused" 1 "$?"
+expect_output "stable without next message" "there is no next branch" "$out"
+
+# A stable on main behind next fast-forwards main to next first.
+repo=$(new_repo behind 0.1.54)
+git -C "$repo" checkout -q -b next
+git -C "$repo" commit -q --allow-empty -m 'feat: beta work'
+git -C "$repo" push -q origin next
+git -C "$repo" checkout -q main
+out=$(run "$repo" v0.1.54 --push)
+expect "stable behind next" 0 "$?"
+expect_output "main fast-forward reported" "main fast-forwarded to next" "$out"
+expect "stable carries the next work" "feat: beta work" "$(git -C "$TMP/behind.git" log -1 --format=%s main~1)"
+expect "next follows main after the fast-forward" "$(git -C "$TMP/behind.git" rev-parse main)" "$(git -C "$TMP/behind.git" rev-parse next)"
+
+# A failing check after the fast-forward moves main back.
+repo=$(new_repo behindfail 0.1.54)
+git -C "$repo" checkout -q -b next
+git -C "$repo" commit -q --allow-empty -m 'feat: beta work'
+git -C "$repo" push -q origin next
+git -C "$repo" checkout -q main
+start=$(git -C "$repo" rev-parse HEAD)
+out=$(STUB_NPM_FAIL=lint run "$repo" v0.1.54)
+expect "failing stable check stops" 1 "$?"
+expect "main moved back after a failed check" "$start" "$(git -C "$repo" rev-parse HEAD)"
+expect "tree clean after a failed stable" "" "$(git -C "$repo" status --porcelain)"
+
+# A stable on main with commits next lacks is refused and main stays.
+repo=$(new_repo diverged 0.1.54)
+git -C "$repo" checkout -q -b next
+git -C "$repo" commit -q --allow-empty -m 'feat: beta work'
+git -C "$repo" push -q origin next
+git -C "$repo" checkout -q main
+git -C "$repo" commit -q --allow-empty -m 'fix: main work'
+git -C "$repo" push -q origin main
+start=$(git -C "$repo" rev-parse HEAD)
+out=$(run "$repo" v0.1.54)
+expect "stable with main ahead of next refused" 1 "$?"
+expect_output "diverged message" "main has commits next lacks" "$out"
+expect "main untouched after the refusal" "$start" "$(git -C "$repo" rev-parse HEAD)"
+
+# release_next_follow_main: a next with its own commit gets main through a merge commit; a
+# conflict pushes nothing; a next that holds main is left alone.
+follow() { (cd "$1" && bash scripts/release-version.sh release_next_follow_main 2>&1); }
+repo=$(new_repo follow 0.1.54)
+git -C "$repo" checkout -q -b next
+echo beta > "$repo/beta.txt"
+git -C "$repo" add beta.txt
+git -C "$repo" commit -q -m 'feat: beta work'
+git -C "$repo" push -q origin next
+git -C "$repo" checkout -q main
+echo fix > "$repo/fix.txt"
+git -C "$repo" add fix.txt
+git -C "$repo" commit -q -m 'fix: main work'
+git -C "$repo" push -q origin main
+out=$(follow "$repo")
+expect "follow merge" 0 "$?"
+expect_output "follow merge reported" "merged main" "$out"
+expect "follow merge subject" "chore(release): merge main into next" "$(git -C "$TMP/follow.git" log -1 --format=%s next)"
+expect "follow merge parents" "$(git -C "$TMP/follow.git" rev-parse next~0^1) $(git -C "$TMP/follow.git" rev-parse main)" \
+  "$(git -C "$TMP/follow.git" log -1 --format=%P next)"
+expect "follow merge keeps both changes" "beta.txt fix.txt" \
+  "$(git -C "$TMP/follow.git" ls-tree --name-only next -- beta.txt fix.txt | paste -sd ' ' -)"
+out=$(follow "$repo")
+expect "follow when next holds main" 0 "$?"
+expect_output "follow when next holds main reported" "next already holds main" "$out"
+repo=$(new_repo conflict 0.1.54)
+git -C "$repo" checkout -q -b next
+echo beta > "$repo/same.txt"
+git -C "$repo" add same.txt
+git -C "$repo" commit -q -m 'feat: beta work'
+git -C "$repo" push -q origin next
+before=$(git -C "$repo" rev-parse next)
+git -C "$repo" checkout -q main
+echo fix > "$repo/same.txt"
+git -C "$repo" add same.txt
+git -C "$repo" commit -q -m 'fix: main work'
+git -C "$repo" push -q origin main
+out=$(follow "$repo")
+expect "follow conflict" 1 "$?"
+expect_output "follow conflict names the file" "(same.txt)" "$out"
+expect "follow conflict pushed nothing" "$before" "$(git -C "$TMP/conflict.git" rev-parse next)"
 
 if [ "$fails" -ne 0 ]; then
   echo "release tests: $fails failed"
