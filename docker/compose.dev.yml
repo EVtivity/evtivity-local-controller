@@ -1,0 +1,22 @@
+# Local development stack (plan 19.5, F31): the LC image built from the working tree.
+# The fixture CSMS stub for offline and cut-off work arrives with plan task 2.3; until then
+# the LC only loads its bootstrap file and logs its startup line.
+# It never starts a database of its own. One stack at a time on the development machine:
+# end every run with `docker compose -f docker/compose.dev.yml down --rmi local --volumes`.
+name: evtivity-lc-dev
+services:
+  local-controller:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    read_only: true
+    environment:
+      LC_BOOTSTRAP_FILE: /bootstrap/valid-profile2.json
+      LOG_LEVEL: debug
+    volumes:
+      - ../test/fixtures/bootstrap:/bootstrap:ro
+      - lc-data:/data
+    tmpfs:
+      - /tmp
+volumes:
+  lc-data:

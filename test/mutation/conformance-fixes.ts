@@ -1,0 +1,341 @@
+// Copyright (c) 2026 EVtivity. All rights reserved.
+// SPDX-License-Identifier: BUSL-1.1
+
+// Mutation check of the conformance finding fixes (the design plan,
+// section 3): each mutation breaks one rule in the source, runs the tests that guard it, expects
+// them to fail, and restores the file. Prints KILLED or SURVIVED per mutation; exit 1 when one
+// survives or no longer applies.
+// Usage: npx tsx test/mutation/conformance-fixes.ts [CF1 CF2 ...]
+//        MUTATION_MODE=universal|evtivity npx tsx test/mutation/conformance-fixes.ts
+
+import { integration, runMutations, withModes, type Mutation } from './runner.js';
+
+const MUTATIONS: Mutation[] = [
+  // V1, V2: one version per upgrade, the next only after a subprotocol refusal.
+  {
+    name: 'CF1 every shared version in one upgrade',
+    file: 'src/bridge/members.ts',
+    from: '        protocols: [protocol],\n        ca: this.#o.csmsCa,',
+    to: '        protocols: request.protocols,\n        ca: this.#o.csmsCa,',
+    tests: ['src/bridge/members.test.ts'],
+    command: integration('relay'),
+  },
+  {
+    name: 'CF2 no fallback after a refused subprotocol',
+    file: 'src/bridge/members.ts',
+    from: '      if (!versionRefused(result)) break;',
+    to: '      break;',
+    tests: ['src/bridge/members.test.ts'],
+  },
+  {
+    name: 'CF1u every shared version in one upgrade (unit)',
+    file: 'src/bridge/members.ts',
+    from: '        protocols: [protocol],\n        ca: this.#o.csmsCa,',
+    to: '        protocols: request.protocols,\n        ca: this.#o.csmsCa,',
+    tests: ['src/bridge/members.test.ts'],
+  },
+  {
+    name: 'CF3 fallback after any refusal',
+    file: 'src/bridge/members.ts',
+    from: "  return !result.ok && result.reason === 'refused' && (result.status ?? 400) === 400;",
+    to: '  return !result.ok;',
+    tests: ['src/bridge/members.test.ts'],
+  },
+  {
+    name: 'CF4 fallback while stale',
+    file: 'src/bridge/members.ts',
+    from: '      staleBeforeOpen = i > 0 ? this.#stale(stationId, pending) : null;',
+    to: '      staleBeforeOpen = null;',
+    tests: ['src/bridge/members.test.ts'],
+  },
+  // K1, K2: a drop fences every attempt issued so far, in the cache's reads and writes.
+  {
+    name: 'CF5 drop without the fence',
+    file: 'src/credentials-cache/index.ts',
+    from: '  async drop(stationId: string): Promise<void> {\n    this.#rejectedThrough.set(',
+    to: '  async drop(stationId: string): Promise<void> {\n    void this.#rejectedThrough.get(stationId);\n    new Map<string, number>().set(',
+    tests: ['src/credentials-cache/index.test.ts'],
+  },
+  {
+    name: 'CF6 a fenced entry still verifies',
+    file: 'src/credentials-cache/index.ts',
+    from: '    if (stored.attemptId <= (this.#rejectedThrough.get(stationId) ?? 0)) return null;\n',
+    to: '',
+    tests: ['src/credentials-cache/index.test.ts'],
+  },
+  {
+    name: 'CF7 the controller drops in the store directly',
+    file: 'src/controller.ts',
+    from: '    credentials.drop(stationId).catch((err: unknown) => {',
+    to: '    store.deleteCredential(stationId).catch((err: unknown) => {',
+    tests: ['test/guards/state-model.test.ts'],
+    command: integration('offline'),
+  },
+  {
+    name: 'CF7u the controller drops in the store directly (guard)',
+    file: 'src/controller.ts',
+    from: '    credentials.drop(stationId).catch((err: unknown) => {',
+    to: '    store.deleteCredential(stationId).catch((err: unknown) => {',
+    tests: ['test/guards/state-model.test.ts'],
+  },
+  // R1: GetReport reports exactly what B08 selects.
+  {
+    name: 'CF8 GetReport not handled',
+    file: 'src/own-handlers/index.ts',
+    from: "  'GetBaseReport',\n  'GetReport',",
+    to: "  'GetBaseReport',",
+    tests: ['src/own-handlers/index.test.ts'],
+  },
+  {
+    name: 'CF9 Accepted for an empty selection',
+    file: 'src/own-handlers/index.ts',
+    from: "payload: { status: 'EmptyResultSet' }",
+    to: "payload: { status: 'Accepted' }",
+    tests: ['src/own-handlers/index.test.ts'],
+  },
+  {
+    name: 'CF10 Problem kept when absent',
+    file: 'src/device-model/index.ts',
+    from: "return c === 'Problem' ? value === 'true' : value === undefined || value === 'true';",
+    to: "return value === undefined || value === 'true';",
+    tests: ['src/device-model/index.test.ts'],
+  },
+  {
+    name: 'CF11 variable instance ignored',
+    file: 'src/device-model/index.ts',
+    from: '        return cv.variable.instance === undefined || cv.variable.instance === def.variableInstance;',
+    to: '        return true;',
+    tests: ['src/device-model/index.test.ts'],
+  },
+  {
+    name: 'CF12 criteria ignored beside components',
+    file: 'src/device-model/index.ts',
+    from: '      if (criteria === undefined || criteria.length === 0) return true;',
+    to: '      if (criteria === undefined || criteria.length === 0 || componentVariables !== undefined) return true;',
+    tests: ['src/device-model/index.test.ts'],
+  },
+  {
+    name: 'CF13 a component with an EVSE matches',
+    file: 'src/device-model/index.ts',
+    from: '        if (cv.component.evse !== undefined) return false;\n',
+    to: '',
+    tests: ['src/device-model/index.test.ts'],
+  },
+  // B1, B2: the budget schedule at the cycle's time, fail closed.
+  {
+    name: 'CF14 the first period only (the finding)',
+    file: 'src/load-balancer/budget-schedule.ts',
+    from: '  for (const p of s.periods) if (p.startS <= offsetS) found = p;',
+    to: '  found = s.periods[0] ?? null;',
+    tests: ['src/load-balancer/index.test.ts'],
+    command: integration('zone'),
+  },
+  {
+    name: 'CF14u budget from the time it was received only (unit)',
+    file: 'src/load-balancer/zone-budget.ts',
+    from: '    return budgetScheduleKw(schedule, rate, nowMs, nowMs + BUDGET_LOOKAHEAD_MS);',
+    to: '    return budgetScheduleKw(schedule, rate, record.receivedAtMs, record.receivedAtMs);',
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'CF15 no look-ahead',
+    file: 'src/load-balancer/zone-budget.ts',
+    from: '    return budgetScheduleKw(schedule, rate, nowMs, nowMs + BUDGET_LOOKAHEAD_MS);',
+    to: '    return budgetScheduleKw(schedule, rate, nowMs, nowMs);',
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'CF16 a time with no period counts unlimited',
+    file: 'src/load-balancer/budget-schedule.ts',
+    from: 'kw = Math.min(kw, p === null ? lowestBudgetKw(b, rate) : periodKw(p, s.unit, rate));',
+    to: 'kw = Math.min(kw, p === null ? Infinity : periodKw(p, s.unit, rate));',
+    tests: ['src/load-balancer/budget-schedule.test.ts'],
+  },
+  {
+    name: 'CF17 an unreadable stored profile counts as no budget',
+    file: 'src/load-balancer/zone-budget.ts',
+    from: '    if (schedule === null) return record.kw;',
+    to: '    if (schedule === null) return null;',
+    tests: ['src/load-balancer/index.test.ts'],
+  },
+  {
+    name: 'CF18 numberPhases ignored',
+    file: 'src/load-balancer/budget-schedule.ts',
+    from: '  const phases = Math.min(rate.phases, p.phases ?? rate.phases);',
+    to: '  const phases = rate.phases;',
+    tests: ['src/load-balancer/budget-schedule.test.ts'],
+  },
+  {
+    name: 'CF19 phase limits ignored',
+    file: 'src/load-balancer/budget-schedule.ts',
+    from: '  const lowest = Math.min(p.limit, p.limitL2 ?? Infinity, p.limitL3 ?? Infinity);',
+    to: '  const lowest = p.limit;',
+    tests: ['src/load-balancer/budget-schedule.test.ts'],
+  },
+  {
+    name: 'CF20 recurrency ignored',
+    file: 'src/load-balancer/budget-schedule.ts',
+    from: '  if (b.recurrencyMs !== undefined) offsetMs %= b.recurrencyMs;\n',
+    to: '',
+    tests: ['src/load-balancer/budget-schedule.test.ts'],
+  },
+  {
+    name: 'CF21 periods out of order accepted',
+    file: 'src/load-balancer/budget-schedule.ts',
+    from: '      if ((periods[i]?.startS ?? 0) <= (periods[i - 1]?.startS ?? 0)) return null;',
+    to: '      void periods[i];',
+    tests: ['src/load-balancer/budget-schedule.test.ts', 'src/load-balancer/index.test.ts'],
+  },
+  // S1, S2: the 1.6 takeover confirms on the accepted top-level maximum, with no lift.
+  {
+    name: 'CF22 1.6 confirmed without an accepted maximum',
+    file: 'src/zone/takeover.ts',
+    from: "      const since = this.#since.get(stationId) ?? this.#o.now();\n      if (!this.#o.limitAccepted(stationId, since)) return 'wait';",
+    to: '      void this.#since;',
+    tests: ['src/zone/takeover.test.ts'],
+  },
+  {
+    name: 'CF23 1.6 takeover clears by purpose through the one limit path again (the finding)',
+    file: 'src/zone/takeover.ts',
+    from: "      const since = this.#since.get(stationId) ?? this.#o.now();\n      if (!this.#o.limitAccepted(stationId, since)) return 'wait';",
+    to: "      const cleared = await this.#o.clear(stationId, {\n        chargingProfilePurpose: 'ChargePointMaxProfile',\n      });\n      if (cleared?.['status'] !== 'Accepted' && cleared?.['status'] !== 'Unknown') return false;",
+    tests: ['src/zone/takeover.test.ts'],
+    command: integration('zone'),
+  },
+  {
+    name: 'CF23u 1.6 takeover clears by purpose again (unit)',
+    file: 'src/zone/takeover.ts',
+    from: "      const since = this.#since.get(stationId) ?? this.#o.now();\n      if (!this.#o.limitAccepted(stationId, since)) return 'wait';",
+    to: "      const cleared = await this.#o.clear(stationId, {\n        chargingProfilePurpose: 'ChargePointMaxProfile',\n      });\n      if (cleared?.['status'] !== 'Accepted' && cleared?.['status'] !== 'Unknown') return false;",
+    tests: ['src/zone/takeover.test.ts'],
+  },
+  // T1 to T5: one pair per key type, the RSA suites, the slots and the requests.
+  {
+    name: 'CF24 one server certificate only',
+    file: 'src/lib/server-pairs.ts',
+    from: '    if (pair === null || served.some((s) => s.type === pair.type)) continue;',
+    to: '    if (pair === null || served.length > 0) continue;',
+    tests: ['src/lib/server-pairs.test.ts'],
+    command: integration('relay'),
+  },
+  {
+    name: 'CF24u one server certificate only (unit)',
+    file: 'src/lib/server-pairs.ts',
+    from: '    if (pair === null || served.some((s) => s.type === pair.type)) continue;',
+    to: '    if (pair === null || served.length > 0) continue;',
+    tests: ['src/lib/server-pairs.test.ts'],
+  },
+  {
+    name: 'CF25 the TLS_RSA GCM suites not offered',
+    file: 'src/lib/server-pairs.ts',
+    from: '  return `ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:${defaults}:-kRSA:AES128-GCM-SHA256:AES256-GCM-SHA384`;',
+    to: '  return `ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:${defaults}:-kRSA`;',
+    tests: ['src/lib/server-pairs.test.ts'],
+  },
+  {
+    name: 'CF26 every RSA key exchange suite offered',
+    file: 'src/lib/server-pairs.ts',
+    from: '  return `ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:${defaults}:-kRSA:AES128-GCM-SHA256:AES256-GCM-SHA384`;',
+    to: '  return defaults;',
+    tests: ['src/lib/server-pairs.test.ts'],
+  },
+  {
+    name: 'CF27 CertificateSigned installed into the EC slot whatever its key',
+    file: 'src/own-handlers/lc-certificate.ts',
+    from: '    const keys = KEYS[match.type];',
+    to: '    const keys = KEYS.ec;',
+    tests: ['src/own-handlers/lc-certificate.test.ts'],
+  },
+  {
+    name: 'CF28 the RSA slot takes any key',
+    file: 'src/lib/server-certificate.ts',
+    from: '    o.rsa === true &&',
+    to: '    false &&',
+    tests: ['src/lib/server-certificate.test.ts'],
+    command: integration('admin'),
+  },
+  {
+    name: 'CF28u the RSA slot takes any key (unit)',
+    file: 'src/lib/server-certificate.ts',
+    from: '    o.rsa === true &&',
+    to: '    false &&',
+    tests: ['src/lib/server-certificate.test.ts'],
+  },
+  {
+    name: 'CF29 the bootstrap RSA pair not served',
+    file: 'src/controller.ts',
+    from: '      keys.stationTlsRsa,\n',
+    to: '',
+    tests: [],
+    command: integration('relay'),
+  },
+  {
+    name: 'CF30 the trigger requests the EC certificate only',
+    file: 'src/own-handlers/index.ts',
+    from: '            for (const type of LC_KEY_TYPES) {',
+    to: "            for (const type of ['ec'] as const) {",
+    tests: ['src/own-handlers/index.test.ts'],
+  },
+  {
+    name: 'CF31 the RSA upload replaces nothing: RSA slot not served',
+    file: 'src/controller.ts',
+    from: '      uploaded(SERVER_TLS_RSA_KEY),\n',
+    to: '',
+    tests: [],
+    command: integration('admin'),
+  },
+  {
+    name: 'CF32 an RSA CSR signed as ECDSA',
+    file: 'src/lib/csr.ts',
+    from: "  const rsa = o.privateKey.asymmetricKeyType === 'rsa';",
+    to: '  const rsa = false;',
+    tests: ['src/lib/csr.test.ts', 'src/own-handlers/lc-certificate.test.ts'],
+  },
+  // O1 to O3: the CSO name from the CSMS in EVtivity mode.
+  {
+    name: 'CF33 the CSMS CSO name ignored',
+    file: 'src/lib/station-trust.ts',
+    from: '    return this.#csoName === undefined',
+    to: '    return true',
+    tests: ['src/lib/station-trust.test.ts'],
+    command: integration('profile3'),
+    modeCommand: integration('profile3'),
+  },
+  {
+    name: 'CF33u the CSMS CSO name ignored (unit)',
+    file: 'src/lib/station-trust.ts',
+    from: '    return this.#csoName === undefined',
+    to: '    return true',
+    tests: ['src/lib/station-trust.test.ts'],
+  },
+  {
+    name: 'CF34 a new CSO name rechecks nothing',
+    file: 'src/controller.ts',
+    from: '        stationTrust.csoNameChanged();',
+    to: '        void stationTrust;',
+    tests: [],
+    command: integration('profile3'),
+  },
+  {
+    name: 'CF35 any CSO name value accepted',
+    file: 'src/device-model/variables.ts',
+    from: "? 'printable ASCII, at most 64 characters' : null,",
+    to: '? null : null,',
+    tests: ['src/device-model/index.test.ts'],
+  },
+];
+
+runMutations(
+  withModes(MUTATIONS, {
+    // The own connection exists in EVtivity mode only.
+    CF8: ['evtivity'],
+    CF9: ['evtivity'],
+    CF27: ['evtivity'],
+    CF28: ['universal'],
+    CF30: ['evtivity'],
+    CF31: ['universal'],
+    CF33: ['evtivity'],
+    CF34: ['evtivity'],
+  }),
+  process.argv,
+);

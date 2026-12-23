@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+test-results/
+*.log
+.env
+.env.*
+*.tsbuildinfo
+.DS_Store
+# Local bootstrap files and keys; fixtures under test/fixtures/ are committed on purpose
+/bootstrap.json
+/*.key
+/*.p8
+/*.db
+/*.db-wal
+/*.db-shm
+.mutation.lock

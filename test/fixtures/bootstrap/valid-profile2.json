@@ -1,0 +1,13 @@
+{
+  "identity": "LC01",
+  "csmsUrl": "wss://csms.example.test/ocpp",
+  "csmsRootCaFile": "csms-root-ca.placeholder",
+  "security": { "profile": 2, "password": "fixture-commissioning-password" },
+  "stationListen": { "host": "0.0.0.0", "port": 8443 },
+  "stationTls": { "certificateFile": "lc-server.crt", "keyFile": "lc-server.p8" },
+  "keys": {
+    "provider": "file",
+    "passphraseFile": "/run/secrets/lc_key_passphrase",
+    "storeKeyFile": "lc-store.p8"
+  }
+}

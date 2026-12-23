@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "suite": { "type": "string", "const": "evtivity-lc-oca-local-controllers-v1.0" },
+    "spec": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "publisher": { "type": "string" },
+        "version": { "type": "string" },
+        "date": { "type": "string" },
+        "license": { "type": "string" },
+        "pdfSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "required": ["title", "publisher", "version", "date", "license", "pdfSha256"],
+      "additionalProperties": false
+    },
+    "mode": { "type": "string", "enum": ["evtivity", "universal"] },
+    "controller": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "string" },
+        "commit": { "type": "string" },
+        "tag": { "type": "string" },
+        "image": { "type": "string" },
+        "imageDigests": {
+          "type": "object",
+          "propertyNames": { "type": "string" },
+          "additionalProperties": { "type": "string" }
+        },
+        "indexDigest": { "type": "string" }
+      },
+      "required": ["version", "commit", "image", "imageDigests"],
+      "additionalProperties": false
+    },
+    "runner": {
+      "type": "object",
+      "properties": { "version": { "type": "string" }, "contentHash": { "type": "string" } },
+      "required": ["version", "contentHash"],
+      "additionalProperties": false
+    },
+    "schemas": {
+      "type": "object",
+      "properties": { "@evtivity/ocpp-protocol": { "type": "string" } },
+      "required": ["@evtivity/ocpp-protocol"],
+      "additionalProperties": false
+    },
+    "runDate": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+    },
+    "ci": {
+      "type": "object",
+      "properties": { "runUrl": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "implementationStatement": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "description": { "type": "string" },
+          "supported": { "type": "boolean" },
+          "reason": { "type": "string" },
+          "value": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "number" },
+              { "type": "array", "items": { "type": "string" } }
+            ]
+          }
+        },
+        "required": ["id", "description", "supported"],
+        "additionalProperties": false
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "where": { "type": "string" },
+          "kind": { "type": "string" },
+          "cases": { "type": "array", "items": { "type": "string" } },
+          "status": {
+            "type": "string",
+            "enum": ["Passed", "PartlyMet", "NotApplicable", "Pending", "Failed"]
+          },
+          "partlyMet": { "type": "string" },
+          "notApplicable": {
+            "type": "object",
+            "properties": {
+              "item": { "type": "string" },
+              "reason": { "type": "string" },
+              "quote": { "type": "string" }
+            },
+            "required": ["item", "reason", "quote"],
+            "additionalProperties": false
+          },
+          "note": { "type": "string" }
+        },
+        "required": ["id", "where", "kind", "cases", "status"],
+        "additionalProperties": false
+      }
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "module": { "type": "string" },
+          "requirements": { "type": "array", "items": { "type": "string" } },
+          "status": { "type": "string", "enum": ["Passed", "NotApplicable", "Pending", "Failed"] },
+          "extensionStatus": {
+            "type": "string",
+            "enum": ["Passed", "NotApplicable", "Pending", "Failed"]
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "mode": { "type": "string", "enum": ["evtivity", "universal"] },
+                "version": { "type": "string", "enum": ["2.1", "2.0.1", "1.6"] },
+                "profile": {
+                  "anyOf": [
+                    { "type": "number", "const": 2 },
+                    { "type": "number", "const": 3 }
+                  ]
+                },
+                "platform": { "type": "string" },
+                "status": {
+                  "type": "string",
+                  "enum": ["Passed", "NotApplicable", "Pending", "Failed"]
+                },
+                "extension": { "type": "boolean" },
+                "durationMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "n": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "expected": { "type": "string" },
+                      "actual": { "type": "string" },
+                      "status": { "type": "string", "enum": ["Passed", "Failed", "NotApplicable"] }
+                    },
+                    "required": ["n", "expected", "actual", "status"],
+                    "additionalProperties": false
+                  }
+                },
+                "violations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "connection": { "type": "string" },
+                      "direction": { "type": "string", "enum": ["toLc", "fromLc"] },
+                      "frame": { "type": "string" },
+                      "problem": { "type": "string" }
+                    },
+                    "required": ["connection", "direction", "frame", "problem"],
+                    "additionalProperties": false
+                  }
+                },
+                "message": { "type": "string" },
+                "notApplicable": {
+                  "type": "object",
+                  "properties": {
+                    "item": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "quote": { "type": "string" }
+                  },
+                  "required": ["item", "reason", "quote"],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "mode",
+                "version",
+                "profile",
+                "platform",
+                "status",
+                "extension",
+                "durationMs",
+                "steps",
+                "violations"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["id", "name", "module", "requirements", "status", "runs"],
+        "additionalProperties": false
+      }
+    },
+    "summary": {
+      "type": "object",
+      "properties": {
+        "v1": {
+          "type": "object",
+          "properties": {
+            "Passed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "NotApplicable": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "Pending": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "Failed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+          },
+          "required": ["Passed", "NotApplicable", "Pending", "Failed"],
+          "additionalProperties": false
+        },
+        "extension": {
+          "type": "object",
+          "properties": {
+            "Passed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "NotApplicable": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "Pending": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "Failed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+          },
+          "required": ["Passed", "NotApplicable", "Pending", "Failed"],
+          "additionalProperties": false
+        },
+        "requirements": {
+          "type": "object",
+          "properties": {
+            "Passed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "NotApplicable": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "Pending": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "Failed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "PartlyMet": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+          },
+          "required": ["Passed", "NotApplicable", "Pending", "Failed", "PartlyMet"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["v1", "extension", "requirements"],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "suite",
+    "spec",
+    "mode",
+    "controller",
+    "runner",
+    "schemas",
+    "runDate",
+    "ci",
+    "implementationStatement",
+    "requirements",
+    "results",
+    "summary"
+  ],
+  "additionalProperties": false
+}

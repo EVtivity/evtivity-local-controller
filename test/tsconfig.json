@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "lib": ["ES2024", "DOM"],
+    "noEmit": true
+  },
+  "include": [
+    "**/*.ts",
+    "../src/**/*.ts",
+    "../vitest.config.ts",
+    "../vitest.integration.config.ts",
+    "../vitest.load.config.ts"
+  ]
+}

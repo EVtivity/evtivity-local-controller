@@ -1,0 +1,11 @@
+# Starts the updater when the LC writes an update request or the install permission.
+[Unit]
+Description=EVtivity Local Controller update requests
+
+[Path]
+PathChanged=/var/lib/evtivity-lc/updates/request.json
+PathChanged=/var/lib/evtivity-lc/updates/install.json
+Unit=evtivity-lc-updater.service
+
+[Install]
+WantedBy=paths.target

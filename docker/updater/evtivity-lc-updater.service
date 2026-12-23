@@ -1,0 +1,37 @@
+# EVtivity Local Controller updater (plan 7.1, D7, F2; safety spec 10.7). Runs once per trigger:
+# the path unit (the LC wrote request.json or install.json) or the timer (a backstop for a change
+# while a run was going, and a resume after a host reboot). The LC container never receives the
+# container runtime socket; only this host service drives Docker or Podman.
+#
+# It runs as the unprivileged user evtivity-lc-updater (LCD-67): its private
+# state and the image file live in /var/lib/evtivity-lc-updater (StateDirectory, mode 0700), the
+# only other path it writes is the spool, and the polkit rule 50-evtivity-lc-updater.rules lets it
+# restart evtivity-lc.service and nothing else. With Docker the user needs the docker group, which
+# is root-equivalent. The spool is shared through the group evtivity-lc (setgid folder, mode
+# 2770): the LC container runs with that group added, so each side reads the other's files
+# (docker/updater/README.md, M3).
+[Unit]
+Description=EVtivity Local Controller updater
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=evtivity-lc-updater
+Group=evtivity-lc-updater
+SupplementaryGroups=docker evtivity-lc
+EnvironmentFile=-/etc/evtivity-lc/updater.env
+ExecStart=/usr/local/lib/evtivity-lc/evtivity-lc-updater.sh run
+StateDirectory=evtivity-lc-updater
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=/var/lib/evtivity-lc/updates
+# A pull plus the 10-minute rollback window (F6).
+TimeoutStartSec=45min
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
