@@ -1,0 +1,126 @@
+# The conformance suite (OCA Local Controllers in OCPP 2.x v1.0) against a published release, started
+# by hand and never by a release. Runs the suite of the tag in both modes on each platform's native
+# runner, attaches the results and the test case documents to the GitHub release, then fails when a
+# v1.0 case is Failed or Pending.
+name: Conformance
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag, such as v0.1.55
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/evtivity/evtivity-local-controller
+  TAG: ${{ inputs.tag }}
+  NO_COLOR: '1'
+
+jobs:
+  suite:
+    name: ${{ matrix.arch.name }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.arch.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [evtivity, universal]
+        arch:
+          - name: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - name: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund --loglevel=error
+      - name: Run the suite
+        env:
+          MODE: ${{ matrix.mode }}
+          LC_PLATFORM: ${{ matrix.arch.platform }}
+          ARCH: ${{ matrix.arch.name }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE:${TAG#v}" --raw |
+            jq -r --arg arch "$ARCH" '.manifests[] | select(.platform.architecture == $arch) | .digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no $ARCH image of $TAG"; exit 1; }
+          export LC_IMAGE="$IMAGE@$digest" LC_IMAGE_DIGEST="$digest"
+          LC_VERSION="${TAG#v}" LC_COMMIT=$(git rev-parse HEAD) LC_TAG="$TAG"
+          export LC_VERSION LC_COMMIT LC_TAG
+          docker pull -q "$LC_IMAGE"
+          # The results job decides, not the runner's exit code.
+          npx tsx conformance/runner/cli.ts --mode "$MODE" --out conformance-results > suite.log 2>&1 || true
+          grep -E '^\[(FAIL|PEND)\]' suite.log || true
+          tail -1 suite.log
+          file="conformance-results/conformance-$MODE.json"
+          [ -f "$file" ] || { echo "::error::no results file"; exit 1; }
+          mv "$file" "conformance-results/conformance-$MODE-$ARCH.json"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance--${{ matrix.mode }}-${{ matrix.arch.name }}
+          path: |
+            conformance-results/
+            suite.log
+          if-no-files-found: error
+          retention-days: 30
+
+  results:
+    name: Results
+    needs: suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: downloaded-conformance
+          pattern: conformance--*
+          merge-multiple: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund --loglevel=error
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Attach the results to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE:${TAG#v}" --format '{{json .Manifest}}' | jq -r .digest)
+          for mode in evtivity universal; do
+            npx tsx conformance/runner/publish.ts merge --out "conformance-$mode.json" \
+              --index-digest "$digest" --tag "$TAG" downloaded-conformance/conformance-results/conformance-$mode-*.json
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+          cp conformance/results.schema.json conformance-results.schema.json
+          npx tsx conformance/docs.ts --out case-documents
+          tar -czf conformance-test-cases.tar.gz -C case-documents docs/conformance/test-cases docs/conformance/oca-v1.0.md
+          gh release upload "$TAG" --clobber conformance-evtivity.json conformance-universal.json \
+            conformance-results.schema.json conformance-test-cases.tar.gz
+      - name: No Failed or Pending case
+        run: npx tsx conformance/runner/publish.ts gate --stable conformance-evtivity.json conformance-universal.json

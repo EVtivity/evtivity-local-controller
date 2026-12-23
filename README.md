@@ -183,7 +183,7 @@ The shared packages `@evtivity/ocpp-protocol` and `@evtivity/load-rules` come fr
 
 ## Conformance
 
-The controller ships with a black-box conformance suite for the OCA Application Note "Local Controllers in OCPP 2.x" v1.0, in the style of the OCA OCTT: 64 test cases covering every item of the note, run against the released image in EVtivity mode and in Universal mode. Every release publishes the results per mode with its GitHub release. The test cases, the results and how to run it: [Conformance](https://www.evtivity.com/docs/conformance/local-controller-overview).
+The controller ships with a black-box conformance suite for the OCA Application Note "Local Controllers in OCPP 2.x" v1.0, in the style of the OCA OCTT: 64 test cases covering every item of the note, run against a released image in EVtivity mode and in Universal mode. The results of a run are attached to its GitHub release. The test cases, the results and how to run it: [Conformance](https://www.evtivity.com/docs/conformance/local-controller-overview).
 
 These results are self-run by EVtivity, not an OCA certification.
 

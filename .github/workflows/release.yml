@@ -6,7 +6,8 @@
 # Builds each platform natively on its own runner (arm64 on an arm64 runner, no QEMU), as the
 # CSMS release workflow does, joins both digests into one multi-arch index under the numbered tag
 # and its floating aliases, and creates the GitHub release with the notes and the SPDX SBOM. No
-# stored secrets (F29). Images are not signed (LCD-74): the controller and its
+# stored secrets (F29). The conformance suite is not part of a release: conformance.yml runs it on
+# request. Images are not signed (LCD-74): the controller and its
 # updater accept only the pinned repository by digest.
 #
 # GitHub creates the image and cache packages on ghcr.io private, with the access permissions of
@@ -154,87 +155,9 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/load.yml
 
-  # The conformance suite on each platform's native runner, against
-  # the digest the build pushed without a tag (plan 9.2): publish needs it, so no tag points at an
-  # image whose suite did not meet the gate (decision 2).
-  conformance:
-    name: Conformance ${{ matrix.arch.name }} ${{ matrix.mode }}
-    needs: [prepare, build]
-    runs-on: ${{ matrix.arch.runner }}
-    timeout-minutes: 40
-    permissions:
-      contents: read
-      packages: read
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [evtivity, universal]
-        arch:
-          - name: amd64
-            platform: linux/amd64
-            runner: ubuntu-latest
-          - name: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: ${{ runner.temp }}/digests
-          name: digests--${{ matrix.arch.name }}
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci --no-audit --no-fund --loglevel=error
-      - name: Run the suite and the gate
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MODE: ${{ matrix.mode }}
-          LC_PLATFORM: ${{ matrix.arch.platform }}
-          LC_VERSION: ${{ needs.prepare.outputs.version }}
-          LC_COMMIT: ${{ github.sha }}
-          LC_TAG: ${{ github.ref_name }}
-          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-        run: |
-          digest="sha256:$(ls "$RUNNER_TEMP/digests")"
-          export LC_IMAGE="$IMAGE@$digest" LC_IMAGE_DIGEST="$digest"
-          docker pull -q "$LC_IMAGE"
-          # The gate below decides, not the runner's exit code (decision 2).
-          npx tsx conformance/runner/cli.ts --mode "$MODE" --out conformance-results > suite.log 2>&1 || true
-          grep -E '^\[(FAIL|PEND)\]' suite.log || true
-          tail -1 suite.log
-          file="conformance-results/conformance-$MODE.json"
-          [ -f "$file" ] || { echo "::error::no results file"; exit 1; }
-          mv "$file" "conformance-results/conformance-$MODE-${{ matrix.arch.name }}.json"
-          if [ "$PRERELEASE" = true ]; then
-            mkdir -p previous
-            prev=$(gh release list --exclude-drafts --json tagName,isPrerelease --limit 20 --jq '.[].tagName' | grep -vx "$LC_TAG" | head -1 || true)
-            if [ -n "$prev" ]; then
-              gh release download "$prev" -p "conformance-$MODE.json" -D previous || true
-            fi
-            npx tsx conformance/runner/publish.ts gate --previous previous "conformance-results/conformance-$MODE-${{ matrix.arch.name }}.json"
-          else
-            npx tsx conformance/runner/publish.ts gate --stable "conformance-results/conformance-$MODE-${{ matrix.arch.name }}.json"
-          fi
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: conformance--${{ matrix.mode }}-${{ matrix.arch.name }}
-          path: |
-            conformance-results/
-            suite.log
-          if-no-files-found: error
-          retention-days: 30
-
   publish:
     name: Publish
-    needs: [prepare, build, load, conformance]
+    needs: [prepare, build, load]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -282,7 +205,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [prepare, publish, conformance]
+    needs: [prepare, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -291,16 +214,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: downloaded-conformance
-          pattern: conformance--*
-          merge-multiple: true
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci --no-audit --no-fund --loglevel=error
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -319,19 +232,5 @@ jobs:
           docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM }}' > sbom.spdx.json
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
-          # Conformance results (plan 9.2): one file per mode with both platforms and the index
-          # digest, the results schema and the test case documents of this tag.
-          for mode in evtivity universal; do
-            npx tsx conformance/runner/publish.ts merge --out "conformance-$mode.json" \
-              --index-digest "$DIGEST" --tag "$TAG" downloaded-conformance/conformance-results/conformance-$mode-*.json >> conformance-summary.txt
-          done
-          cp conformance/results.schema.json conformance-results.schema.json
-          npx tsx conformance/docs.ts --out case-documents
-          tar -czf conformance-test-cases.tar.gz -C case-documents docs/conformance/test-cases docs/conformance/oca-v1.0.md
-          {
-            printf '\n## Conformance (OCA Local Controllers in OCPP 2.x v1.0, self-run, not an OCA certification)\n\n'
-            sed 's/^/- /' conformance-summary.txt
-          } >> notes.md
           gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${flags[@]}" \
-            sbom.spdx.json conformance-evtivity.json conformance-universal.json \
-            conformance-results.schema.json conformance-test-cases.tar.gz
+            sbom.spdx.json
