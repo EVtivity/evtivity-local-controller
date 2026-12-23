@@ -23,6 +23,7 @@ import { FirmwarePublisher } from './firmware/publish.js';
 import { fileSpool } from './firmware/spool.js';
 import { DEFAULT_IMAGE_REPOSITORY, FirmwareUpdate } from './firmware/update.js';
 import type { Bootstrap } from './lib/bootstrap.js';
+import { readText } from './lib/keys.js';
 import { CsmsClock } from './lib/csms-clock.js';
 import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
@@ -51,7 +52,6 @@ import { sourcesFor } from './mode/sources.js';
 import { CSMS_CA_KEY, CSMS_URL_KEY } from './admin/actions.js';
 import { forgetOldCsms } from './admin/csms-change.js';
 import { Admission } from './bridge/admission.js';
-import { readFile } from 'node:fs/promises';
 import { createAdminActions } from './admin/actions.js';
 import { AdminAuth } from './admin/auth.js';
 import { AdminServer } from './admin/server.js';
@@ -348,8 +348,6 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     offlineThresholdS: () => deviceModel.integer('OCPPCommCtrlr', 'OfflineThreshold'),
     now: () => scheduler.now(),
   });
-  /** The CSMS counts as reachable (plan 6.2), for the Status page. */
-  const csmsReachable = (): boolean => reachability.reachable();
   /** A new CSMS budget can arrive: only over the own connection, so EVtivity mode only. */
   const budgetLinkUp = (): boolean => sources.ownConnection && own.isOpen();
   // Local power sharing (plan Phase 5): the live member state and the zone cycle.
@@ -577,6 +575,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       reachability.memberSocketChanged();
       // Universal mode: a member reaching the CSMS shows it is back; the others reopen now.
       if (open && sources.reopenOnMemberSocket) members.csmsReachable();
+    },
+    onCsmsFailure: (problem) => {
+      reachability.attemptFailed(problem);
     },
     scheduler,
     logger,
@@ -1209,8 +1210,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     const adminTls =
       adminListen?.certificateFile !== undefined && adminListen.keyFile !== undefined
         ? {
-            cert: await readFile(adminListen.certificateFile, 'utf8'),
-            key: await readFile(adminListen.keyFile, 'utf8'),
+            cert: await readText(adminListen.certificateFile, 'admin page certificate'),
+            key: await readText(adminListen.keyFile, 'admin page key'),
             ...(keys.stationTls.passphrase === undefined
               ? {}
               : { passphrase: keys.stationTls.passphrase }),
@@ -1238,7 +1239,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       balancer,
       bootstrapCsmsUrl: bootstrap.csmsUrl,
       csmsUrl,
-      csmsReachable,
+      csmsStatus: () => reachability.status(),
       queueDepth: () => queueDepth,
       storeStatus: () => storeQuota.status(),
       keyPassphrase: keys.stationTls.passphrase,

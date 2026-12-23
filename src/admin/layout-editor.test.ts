@@ -10,8 +10,13 @@ import {
   renderLayoutEditor,
   type LayoutDraft,
 } from './layout-editor.js';
+import { page } from './ui.js';
 
 const f = (o: Record<string, string>) => new URLSearchParams(o);
+
+/** The editor on its page, as markup. */
+const rendered = (...args: Parameters<typeof renderLayoutEditor>): string =>
+  page('Panel Layout', renderLayoutEditor(...args), null).toString();
 
 function build(): LayoutDraft {
   let d = applyLayoutEdit(
@@ -136,7 +141,7 @@ describe('panel layout editor (plan 5.2, Task 5)', () => {
       'node',
       f({ id: 'c1', name: '<script>x</script>', breakerRatingAmps: '63' }),
     );
-    const html = renderLayoutEditor(d, 'tok"en', { active: true, problems: ['<b>p</b>'] });
+    const html = rendered(d, 'tok"en', { active: true, problems: ['<b>p</b>'] });
     expect(html).not.toContain('<script>x');
     expect(html).toContain('&lt;script&gt;x&lt;/script&gt;');
     expect(html).toContain('&lt;b&gt;p&lt;/b&gt;');
@@ -144,7 +149,7 @@ describe('panel layout editor (plan 5.2, Task 5)', () => {
   });
 
   it('ties every field to its own label, with units and required marks (owner decision 2026-12-19)', () => {
-    const html = renderLayoutEditor(build(), 'tok', { active: true, problems: [] }, 3);
+    const html = rendered(build(), 'tok', { active: true, problems: [] }, 3);
     const controls = [...html.matchAll(/<(input|select|textarea)\b([^>]*)>/g)]
       .map((m) => m[2] ?? '')
       .filter((attrs) => !/type="hidden"/.test(attrs));

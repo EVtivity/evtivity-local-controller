@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CsmsStub, waitFor } from '../testing/csms-stub.js';
 import { memoryLogger } from '../testing/fakes.js';
 import { createTestPki, type TestPki } from '../testing/pki.js';
+import { UNKNOWN_CA_TEXT } from './connect.js';
 import { isLcMessageId } from '../lib/ids.js';
 import { ManualScheduler } from '../lib/scheduler.js';
 import {
@@ -13,6 +14,7 @@ import {
   BACKOFF_MIN_MS,
   NotConnectedError,
   OwnConnection,
+  type OwnConnectionOptions,
   backoffMs,
 } from './own-connection.js';
 
@@ -44,7 +46,12 @@ describe('backoffMs', () => {
   });
 });
 
-function own(scheduler: ManualScheduler, events: string[], calls: string[] = []): OwnConnection {
+function own(
+  scheduler: ManualScheduler,
+  events: string[],
+  calls: string[] = [],
+  over: Partial<OwnConnectionOptions> = {},
+): OwnConnection {
   return new OwnConnection({
     baseUrl: stub.url,
     identity: 'LC01',
@@ -66,10 +73,26 @@ function own(scheduler: ManualScheduler, events: string[], calls: string[] = [])
     onConnected: () => events.push('up'),
     onDisconnected: () => events.push('down'),
     random: () => 1,
+    ...over,
   });
 }
 
 describe('OwnConnection', () => {
+  it('logs why the CSMS certificate was refused, and no credential', async () => {
+    const { logger, lines } = memoryLogger();
+    const link = own(new ManualScheduler(), [], [], { ca: pki.rogueCaCert, logger });
+    link.connect();
+    await waitFor(() => lines().length > 0, 'the failure in the log');
+    expect(lines()[0]).toMatchObject({
+      msg: 'own CSMS connection failed',
+      reason: 'unreachable',
+      error: UNKNOWN_CA_TEXT,
+      code: expect.any(String) as string,
+    });
+    expect(JSON.stringify(lines())).not.toContain('Basic x');
+    link.disconnect('done');
+  });
+
   it('sends LC calls with lc- ids, keeps their replies, and answers CSMS calls', async () => {
     const scheduler = new ManualScheduler();
     const events: string[] = [];

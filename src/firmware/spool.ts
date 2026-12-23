@@ -3,6 +3,7 @@
 
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { folderProblem } from '../lib/file-problem.js';
 
 /**
  * The update spool (plan 7.1, F2, safety spec 10.7): a folder shared with the host updater
@@ -26,6 +27,8 @@ export interface SpoolStatus {
 }
 
 export interface UpdateSpool {
+  /** Why the folder cannot be used now, or null: an update needs it. */
+  problem(): string | null;
   writeRequest(request: SpoolRequest): Promise<void>;
   writeInstall(requestId: number): Promise<void>;
   /** The statuses the updater wrote for one request, in order. */
@@ -84,6 +87,10 @@ async function writeAtomic(path: string, text: string): Promise<void> {
 /** The spool on the shared folder (bootstrap `updates.spoolDir`). */
 export function fileSpool(dir: string): UpdateSpool {
   return {
+    problem() {
+      const problem = folderProblem(dir);
+      return problem === null ? null : `the update folder ${dir} cannot be used: ${problem}`;
+    },
     writeRequest: (request) =>
       writeAtomic(join(dir, 'request.json'), `${JSON.stringify(request)}\n`),
     writeInstall: (requestId) =>

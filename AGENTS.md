@@ -39,7 +39,7 @@ npm run check:node-image  # base image rule
 ## Layout
 
 - `src/main.ts`: bootstrap file, startup line, wiring. `src/controller.ts` builds the controller.
-- `src/<module>/`: `station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`, plus `ocpp16/`, `zone/` (power sharing), `firmware/` (updates, resets, published files) `lib/` (clock, ids, logger, bootstrap, keys), `mode/` (Universal and EVtivity mode) and `admin/` (the admin page). The member command guard is `zone/member-guard.ts`; the third-party CSMS test double is `src/testing/third-party-csms.ts`. Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError`.
+- `src/<module>/`: `station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`, plus `ocpp16/`, `zone/` (power sharing), `firmware/` (updates, resets, published files) `lib/` (clock, ids, logger, bootstrap, keys), `mode/` (Universal and EVtivity mode) and `admin/` (the admin page; every UI element is a component of `admin/ui.ts`, and no other admin file holds an HTML tag). The member command guard is `zone/member-guard.ts`; the third-party CSMS test double is `src/testing/third-party-csms.ts`. Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError`.
 - `test/`: integration, load, property and mutation tests, fixtures, source guards and the requirement list check (`test/README.md`).
 - `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host update helper and its systemd units).
 - `scripts/`: release version, changelog, base image, commit message and smoke scripts, with their tests.

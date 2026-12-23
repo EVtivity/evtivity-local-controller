@@ -892,7 +892,7 @@ const MUTATIONS: Mutation[] = [
   },
   {
     name: 'UM122 a layout field label is not tied to its input',
-    file: 'src/admin/http.ts',
+    file: 'src/admin/ui.ts',
     from: '<div class="field"><label for="${id}">',
     to: '<div class="field"><label>',
     tests: ['src/admin/layout-editor.test.ts'],
@@ -1471,7 +1471,6 @@ runMutations(
     UM175: BOTH,
     UM176: BOTH,
     UM177: BOTH,
-    UM178: BOTH,
     UM179: BOTH,
     UM181: BOTH,
     UM182: BOTH,

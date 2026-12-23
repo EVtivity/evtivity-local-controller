@@ -34,11 +34,11 @@
     ]
   },
   "dependencies": {
-    "@evtivity/load-rules": "file:vendor/evtivity-load-rules-0.1.55.tgz",
-    "@evtivity/ocpp-protocol": "file:vendor/evtivity-ocpp-protocol-0.1.55.tgz",
+    "@evtivity/load-rules": "file:vendor/evtivity-load-rules-0.1.56-beta.1.tgz",
+    "@evtivity/ocpp-protocol": "file:vendor/evtivity-ocpp-protocol-0.1.56-beta.1.tgz",
     "better-sqlite3-multiple-ciphers": "13.2.0",
     "pino": "10.4.0",
-    "ws": "8.23.1",
+    "ws": "8.23.4",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -53,7 +53,7 @@
     "lint-staged": "17.7.0",
     "playwright-core": "1.66.1",
     "prettier": "3.10.2",
-    "tsx": "4.23.15",
+    "tsx": "4.23.16",
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "typescript-eslint": "8.75.0",
     "vitest": "5.1.2"

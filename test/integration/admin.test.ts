@@ -15,6 +15,7 @@ import { waitFor } from '../../src/testing/csms-stub.js';
 import { startTestController, type TestController } from '../../src/testing/controller.js';
 import { LAYOUT } from '../../src/testing/layout.js';
 import { createTestPki, type TestPki } from '../../src/testing/pki.js';
+import { connectStation } from '../../src/testing/station.js';
 
 const PASSWORD = 'a-long-admin-password-1';
 let pki: TestPki;
@@ -149,6 +150,50 @@ describe('admin page stylesheet (owner decision 2026-12-19)', () => {
     expect(
       (await client.send('POST', '/admin.css', {}, { origin: 'https://evil.test' })).status,
     ).toBe(403);
+  });
+});
+
+describe('the CSMS on the admin page', () => {
+  it('shows a saved CSMS address, and that it applies after a restart', async () => {
+    lc = await startTestController({ pki, mode: 'universal', admin: true });
+    const client = new AdminClient(lc.controller.adminPort ?? 0, pki.caCert);
+    await setUp(client);
+    expect((await client.send('GET', '/csms')).body).toContain('No CSMS set up yet.');
+    const url = 'wss://csms.example.test/ocpp';
+    const saved = await client.send('POST', '/csms', {
+      csrf: await client.csrf('/csms'),
+      url,
+      ca: pki.caCert,
+      password: PASSWORD,
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body).toContain('Saved. The CSMS applies after the controller restarts.');
+    for (const path of ['/csms', '/']) {
+      const page = (await client.send('GET', path)).body;
+      expect(page).toContain(url);
+      expect(page).toContain('Applies after a restart');
+      expect(page).not.toContain('No CSMS set up yet');
+    }
+  });
+
+  it('waits for a station after a start, then shows why the CSMS connection failed', async () => {
+    const client = await start('universal', { 'lc:memberList': JSON.stringify(['CS01']) });
+    await setUp(client);
+    const before = (await client.send('GET', '/')).body;
+    expect(before).toContain('Waiting for a station');
+    expect(before).toContain('The connection opens with the first station that connects.');
+    expect(before).not.toContain('Offline</span>');
+    const station = await connectStation({
+      port: lc?.controller.stationPort ?? 0,
+      id: 'CS01',
+      password: 'pw',
+      ca: pki.caCert,
+    });
+    expect(station.ok).toBe(false);
+    const after = (await client.send('GET', '/')).body;
+    expect(after).toContain('Offline</span>');
+    expect(after).toContain('ECONNREFUSED');
+    expect(after).not.toContain('Waiting for a station');
   });
 });
 

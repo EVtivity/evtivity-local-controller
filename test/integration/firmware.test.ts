@@ -431,6 +431,31 @@ describe.each(MODES)('$name mode', (mode) => {
       u.line('Downloaded');
     }
 
+    it('refuses an update while the update folder cannot be used, and says why', async () => {
+      lc = await mode.start(stub, {
+        pki,
+        updatesDir: join(pki.dir, 'no-such-folder'),
+        admin: !own,
+      });
+      const client = own ? null : await admin(lc);
+      expect(await requestUpdate(client, 41, IMAGE)).toBe('Rejected (UpdateFolder)');
+      expect(
+        lc
+          .logLines()
+          .filter((l) => String(l['msg']).startsWith('firmware update refused: the update folder')),
+      ).toHaveLength(1);
+      if (client === null) return;
+      const page = await client.send('POST', '/updates', {
+        csrf: await client.csrf('/updates'),
+        location: IMAGE,
+        password: ADMIN_PASSWORD,
+      });
+      expect(page.status).toBe(400);
+      expect(page.body).toMatch(
+        /the update folder [^<]*no-such-folder cannot be used: it does not exist/,
+      );
+    });
+
     it('U2: a forced install goes ahead while a member charges', async () => {
       const u = await updating();
       const cs01 = await member('CS01');

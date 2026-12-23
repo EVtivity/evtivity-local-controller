@@ -20,6 +20,12 @@ export const FORCE_VENDOR_ID = 'com.evtivity.lc';
 export const UPDATE_TICK_MS = 2_000;
 
 /**
+ * The longest wait after a failed step: the wait doubles from UPDATE_TICK_MS, so an update folder
+ * that went away does not fill the log.
+ */
+export const STEP_RETRY_MAX_MS = 5 * 60_000;
+
+/**
  * The longest an allowed install may go without a final status from the updater (L7): the
  * updater's rollback window (10 min) plus a margin. Past it the LC reports InstallationFailed and
  * accepts updates again, so a lost status sequence (a host reboot mid-run, a missing updater)
@@ -79,7 +85,7 @@ export interface FirmwareUpdateOptions {
 
 export type UpdateAnswer = {
   status: 'Accepted' | 'Rejected' | 'AcceptedCanceled' | 'InvalidCertificate';
-  statusInfo?: { reasonCode: string };
+  statusInfo?: { reasonCode: string; additionalInfo?: string };
 };
 
 function escapeRegExp(text: string): string {
@@ -96,6 +102,8 @@ export class FirmwareUpdate {
   readonly #o: FirmwareUpdateOptions;
   #timer: TimerHandle | undefined;
   #running = false;
+  /** Steps that failed in a row. */
+  #failures = 0;
   #closed = false;
   readonly #locationPattern: RegExp;
 
@@ -149,6 +157,14 @@ export class FirmwareUpdate {
       firmware.installDateTime === undefined ? null : Date.parse(firmware.installDateTime);
     if (!Number.isFinite(retrieveAt) || (installAt !== null && !Number.isFinite(installAt))) {
       return { status: 'Rejected', statusInfo: { reasonCode: 'DateTime' } };
+    }
+    const problem = this.#o.spool.problem();
+    if (problem !== null) {
+      this.#o.logger.warn({ requestId: req.requestId }, `firmware update refused: ${problem}`);
+      return {
+        status: 'Rejected',
+        statusInfo: { reasonCode: 'UpdateFolder', additionalInfo: problem.slice(0, 512) },
+      };
     }
     const current = this.#record();
     let status: UpdateAnswer['status'] = 'Accepted';
@@ -252,13 +268,17 @@ export class FirmwareUpdate {
     this.#running = true;
     try {
       await this.#step();
+      this.#failures = 0;
     } catch (err) {
+      this.#failures++;
       this.#o.logger.error({ err }, 'firmware update step failed; tried again');
     } finally {
       this.#running = false;
     }
     const record = this.#record();
-    if (record !== null && record.phase !== 'done') this.#schedule(UPDATE_TICK_MS);
+    if (record !== null && record.phase !== 'done') {
+      this.#schedule(Math.min(UPDATE_TICK_MS * 2 ** this.#failures, STEP_RETRY_MAX_MS));
+    }
   }
 
   async #step(): Promise<void> {

@@ -1269,7 +1269,7 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
       if (failures >= offline.messageAttempts()) {
         deps.logger.error(
           { stationId, seq: head.seq, err: failure },
-          'TransactionEvent refused by the CSMS; held (E13, LCD-49)',
+          'TransactionEvent refused by the CSMS; held',
         );
         await offline.queue.hold(stationId, head.seq);
         offline.securityEvent(

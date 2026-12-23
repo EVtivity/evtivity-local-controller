@@ -7,7 +7,7 @@ import { CsmsStub, waitFor } from '../testing/csms-stub.js';
 import { createTestPki, type TestPki } from '../testing/pki.js';
 import { freePort } from '../testing/station.js';
 import { ManualScheduler } from '../lib/scheduler.js';
-import { connectCsms, csmsUrlFor } from './connect.js';
+import { connectCsms, connectError, csmsUrlFor, UNKNOWN_CA_TEXT } from './connect.js';
 import { keepalive } from './keepalive.js';
 
 let pki: TestPki;
@@ -146,7 +146,12 @@ describe('connectCsms', () => {
         identity: 'CS01',
         auth: { kind: 'basic', header: 'Basic good' },
       }),
-    ).toMatchObject({ ok: false, reason: 'unreachable' });
+    ).toMatchObject({
+      ok: false,
+      reason: 'unreachable',
+      code: 'ECONNREFUSED',
+      error: expect.stringContaining('ECONNREFUSED') as string,
+    });
     const other = createTestPki();
     try {
       expect(
@@ -157,10 +162,65 @@ describe('connectCsms', () => {
           identity: 'CS01',
           auth: { kind: 'basic', header: 'Basic good' },
         }),
-      ).toMatchObject({ ok: false, reason: 'unreachable' });
+      ).toEqual({
+        ok: false,
+        reason: 'unreachable',
+        error: UNKNOWN_CA_TEXT,
+        code: expect.stringMatching(/^(UNABLE_TO|SELF_SIGNED|CERT_SIGNATURE)/) as string,
+      });
     } finally {
       rmSync(other.dir, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    ['names another host', 'ERR_TLS_CERT_ALTNAME_INVALID', 'does not name the host localhost'],
+    ['expired', 'CERT_HAS_EXPIRED', 'or its CA has expired'],
+  ])('says so when the CSMS certificate %s', async (what, code, text) => {
+    const served = pki.stationWith(`csms-${code}`, {
+      cn: 'csms.test',
+      serverAuthOnly: true,
+      ...(what === 'expired' ? { validity: 'expired' as const } : {}),
+    });
+    const csms = new CsmsStub({ pki: { ...pki, csmsCert: served.cert, csmsKey: served.key } });
+    await csms.start();
+    try {
+      expect(
+        await connectCsms({
+          ...base,
+          ca: pki.caCert,
+          baseUrl: csms.url,
+          identity: 'CS01',
+          auth: { kind: 'basic', header: 'Basic good' },
+        }),
+      ).toEqual({
+        ok: false,
+        reason: 'unreachable',
+        error: `the CSMS certificate ${text}`,
+        code,
+      });
+    } finally {
+      await csms.stop();
+    }
+  });
+
+  it.each([
+    ['CERT_HAS_EXPIRED', 'the CSMS certificate or its CA has expired'],
+    ['CERT_NOT_YET_VALID', 'the CSMS certificate or its CA is not valid yet'],
+    ['DEPTH_ZERO_SELF_SIGNED_CERT', UNKNOWN_CA_TEXT],
+    ['ERR_TLS_CERT_ALTNAME_INVALID', 'the CSMS certificate does not name the host csms.test'],
+  ])('names the TLS failure %s in plain words', (code, error) => {
+    const raised = Object.assign(new Error('raw text'), { code });
+    expect(connectError(raised, 'csms.test')).toEqual({ error, code });
+  });
+
+  it('keeps the text of any other failure, and the code of one without a text', () => {
+    expect(connectError(new Error('Opening handshake has timed out'), 'csms.test')).toEqual({
+      error: 'Opening handshake has timed out',
+    });
+    expect(
+      connectError(Object.assign(new Error(''), { code: 'ECONNREFUSED' }), 'csms.test'),
+    ).toEqual({ error: 'ECONNREFUSED', code: 'ECONNREFUSED' });
   });
 });
 

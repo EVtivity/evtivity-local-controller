@@ -6,11 +6,12 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger, settle } from '../testing/fakes.js';
 import type { SpoolRequest, SpoolStatus, UpdateSpool } from './spool.js';
-import { parseStatusLines } from './spool.js';
+import { fileSpool, parseStatusLines } from './spool.js';
 import {
   DEFAULT_IMAGE_REPOSITORY,
   FirmwareUpdate,
   INSTALL_DEADLINE_MS,
+  STEP_RETRY_MAX_MS,
   UPDATE_TICK_MS,
 } from './update.js';
 
@@ -21,7 +22,15 @@ class FakeSpool implements UpdateSpool {
   requests: SpoolRequest[] = [];
   installs: number[] = [];
   lines: SpoolStatus[] = [];
+  /** Set while the folder cannot be used: every write fails. */
+  broken: string | null = null;
+  attempts = 0;
+  problem(): string | null {
+    return this.broken;
+  }
   writeRequest(request: SpoolRequest): Promise<void> {
+    this.attempts++;
+    if (this.broken !== null) return Promise.reject(new Error(this.broken));
     this.requests.push(request);
     return Promise.resolve();
   }
@@ -109,6 +118,37 @@ beforeEach(() => {
   events = [];
   charging = [];
   accepted = true;
+});
+
+describe('an update folder that cannot be used', () => {
+  it('refuses the request and stores nothing, also when the folder is real', async () => {
+    spool.broken = 'the update folder /updates cannot be used: it does not exist';
+    const fw = create();
+    expect(await fw.onUpdateFirmware(request())).toEqual({
+      status: 'Rejected',
+      statusInfo: {
+        reasonCode: 'UpdateFolder',
+        additionalInfo: 'the update folder /updates cannot be used: it does not exist',
+      },
+    });
+    expect(internal.size).toBe(0);
+    expect(fileSpool('/nonexistent/updates').problem()).toBe(
+      'the update folder /nonexistent/updates cannot be used: it does not exist',
+    );
+  });
+
+  it('waits longer after each failed step when the folder goes away, and goes on once it is back', async () => {
+    const fw = create();
+    await fw.onUpdateFirmware(request());
+    spool.broken = 'gone';
+    await elapse(10 * 60_000);
+    // Doubling from 2 s: nine attempts in ten minutes instead of three hundred.
+    expect(spool.attempts).toBeLessThan(12);
+    expect(spool.attempts).toBeGreaterThan(5);
+    spool.broken = null;
+    await elapse(STEP_RETRY_MAX_MS);
+    expect(spool.requests.map((r) => r.requestId)).toEqual([7]);
+  });
 });
 
 describe('U1 images only from the pinned repository by digest', () => {

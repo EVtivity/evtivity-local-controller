@@ -1,14 +1,15 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createPrivateKey } from 'node:crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { StoreCore, StoreKeyError } from '../store/index.js';
 import { createTestPki, type TestPki } from '../testing/pki.js';
 import type { Bootstrap } from './bootstrap.js';
-import { KeyStoreError, loadKeys } from './keys.js';
+import { KEY_FORMAT_HELP, KeyStoreError, loadKeys } from './keys.js';
 
 const PASSPHRASE = 'key-passphrase-5f8a';
 let pki: TestPki;
@@ -117,6 +118,32 @@ describe('the file key provider (D9, F1)', () => {
     await expect(loadKeys(bootstrap({ passphraseFile: join(dir, 'none') }))).rejects.toBeInstanceOf(
       KeyStoreError,
     );
+  });
+
+  it('names the path and the container user for a file it cannot read', async () => {
+    const locked = join(dir, 'locked.p8');
+    writeFileSync(locked, 'x');
+    chmodSync(locked, 0o000);
+    await expect(loadKeys(bootstrap({ storeKeyFile: locked }))).rejects.toThrow(
+      `cannot read the store key file ${locked}: permission denied. The container runs as uid 1000, and that user must be able to read it`,
+    );
+    await expect(loadKeys(bootstrap({ passphraseFile: locked }))).rejects.toThrow(
+      `cannot read the key passphrase file ${locked}: permission denied. The container runs as uid 1000`,
+    );
+    const missing = join(dir, 'none.p8');
+    await expect(loadKeys(bootstrap({ storeKeyFile: missing }))).rejects.toThrow(
+      `cannot read the store key file ${missing}: it does not exist`,
+    );
+  });
+
+  it('says which key format is needed, also for an EC PRIVATE KEY file', async () => {
+    const sec1 = join(dir, 'sec1.pem');
+    writeFileSync(sec1, createPrivateKey(pki.lcClientKey).export({ type: 'sec1', format: 'pem' }));
+    for (const file of [sec1, pki.files.lcClientKey]) {
+      const error = await loadKeys(bootstrap({ storeKeyFile: file })).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(KeyStoreError);
+      expect((error as Error).message).toBe(`the store key file ${KEY_FORMAT_HELP}`);
+    }
   });
 
   it('LC.018 refuses a key file that is not encrypted', async () => {

@@ -26,6 +26,8 @@ function setup(
   lcClient?: { cert: string; key: string },
   cached: string[] = [],
 ) {
+  const { logger, lines } = memoryLogger();
+  const failures: string[] = [];
   const written: [string, string][] = [];
   const states = new ConnectionStates(
     {
@@ -41,7 +43,8 @@ function setup(
     csmsBaseUrl: 'wss://csms.test/ocpp',
     csmsCa: 'ca',
     scheduler: new ManualScheduler(),
-    logger: memoryLogger().logger,
+    logger,
+    onCsmsFailure: (problem) => failures.push(problem),
     states,
     handshakeTimeoutS: () => 30,
     pingIntervalS: () => 0,
@@ -67,10 +70,31 @@ function setup(
       return Promise.resolve(typeof result === 'function' ? result(options) : result);
     },
   });
-  return { members, states, written, attempts };
+  return { members, states, written, attempts, lines, failures };
 }
 
 describe('member admission (LC.050, LC.051, LC.060)', () => {
+  it('logs why the CSMS connection of a station did not open, and no credential', async () => {
+    const { members, lines, failures } = setup({
+      ok: false,
+      reason: 'unreachable',
+      error: 'the CSMS certificate or its CA has expired',
+      code: 'CERT_HAS_EXPIRED',
+    });
+    await members.admit(request);
+    expect(lines()).toContainEqual(
+      expect.objectContaining({
+        msg: 'CSMS did not open the member connection',
+        stationId: 'CS01',
+        reason: 'unreachable',
+        error: 'the CSMS certificate or its CA has expired',
+        code: 'CERT_HAS_EXPIRED',
+      }),
+    );
+    expect(JSON.stringify(lines())).not.toContain('Basic abc');
+    expect(failures).toEqual(['the CSMS certificate or its CA has expired (CERT_HAS_EXPIRED)']);
+  });
+
   it('LC.050 opens the CSMS socket with the station identity, versions and Basic header as presented', async () => {
     const { members, attempts } = setup({ ok: false, reason: 'unauthorized', status: 401 });
     await members.admit(request);

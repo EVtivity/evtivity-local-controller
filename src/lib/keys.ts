@@ -4,6 +4,7 @@
 import { createPrivateKey, hkdfSync, type KeyObject } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Bootstrap } from './bootstrap.js';
+import { fileProblem } from './file-problem.js';
 
 /** A key store that does not open: wrong passphrase, missing file, missing token. */
 export class KeyStoreError extends Error {
@@ -12,6 +13,10 @@ export class KeyStoreError extends Error {
     this.name = 'KeyStoreError';
   }
 }
+
+/** Follows the name of a refused key file: what is wrong and how to write the file. */
+export const KEY_FORMAT_HELP =
+  'is not an encrypted PKCS#8 key. It must hold one key that starts with BEGIN ENCRYPTED PRIVATE KEY. Convert the key with: openssl pkcs8 -topk8 -v2 aes-256-cbc -in <key file> -out <new key file>';
 
 /** HKDF salt of the store key; a new version means a new key (and a new store). */
 export const STORE_KEY_SALT = 'evtivity-lc-store-key-v1';
@@ -32,11 +37,12 @@ export interface LoadedKeys {
   lcClient?: { cert: string; key: string; passphrase: string };
 }
 
-async function readText(file: string, what: string): Promise<string> {
+/** Reads a key, certificate or secret file the bootstrap names; the error names its path. */
+export async function readText(file: string, what: string): Promise<string> {
   try {
     return await readFile(file, 'utf8');
-  } catch {
-    throw new KeyStoreError(`cannot read the ${what} file ${file}`);
+  } catch (err) {
+    throw new KeyStoreError(`cannot read the ${what} file ${file}: ${fileProblem(err, 'read')}`);
   }
 }
 
@@ -50,7 +56,7 @@ export function openEncryptedKey(pem: string, passphrase: string, what: string):
   // file, so an unencrypted key ahead of an encrypted one must not pass (L8).
   const blocks = [...pem.matchAll(/-----BEGIN ([A-Z0-9 ]+)-----/g)].map((m) => m[1]);
   if (blocks.length !== 1 || blocks[0] !== 'ENCRYPTED PRIVATE KEY') {
-    throw new KeyStoreError(`the ${what} is not an encrypted PKCS#8 key (D9)`);
+    throw new KeyStoreError(`the ${what} ${KEY_FORMAT_HELP}`);
   }
   // And it must not open without the passphrase: OpenSSL opens a plain PKCS#8 key relabelled as
   // ENCRYPTED PRIVATE KEY.
@@ -60,7 +66,7 @@ export function openEncryptedKey(pem: string, passphrase: string, what: string):
   } catch {
     opensWithout = false;
   }
-  if (opensWithout) throw new KeyStoreError(`the ${what} is not an encrypted PKCS#8 key (D9)`);
+  if (opensWithout) throw new KeyStoreError(`the ${what} ${KEY_FORMAT_HELP}`);
   try {
     return createPrivateKey({ key: pem, format: 'pem', passphrase });
   } catch {

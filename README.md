@@ -145,7 +145,91 @@ The controller image is `ghcr.io/evtivity/evtivity-local-controller`. It reads o
 
 With security profile 2 the CSMS can change the password of the controller's own connection (`SetVariables` `SecurityCtrlr.BasicAuthPassword`; **Rotate Credentials** on the controller page of the EVtivity CSMS). The controller keeps the new password in its encrypted store and offers it from the next connection on. It also keeps the last one that worked and the one of the bootstrap file, and tries the next of them when the CSMS refuses one. After a change the bootstrap password no longer works at the CSMS: when the store is lost, set a new password in the CSMS and in the bootstrap file.
 
-Publish the station port and the admin port, and mount the store volume, the key passphrase, the store key and the station certificate. To install controller updates from the CSMS, set up the host update helper: [docker/updater/README.md](docker/updater/README.md).
+### Prepare the Files
+
+Run these commands on the gateway. They need OpenSSL. The full guide, with the certificate of the CSMS and troubleshooting: [Prepare the Gateway](https://www.evtivity.com/docs/csms/local-controller-gateway).
+
+1. Create the folders. Only you can open them:
+
+```bash
+mkdir -p ~/local-controller/config ~/local-controller/secrets ~/local-controller/data
+chmod 700 ~/local-controller ~/local-controller/*
+cd ~/local-controller
+```
+
+2. Create the passphrase that opens every key file, and the store key that encrypts the store. Keep a copy of both in a safe place: without them the store cannot be opened.
+
+```bash
+openssl rand -base64 32 > secrets/lc_key_passphrase
+chmod 600 secrets/lc_key_passphrase
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -aes256 -pass file:secrets/lc_key_passphrase -out config/store.p8
+```
+
+3. Create a certificate authority (CA) for the site, unless you have one. OpenSSL asks you to choose a passphrase for its key. Keep `site-ca.key` off the gateway afterwards.
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+  -keyout site-ca.key -out site-ca.crt -days 3650 \
+  -subj "/O=Example CPO/CN=Example Site CA" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+```
+
+4. Create the server certificate with the DNS name of the controller. The stations check it, so they must trust the CA that signed it.
+
+```bash
+LC_NAME=lc01.site.example
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -aes256 -pass file:secrets/lc_key_passphrase -out config/lc-server.p8
+openssl req -new -key config/lc-server.p8 -passin file:secrets/lc_key_passphrase \
+  -subj "/CN=$LC_NAME" -out lc-server.csr
+printf "subjectAltName=DNS:$LC_NAME\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n" > lc-server.ext
+openssl x509 -req -in lc-server.csr -CA site-ca.crt -CAkey site-ca.key \
+  -CAcreateserial -days 365 -sha256 -extfile lc-server.ext -out config/lc-server.crt
+```
+
+5. Write `config/bootstrap.json`. For Universal mode, take the example file, set `identity` and `publicUrl`, and remove `updates` when you do not install the update helper. For EVtivity mode, use this file. Save the certificate of the CA that signed the CSMS server certificate as `config/csms-root-ca.crt`:
+
+```json
+{
+  "identity": "LC-DEPOT-01",
+  "mode": "evtivity",
+  "csmsUrl": "wss://csms.example.com:8443",
+  "csmsRootCaFile": "/config/csms-root-ca.crt",
+  "security": { "profile": 2, "password": "<commissioning password>" },
+  "stationListen": {
+    "host": "0.0.0.0",
+    "port": 8443,
+    "publicUrl": "wss://lc01.site.example:8443/ocpp"
+  },
+  "stationTls": { "certificateFile": "/config/lc-server.crt", "keyFile": "/config/lc-server.p8" },
+  "storeFile": "/data/lc.db",
+  "keys": {
+    "provider": "file",
+    "passphraseFile": "/run/secrets/lc_key_passphrase",
+    "storeKeyFile": "/config/store.p8"
+  }
+}
+```
+
+### Start the Container
+
+The container runs as uid 1000. That user must be able to read `config` and `secrets` and write to `data`, so the first command hands the folders to it. In EVtivity mode, leave out `-p 9443:9443`: the admin page is closed there unless the bootstrap file has an `admin` part.
+
+```bash
+sudo chown -R 1000:1000 config secrets data
+docker run -d --name local-controller --restart unless-stopped \
+  -p 8443:8443 -p 9443:9443 \
+  -v "$PWD/config:/config:ro" -v "$PWD/data:/data" -v "$PWD/secrets:/run/secrets:ro" \
+  -e LC_BOOTSTRAP_FILE=/config/bootstrap.json \
+  ghcr.io/evtivity/evtivity-local-controller:latest
+```
+
+Read the log with `docker logs --tail 50 local-controller`. Restart with `docker restart local-controller`.
+
+To install controller updates from the CSMS or the admin page, set up the host update helper instead of `docker run`: [docker/updater/README.md](docker/updater/README.md). Its [example systemd unit](docker/updater/evtivity-lc.service) starts the same container.
+
+To try the controller without a charger, see [Try It Without a Charger](https://www.evtivity.com/docs/csms/local-controller-try).
 
 ## Setting Up
 
@@ -153,8 +237,8 @@ Universal mode:
 
 1. Start the controller with a bootstrap file that names no CSMS.
 2. Open `https://<gateway>:9443/` in a browser on the site network.
-3. Enter the first-run code from the file the controller wrote next to its store, and choose the admin password.
-4. Set the CSMS, the stations or the panel layout, and upload the server certificate. A stored panel layout turns power sharing on.
+3. Read the first-run code with `sudo cat data/admin-first-run-code`, enter it, and choose the admin password.
+4. Set the CSMS and restart the controller. Then set the stations or the panel layout. A stored panel layout turns power sharing on.
 5. A new controller starts with `AuthorizationCache`: an RFID card the CSMS accepted at the site also works while the CSMS is offline. Change `Functions` on the Offline page.
 6. Point the stations at the controller. They keep their identity and password at the CSMS.
 
@@ -189,7 +273,7 @@ These results are self-run by EVtivity, not an OCA certification.
 
 ## Versioning and Releases
 
-The controller follows the CSMS version line and releases under the same tag as the CSMS release it ships with: controller `v0.1.54` ships with CSMS `v0.1.54`. In EVtivity mode, the controller reports its version in its own BootNotification, and the CSMS checks that it is compatible. Stable images are tagged `X.Y.Z`, `X.Y`, `X`, `latest` and `stable`. Betas are tagged `X.Y.Z-beta.N` and `beta`.
+The controller follows the CSMS version line and releases under the same tag as the CSMS release it ships with: controller `v0.1.55` ships with CSMS `v0.1.55`. In EVtivity mode, the controller reports its version in its own BootNotification, and the CSMS checks that it is compatible. Stable images are tagged `X.Y.Z`, `X.Y`, `X`, `latest` and `stable`. A beta image is tagged `X.Y.Z-beta.N`, and `beta` names the newest one. Without a published beta the `beta` tag does not exist: use `latest`.
 
 ## Security
 

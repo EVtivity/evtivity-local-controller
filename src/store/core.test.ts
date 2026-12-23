@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
@@ -43,6 +43,28 @@ beforeEach(() => {
 afterEach(() => {
   for (const core of open.splice(0)) core.close();
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe('a data folder that cannot be used', () => {
+  it('names the folder or file and the container user', () => {
+    chmodSync(dir, 0o555);
+    expect(() => openCore()).toThrow(
+      new StoreError(
+        `cannot write to the data folder ${dir}: permission denied. The container runs as uid 1000, and that user must be able to write to it`,
+      ),
+    );
+    chmodSync(dir, 0o755);
+    openCore().close();
+    open.splice(0);
+    chmodSync(path, 0o444);
+    expect(() => openCore()).toThrow(
+      `cannot write to the store file ${path}: permission denied. The container runs as uid 1000`,
+    );
+    path = join(dir, 'none', 'lc.db');
+    expect(() => openCore()).toThrow(
+      `cannot write to the data folder ${join(dir, 'none')}: it does not exist`,
+    );
+  });
 });
 
 describe('store schema and migrations', () => {

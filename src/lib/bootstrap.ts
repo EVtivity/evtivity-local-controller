@@ -4,6 +4,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve, dirname } from 'node:path';
 import { z } from 'zod';
+import { fileProblem } from './file-problem.js';
 
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
 const IDENTITY = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
@@ -11,7 +12,7 @@ const IDENTITY = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
 const wssUrl = z
   .string()
   .refine((value) => URL.canParse(value), 'must be a URL')
-  .refine((value) => new URL(value).protocol === 'wss:', 'must use wss:// (TLS only, plan D8)');
+  .refine((value) => new URL(value).protocol === 'wss:', 'must use wss:// (TLS only)');
 
 const securityProfile = z.discriminatedUnion('profile', [
   z.object({
@@ -192,7 +193,10 @@ export async function loadBootstrap(path: string): Promise<Bootstrap> {
   try {
     text = await readFile(path, 'utf8');
   } catch (err) {
-    throw new BootstrapError(`cannot read the bootstrap file ${path}`, { cause: err });
+    throw new BootstrapError(
+      `cannot read the bootstrap file ${path}: ${fileProblem(err, 'read')}`,
+      { cause: err },
+    );
   }
   let json: unknown;
   try {
@@ -294,7 +298,9 @@ async function requireNonEmptyFile(file: string, what: string): Promise<void> {
   try {
     size = (await stat(file)).size;
   } catch (err) {
-    throw new BootstrapError(`the ${what} file ${file} does not exist`, { cause: err });
+    throw new BootstrapError(`cannot read the ${what} file ${file}: ${fileProblem(err, 'read')}`, {
+      cause: err,
+    });
   }
   if (size === 0) throw new BootstrapError(`the ${what} file ${file} is empty`);
 }

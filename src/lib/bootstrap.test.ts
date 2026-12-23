@@ -1,7 +1,7 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -234,7 +234,17 @@ describe('loadBootstrap', () => {
   });
 
   it('refuses a missing file', async () => {
-    await expect(loadBootstrap(join(dir, 'none.json'))).rejects.toThrow(/cannot read/);
+    await expect(loadBootstrap(join(dir, 'none.json'))).rejects.toThrow(
+      /cannot read the bootstrap file .*none\.json: it does not exist/,
+    );
+  });
+
+  it('names the path and the container user for a file it may not read', async () => {
+    const path = await write(valid);
+    await chmod(path, 0o000);
+    await expect(loadBootstrap(path)).rejects.toThrow(
+      `cannot read the bootstrap file ${path}: permission denied. The container runs as uid 1000`,
+    );
   });
 
   it('never puts the password in a validation error', async () => {

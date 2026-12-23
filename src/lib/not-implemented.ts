@@ -11,7 +11,7 @@ export class NotImplementedError extends Error {
   readonly task: string;
 
   constructor(module: string, task: string, operation: string) {
-    super(`${module}.${operation} is not implemented yet (plan task ${task})`);
+    super(`${module}.${operation} is not implemented yet (task ${task})`);
     this.name = 'NotImplementedError';
     this.module = module;
     this.task = task;

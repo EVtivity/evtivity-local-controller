@@ -7,6 +7,7 @@ import { mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { PublishFirmwareRequest } from '@evtivity/ocpp-protocol';
+import { fileProblem } from '../lib/file-problem.js';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler } from '../lib/scheduler.js';
 
@@ -179,7 +180,14 @@ export class FirmwarePublisher {
 
   /** At start: partial files go, unfinished downloads restart, published files must exist. */
   async start(): Promise<void> {
-    await mkdir(this.#o.dir, { recursive: true, mode: 0o750 });
+    try {
+      await mkdir(this.#o.dir, { recursive: true, mode: 0o750 });
+    } catch (err) {
+      throw new Error(
+        `cannot create the firmware folder ${this.#o.dir}: ${fileProblem(err, 'write to')}`,
+        { cause: err },
+      );
+    }
     for (const name of await readdir(this.#o.dir)) {
       if (name.endsWith('.part')) await rm(join(this.#o.dir, name), { force: true });
     }

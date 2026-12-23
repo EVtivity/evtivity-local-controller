@@ -10,7 +10,7 @@ describe('notImplemented', () => {
       new NotImplementedError('store', '2.1', 'open'),
     );
     expect(notImplemented('store', '2.1', 'open')).toThrow(
-      'store.open is not implemented yet (plan task 2.1)',
+      'store.open is not implemented yet (task 2.1)',
     );
   });
 

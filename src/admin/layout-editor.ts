@@ -17,17 +17,24 @@ import {
   TRANSFORMER_RATED_KVA_RANGE,
 } from '@evtivity/load-rules/load-allocation';
 import {
-  Fields,
+  Forms,
   REQUIRED_NOTE,
   badge,
+  banner,
   card,
-  confirmForm,
   emptyState,
-  esc,
-  form,
   grid,
+  link,
+  more,
+  nodeCard,
+  note,
+  p,
+  treeSplit,
+  type Content,
   type FieldOptions,
-} from './http.js';
+  type Html,
+  type TreeItem,
+} from './ui.js';
 
 /**
  * The panel layout editor of the admin page (Universal mode plan 5.2, owner decision
@@ -322,322 +329,281 @@ const TYPE_LABEL: Record<Node['type'], string> = {
   circuit: 'Circuit',
 };
 
-function input(fields: Fields, name: string, value: unknown, o: FieldOptions = {}): string {
-  const def = FIELD[name] ?? { label: name };
-  const { label, ...base } = def;
-  return fields.field(label, name, { ...base, ...o, value });
+function input(f: Forms, name: string, value: unknown, o: FieldOptions = {}): Html {
+  const { label, ...base } = FIELD[name] ?? { label: name };
+  return f.field(label, name, { ...base, ...o, value });
 }
 
-const PHASES_REQUIRED: readonly (readonly [string, string])[] = [
-  ['', 'Choose'],
-  ['3', '3 (three-phase)'],
-  ['1', '1 (single-phase)'],
-];
-const PHASES_OPTIONAL: readonly (readonly [string, string])[] = [
-  ['', 'Same as the parent'],
+const phaseOptions = (empty: string): readonly (readonly [string, string])[] => [
+  ['', empty],
   ['3', '3 (three-phase)'],
   ['1', '1 (single-phase)'],
 ];
 
 function nodeInputs(
-  fields: Fields,
+  f: Forms,
   type: Node['type'],
   n: Partial<Record<string, unknown>>,
   top: boolean,
-): string {
-  const common =
-    input(fields, 'name', n['name'], { required: true }) +
-    input(fields, 'safetyMarginKw', n['safetyMarginKw'] ?? 0) +
-    input(fields, 'unmanagedLoadKw', n['unmanagedLoadKw'] ?? 0);
+): Html[] {
+  const common = [
+    input(f, 'name', n['name'], { required: true }),
+    input(f, 'safetyMarginKw', n['safetyMarginKw'] ?? 0),
+    input(f, 'unmanagedLoadKw', n['unmanagedLoadKw'] ?? 0),
+  ];
   if (type === 'transformer') {
-    return (
-      common +
-      input(fields, 'ratedKva', n['ratedKva'], { required: true }) +
-      input(fields, 'powerFactor', n['powerFactor'] ?? TRANSFORMER_POWER_FACTOR_RANGE.default) +
+    return [
+      ...common,
+      input(f, 'ratedKva', n['ratedKva'], { required: true }),
+      input(f, 'powerFactor', n['powerFactor'] ?? TRANSFORMER_POWER_FACTOR_RANGE.default),
       input(
-        fields,
+        f,
         'loadingLimitPercent',
         n['loadingLimitPercent'] ?? TRANSFORMER_LOADING_LIMIT_RANGE.default,
-      ) +
-      input(fields, 'phases', n['phases'] ?? 3, { options: PHASES_REQUIRED, required: true }) +
-      input(fields, 'voltageV', n['voltageV'] ?? 230, {
-        required: true,
-        hint: 'Phase to neutral.',
-      }) +
-      input(fields, 'perPhaseCapacityKw', n['perPhaseCapacityKw'])
-    );
+      ),
+      input(f, 'phases', n['phases'] ?? 3, { options: phaseOptions('Choose'), required: true }),
+      input(f, 'voltageV', n['voltageV'] ?? 230, { required: true, hint: 'Phase to neutral.' }),
+      input(f, 'perPhaseCapacityKw', n['perPhaseCapacityKw']),
+    ];
   }
-  const electrical =
-    common +
-    input(fields, 'breakerRatingAmps', n['breakerRatingAmps'], { required: true }) +
-    input(fields, 'continuousLoadPercent', n['continuousLoadPercent'] ?? 80) +
-    (type === 'circuit'
-      ? input(fields, 'phaseConnections', n['phaseConnections'], {
-          options: [['', 'All phases of the panel'], ...CIRCUIT_PHASES.map((p) => [p, p] as const)],
-          hint: 'The panel phases this circuit uses.',
-        })
-      : input(fields, 'phaseConnections', n['phaseConnections'], {
-          options: [['', 'None'], ...SUB_PANEL_PHASE_CONNECTIONS.map((p) => [p, p] as const)],
-          hint: 'Only for a single-phase sub-panel of a three-phase parent: the parent phases that feed it.',
-        }));
-  if (type === 'circuit') return electrical;
-  return (
-    electrical +
-    input(fields, 'phases', n['phases'], {
-      options: top ? PHASES_REQUIRED : PHASES_OPTIONAL,
+  const circuit = type === 'circuit';
+  const connections = circuit ? CIRCUIT_PHASES : SUB_PANEL_PHASE_CONNECTIONS;
+  const electrical = [
+    ...common,
+    input(f, 'breakerRatingAmps', n['breakerRatingAmps'], { required: true }),
+    input(f, 'continuousLoadPercent', n['continuousLoadPercent'] ?? 80),
+    input(f, 'phaseConnections', n['phaseConnections'], {
+      options: [
+        ['', circuit ? 'All phases of the panel' : 'None'],
+        ...connections.map((c) => [c, c] as const),
+      ],
+      hint: circuit
+        ? 'The panel phases this circuit uses.'
+        : 'Only for a single-phase sub-panel of a three-phase parent: the parent phases that feed it.',
+    }),
+  ];
+  if (circuit) return electrical;
+  return [
+    ...electrical,
+    input(f, 'phases', n['phases'], {
+      options: phaseOptions(top ? 'Choose' : 'Same as the parent'),
       required: top,
-    }) +
-    input(fields, 'voltageV', n['voltageV'], {
+    }),
+    input(f, 'voltageV', n['voltageV'], {
       required: top,
       hint: top
         ? 'Phase to neutral (three-phase) or the panel voltage.'
         : "Empty: the parent's voltage.",
-    }) +
-    input(fields, 'perPhaseCapacityKw', n['perPhaseCapacityKw'])
-  );
+    }),
+    input(f, 'perPhaseCapacityKw', n['perPhaseCapacityKw']),
+  ];
 }
 
-function stationInputs(
-  fields: Fields,
+const stationInputs = (
+  f: Forms,
   s: Partial<LocalStation>,
   circuits: LocalCircuit[],
-  at?: string,
-): string {
-  return grid(
-    input(fields, 'stationId', s.stationId, { required: true }) +
-      input(fields, 'circuitId', at, {
-        options: circuits.map((c) => [c.id, `${c.name} (${c.id})`] as const),
-        required: true,
-      }) +
-      input(fields, 'maxPowerKw', s.maxPowerKw, { required: true }) +
-      input(fields, 'minPowerKw', s.minPowerKw ?? 0) +
-      input(fields, 'loadPriority', s.loadPriority ?? 5) +
-      input(fields, 'rateUnit', s.rateUnit === 'W' ? 'W' : 'A', {
-        options: [
-          ['A', 'Amperes (A)'],
-          ['W', 'Watts (W)'],
-        ],
-        hint: 'The unit of the charging limits sent to this station.',
-      }) +
-      input(fields, 'evses', formatEvses(s.evses ?? []), { required: true }),
+  at: string,
+): Html =>
+  grid(
+    input(f, 'stationId', s.stationId, { required: true }),
+    input(f, 'circuitId', at, {
+      options: circuits.map((c) => [c.id, `${c.name} (${c.id})`] as const),
+      required: true,
+    }),
+    input(f, 'maxPowerKw', s.maxPowerKw, { required: true }),
+    input(f, 'minPowerKw', s.minPowerKw ?? 0),
+    input(f, 'loadPriority', s.loadPriority ?? 5),
+    input(f, 'rateUnit', s.rateUnit === 'W' ? 'W' : 'A', {
+      options: [
+        ['A', 'Amperes (A)'],
+        ['W', 'Watts (W)'],
+      ],
+      hint: 'The unit of the charging limits sent to this station.',
+    }),
+    input(f, 'evses', formatEvses(s.evses ?? []), { required: true }),
   );
-}
-
-/** A collapsed section: no script, the browser opens and closes it. */
-const more = (summary: string, inner: string): string =>
-  `<details class="more"><summary>${esc(summary)}</summary>${inner}</details>`;
-
-/** The anchors of the nodes and stations, in tree order (ids in a draft may not be valid HTML ids). */
-function anchors(root: Node): Map<object, string> {
-  const out = new Map<object, string>();
-  const walk = (node: Node): void => {
-    out.set(node, `node-${String(out.size + 1)}`);
-    if (node.type === 'circuit') {
-      for (const s of node.stations) out.set(s, `node-${String(out.size + 1)}`);
-    } else for (const child of node.children) walk(child);
-  };
-  walk(root);
-  return out;
-}
 
 /** What a node can carry, in words: the transformer rating or the breaker. */
-function rating(node: Node): string {
-  return node.type === 'transformer'
+const rating = (node: Node): string =>
+  node.type === 'transformer'
     ? `${String(node.ratedKva)} kVA`
     : `${String(node.breakerRatingAmps)} A`;
-}
 
-/** The tree outline beside the forms: every node and station, each a link to its form. */
-function outline(node: Node, ids: Map<object, string>): string {
-  const link = (target: object, kind: string, name: string, meta: string): string =>
-    `<a href="#${ids.get(target) ?? ''}"><span class="badge plain info">${esc(kind)}</span> ${esc(name)} <span class="meta">${esc(meta)}</span></a>`;
-  const children =
-    node.type === 'circuit'
-      ? node.stations.map(
-          (s) => `<li>${link(s, 'Station', s.stationId, `${String(s.maxPowerKw)} kW`)}</li>`,
-        )
-      : node.children.map((c) => `<li>${outline(c, ids)}</li>`);
-  return `${link(node, TYPE_LABEL[node.type], node.name, rating(node))}${children.length > 0 ? `<ul>${children.join('')}</ul>` : ''}`;
-}
+/** The tree and, beside it, the form card of every node and station: one walk makes both. */
+function treeWithCards(f: Forms, draft: LayoutDraft): Html {
+  const circuits = circuitsOf(draft);
+  let count = 0;
+  /** The ids number the tree in order: an id in a draft may not be a valid HTML id. */
+  const nextId = (): string => `node-${String(++count)}`;
 
-function heading(type: string, name: string, meta: string): string {
-  return `<div class="node-head"><span class="badge plain info">${esc(type)}</span><h3>${esc(name)}</h3><span class="meta">${esc(meta)}</span></div>`;
-}
-
-function renderNode(
-  fields: Fields,
-  node: Node,
-  top: boolean,
-  csrf: string,
-  circuits: LocalCircuit[],
-  ids: Map<object, string>,
-): string {
-  const hidden = `<input type="hidden" name="id" value="${esc(node.id)}">`;
-  const parts = [
-    `<section class="card node-card" id="${ids.get(node) ?? ''}">${heading(TYPE_LABEL[node.type], node.name, `${node.id} - ${rating(node)}`)}`,
-    form(
-      '/layout/node',
-      csrf,
-      hidden + grid(nodeInputs(fields, node.type, node as unknown as Record<string, unknown>, top)),
-      'Save',
-    ),
-  ];
-  if (!top) {
-    parts.push(
-      `<div class="btn-row">${confirmForm(fields, '/layout/node/remove', csrf, hidden, {
-        open: `Remove ${TYPE_LABEL[node.type]}`,
-        warning: `This removes ${node.name} and everything under it from the layout. Stations on it are no longer admitted by the layout.`,
-        check: `Remove ${node.name} and everything under it`,
+  const station = (s: LocalStation, at: string): { item: TreeItem; card: Html } => {
+    const item = {
+      id: nextId(),
+      kind: 'Station',
+      name: s.stationId,
+      meta: `${String(s.maxPowerKw)} kW`,
+      children: [],
+    };
+    const card = nodeCard(
+      item,
+      f.form('/layout/station', 'Save Station', stationInputs(f, s, circuits, at), {
+        hidden: { originalId: s.stationId },
+      }),
+      f.confirm('/layout/station/remove', {
+        open: 'Remove Station',
+        warning: `This removes ${s.stationId} from the layout. The layout then no longer admits it.`,
+        check: `Remove ${s.stationId}`,
         submit: 'Remove',
-      })}</div>`,
+        hidden: { stationId: s.stationId },
+      }),
     );
-  }
-  if (node.type === 'circuit') {
-    for (const s of node.stations) {
-      const station = `<input type="hidden" name="stationId" value="${esc(s.stationId)}">`;
-      parts.push(
-        `<section class="card node-card" id="${ids.get(s) ?? ''}">${heading('Station', s.stationId, `${String(s.maxPowerKw)} kW`)}` +
-          form(
-            '/layout/station',
-            csrf,
-            `<input type="hidden" name="originalId" value="${esc(s.stationId)}">${stationInputs(fields, s, circuits, node.id)}`,
-            'Save Station',
-          ) +
-          `<div class="btn-row">${confirmForm(fields, '/layout/station/remove', csrf, station, {
-            open: 'Remove Station',
-            warning: `This removes ${s.stationId} from the layout. The layout then no longer admits it.`,
-            check: `Remove ${s.stationId}`,
-            submit: 'Remove',
-          })}</div></section>`,
-      );
-    }
-    if (node.stations.length === 0) {
-      parts.push(emptyState('No stations on this circuit yet.', '<p>Add the first one below.</p>'));
-    }
-    parts.push(
-      more(
-        'Add a station',
-        form('/layout/station', csrf, stationInputs(fields, {}, circuits, node.id), 'Add Station'),
+    return { item, card };
+  };
+
+  const addNode = (parent: string, type: 'panel' | 'circuit', open: string, submit: string): Html =>
+    more(
+      open,
+      f.form(
+        '/layout/node/add',
+        submit,
+        grid(input(f, 'id', '', { required: true }), nodeInputs(f, type, {}, false)),
+        { hidden: { parent, type } },
       ),
     );
-  } else {
-    for (const child of node.children) {
-      parts.push(renderNode(fields, child, false, csrf, circuits, ids));
-    }
-    const parent = `<input type="hidden" name="parent" value="${esc(node.id)}">`;
-    const addForm = (type: 'panel' | 'circuit', submit: string): string =>
-      form(
-        '/layout/node/add',
-        csrf,
-        `${parent}<input type="hidden" name="type" value="${type}">${grid(
-          input(fields, 'id', '', { required: true }) + nodeInputs(fields, type, {}, false),
-        )}`,
-        submit,
-      );
-    parts.push(more('Add a sub-panel', addForm('panel', 'Add Panel')));
-    if (node.type === 'panel') parts.push(more('Add a circuit', addForm('circuit', 'Add Circuit')));
-  }
-  parts.push('</section>');
-  return parts.join('');
+
+  const walk = (node: Node): { item: TreeItem; card: Html } => {
+    const { id, name, type } = node;
+    const top = node === draft.root;
+    const entry = { id: nextId(), kind: TYPE_LABEL[type], name, meta: rating(node) };
+    const own = [
+      f.form(
+        '/layout/node',
+        'Save',
+        grid(nodeInputs(f, type, node as unknown as Record<string, unknown>, top)),
+        { hidden: { id } },
+      ),
+      !top &&
+        f.confirm('/layout/node/remove', {
+          open: `Remove ${entry.kind}`,
+          warning: `This removes ${name} and everything under it from the layout. Stations on it are no longer admitted by the layout.`,
+          check: `Remove ${name} and everything under it`,
+          submit: 'Remove',
+          hidden: { id },
+        }),
+    ];
+    const below =
+      node.type === 'circuit' ? node.stations.map((s) => station(s, id)) : node.children.map(walk);
+    const add =
+      type === 'circuit'
+        ? [
+            below.length === 0 &&
+              emptyState('No stations on this circuit yet.', 'Add the first one below.'),
+            more(
+              'Add a station',
+              f.form('/layout/station', 'Add Station', stationInputs(f, {}, circuits, id)),
+            ),
+          ]
+        : [
+            addNode(id, 'panel', 'Add a sub-panel', 'Add Panel'),
+            type === 'panel' && addNode(id, 'circuit', 'Add a circuit', 'Add Circuit'),
+          ];
+    return {
+      item: { ...entry, children: below.map((b) => b.item) },
+      card: nodeCard(
+        { ...entry, meta: `${id} - ${entry.meta}` },
+        own,
+        below.map((b) => b.card),
+        add,
+      ),
+    };
+  };
+  const root = walk(draft.root);
+  return treeSplit(root.item, root.card);
 }
 
-/** The editor page body (server-rendered, every value escaped, every form CSRF-checked). */
+/** The editor page body (every form carries the CSRF token and the layout version). */
 export function renderLayoutEditor(
   draft: LayoutDraft | null,
   csrf: string,
   status: { active: boolean; problems: string[] },
   version = 0,
-): string {
-  const fields = new Fields();
+): Content {
+  // Every form carries the layout version it was opened at (review M3).
+  const f = new Forms(csrf, { version: String(version) });
   const top = draft?.root;
-  const problems =
-    status.problems.length > 0
-      ? `<div class="banner bad" role="alert"><div><p>The draft is not in use:</p><ul>${status.problems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div></div>`
-      : '';
-  const topCard = card(
-    draft === null ? 'Set Up the Top Node' : 'Top Node',
-    (draft === null
-      ? '<p class="note">No panel layout yet. Start with the top node: the service transformer or the main panel. Or import a layout as JSON below.</p>'
-      : '') +
-      REQUIRED_NOTE +
-      form(
+  return [
+    status.problems.length > 0 && banner('bad', 'The draft is not in use:', status.problems),
+    card(
+      null,
+      p('Layout in use: ', status.active ? badge('Yes', 'ok') : badge('No', 'off')),
+      note(
+        "The budget is the top node's continuous capacity. An edit that does not form a valid layout is kept as a draft; the stations keep the last valid layout.",
+      ),
+    ),
+    card(
+      draft === null ? 'Set Up the Top Node' : 'Top Node',
+      draft === null &&
+        note(
+          'No panel layout yet. Start with the top node: the service transformer or the main panel. Or import a layout as JSON below.',
+        ),
+      REQUIRED_NOTE,
+      f.form(
         '/layout/top',
-        csrf,
+        'Save Top Node',
         grid(
-          fields.field('Type', 'type', {
+          f.field('Type', 'type', {
             value: top?.type === 'transformer' ? 'transformer' : 'panel',
             options: [
               ['panel', 'Panel'],
               ['transformer', 'Service transformer'],
             ],
-          }) +
-            input(fields, 'id', top?.id ?? 'main') +
-            fields.field('Strategy', 'strategy', {
-              value: draft?.strategy === 'priority_based' ? 'priority_based' : 'equal_share',
-              options: [
-                ['equal_share', 'Equal share'],
-                ['priority_based', 'Priority based'],
-              ],
-            }) +
-            nodeInputs(fields, top?.type ?? 'panel', (top ?? {}) as Record<string, unknown>, true),
+          }),
+          input(f, 'id', top?.id ?? 'main'),
+          f.field('Strategy', 'strategy', {
+            value: draft?.strategy === 'priority_based' ? 'priority_based' : 'equal_share',
+            options: [
+              ['equal_share', 'Equal share'],
+              ['priority_based', 'Priority based'],
+            ],
+          }),
+          nodeInputs(f, top?.type ?? 'panel', (top ?? {}) as Record<string, unknown>, true),
         ),
-        'Save Top Node',
       ),
-  );
-  let tree = '';
-  if (draft !== null) {
-    const ids = anchors(draft.root);
-    tree = `<div class="layout-split"><aside class="card tree-card" aria-label="Layout tree"><h2>Tree</h2><ul class="tree"><li>${outline(draft.root, ids)}</li></ul></aside><div>${renderNode(fields, draft.root, true, csrf, circuitsOf(draft), ids)}</div></div>`;
-  }
-  const parts: string[] = [
-    problems,
-    card(
-      null,
-      `<p>Layout in use: ${status.active ? badge('Yes', 'ok') : badge('No', 'off')}</p><p class="note">The budget is the top node's continuous capacity. An edit that does not form a valid layout is kept as a draft; the stations keep the last valid layout.</p>`,
     ),
-    topCard,
-    tree,
+    draft !== null && treeWithCards(f, draft),
     card(
       'Import and Export',
-      `${draft === null ? '' : '<p><a href="/layout.json">Export the layout as JSON</a></p>'}${form(
+      draft !== null && p(link('/layout.json', 'Export the layout as JSON')),
+      f.form(
         '/layout',
-        csrf,
-        fields.field('Layout JSON', 'layout', {
+        'Import JSON',
+        f.field('Layout JSON', 'layout', {
           value: draft === null ? '' : JSON.stringify(draft, null, 2),
           textarea: true,
         }),
-        'Import JSON',
-      )}`,
+      ),
     ),
     card(
       'Budget',
-      form(
+      f.form(
         '/budget',
-        csrf,
-        '<p>Use the top node capacity as the budget, dropping a budget kept from EVtivity mode.</p>',
         'Use Top Node Capacity',
-        'secondary',
+        p('Use the top node capacity as the budget, dropping a budget kept from EVtivity mode.'),
+        { kind: 'secondary' },
       ),
     ),
     card(
       'Remove the Layout',
-      `<p>Power sharing then reads off, and every station is held at 0 kW until you store a new layout or turn on open admission on the Members page. The controller never releases a station to its full rating by itself.</p>${confirmForm(
-        fields,
-        '/layout/remove',
-        csrf,
-        '',
-        {
-          open: 'Remove Layout',
-          warning: 'Every station is held at 0 kW until you store a new layout.',
-          check: 'Hold every station at 0 kW and remove the layout',
-          submit: 'Remove Layout',
-        },
-      )}`,
+      p(
+        'Power sharing then reads off, and every station is held at 0 kW until you store a new layout or turn on open admission on the Members page. The controller never releases a station to its full rating by itself.',
+      ),
+      f.confirm('/layout/remove', {
+        open: 'Remove Layout',
+        warning: 'Every station is held at 0 kW until you store a new layout.',
+        check: 'Hold every station at 0 kW and remove the layout',
+        submit: 'Remove Layout',
+      }),
     ),
   ];
-  // Every form carries the layout version it was opened at (review M3).
-  const token = `name="csrf" value="${esc(csrf)}">`;
-  return parts
-    .join('')
-    .replaceAll(token, `${token}<input type="hidden" name="version" value="${String(version)}">`);
 }

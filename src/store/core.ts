@@ -1,8 +1,10 @@
 // Copyright (c) 2026 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { dirname } from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import type { Database as Db } from 'better-sqlite3-multiple-ciphers';
+import { folderProblem, writeProblem } from '../lib/file-problem.js';
 import { systemScheduler, type Scheduler } from '../lib/scheduler.js';
 import { droppableWhenFull } from '../offline-queue/index.js';
 import { GroupCommit } from './group-commit.js';
@@ -168,6 +170,18 @@ function openConnection(path: string, key: Uint8Array, synchronous: 'FULL' | 'NO
   }
 }
 
+/** SQLite only says "unable to open database file": the path and the reason come from here. */
+function checkWritable(path: string): void {
+  const dir = dirname(path);
+  const folder = folderProblem(dir);
+  if (folder !== null) throw new StoreError(`cannot write to the data folder ${dir}: ${folder}`);
+  for (const file of [path, `${path}.lock`, `${path}-wal`, `${path}-shm`]) {
+    const problem = writeProblem(file);
+    if (problem !== null)
+      throw new StoreError(`cannot write to the store file ${file}: ${problem}`);
+  }
+}
+
 /**
  * Holds an OS file lock for the life of the process: a lock database opened in EXCLUSIVE locking
  * mode keeps its write lock after the first write, and the OS drops it when the process dies, so
@@ -240,6 +254,7 @@ export class StoreCore {
     if (options.path === ':memory:' || options.path === '') {
       throw new StoreError('the store needs a file path on the persistent volume');
     }
+    checkWritable(options.path);
     const lock = acquireProcessLock(options.path);
     let full: Db | undefined;
     let normal: Db | undefined;

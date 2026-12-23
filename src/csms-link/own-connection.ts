@@ -16,7 +16,7 @@ import { parseFrame } from '../lib/frames.js';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { HandlerResult, OwnLink } from '../own-handlers/index.js';
-import { connectCsms, type CsmsAuth } from './connect.js';
+import { connectCsms, failureFields, type CsmsAuth } from './connect.js';
 import { closeSocket, keepalive } from './keepalive.js';
 
 /** Reconnect backoff of the own connection: doubling from 2 s to 5 min, with jitter (plan 10.3). */
@@ -120,10 +120,7 @@ export class OwnConnection implements OwnLink {
     if (result.ok) this.#o.onAuth(true);
     else if (result.reason === 'unauthorized') this.#o.onAuth(false);
     if (!result.ok) {
-      this.#o.logger.warn(
-        { reason: result.reason, ...('status' in result ? { status: result.status } : {}) },
-        'own CSMS connection failed',
-      );
+      this.#o.logger.warn(failureFields(result), 'own CSMS connection failed');
       this.#scheduleRetry();
       return;
     }

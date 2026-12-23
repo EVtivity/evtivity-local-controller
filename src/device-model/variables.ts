@@ -124,7 +124,7 @@ function functionsRule(value: string): string | null {
 
 function urlRule(value: string): string | null {
   if (!URL.canParse(value)) return 'not a URL';
-  return new URL(value).protocol === 'wss:' ? null : 'must be a wss:// URL (TLS only, D8)';
+  return new URL(value).protocol === 'wss:' ? null : 'must be a wss:// URL (TLS only)';
 }
 
 function functionsHave(values: ReadonlyMap<string, string>, fn: LcFunction): boolean {

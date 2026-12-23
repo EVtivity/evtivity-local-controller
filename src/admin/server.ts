@@ -5,6 +5,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type Server } from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { CsmsStatus } from '../csms-link/reachability.js';
 import type { Logger } from '../lib/logger.js';
 import type { CaInfo, MemberCertRules } from '../lib/station-trust.js';
 import type { ControllerMode } from '../mode/index.js';
@@ -18,33 +19,40 @@ import {
 } from './layout-editor.js';
 import {
   BodyTooLargeError,
-  Fields,
-  REQUIRED_NOTE,
   LOGO_PATH,
   SESSION_COOKIE,
   STYLESHEET_PATH,
-  admissionLabel,
-  card,
   cookie,
-  esc,
-  form,
-  modeLabel,
-  page,
   readForm,
   redirect,
   securityHeaders,
   sendHtml,
-  table,
-  badge,
-  banner,
-  confirmForm,
-  emptyState,
-  grid,
-  type FieldOptions,
-  type PageFrame,
 } from './http.js';
 import { LOGO_SVG } from './logo.js';
 import { ADMIN_CSS } from './style.js';
+import {
+  Forms,
+  REQUIRED_NOTE,
+  admissionLabel,
+  badge,
+  banner,
+  card,
+  emptyState,
+  grid,
+  hint,
+  link,
+  modeLabel,
+  mono,
+  note,
+  p,
+  page,
+  table,
+  tiles,
+  type Content,
+  type FieldOptions,
+  type Html,
+  type PageFrame,
+} from './ui.js';
 
 /** What the admin page reads and changes; the controller implements it (plan 5.4). */
 export interface AdminActions {
@@ -52,7 +60,7 @@ export interface AdminActions {
   status(): Record<string, string>;
   /** The figures of the Status page summary. */
   overview(): {
-    csmsReachable: boolean;
+    csms: CsmsStatus;
     admitted: number;
     connected: number;
     budgetKw: number;
@@ -62,7 +70,8 @@ export interface AdminActions {
   };
   /** "on" or "off": the panel layout in Universal mode, the CSMS in EVtivity mode. */
   powerSharing(): string;
-  csms(): { url: string | null; fromBootstrap: boolean };
+  /** `url` is the CSMS of this run, `next` the saved one that applies after a restart. */
+  csms(): { url: string | null; next: string | null; fromBootstrap: boolean };
   setCsms(url: string, caPem: string): Promise<string | null>;
   members(): { admission: string; list: string[]; open: boolean; profile3: string[] };
   /** `profile3`: the members that sign in only with a client certificate (D2). */
@@ -119,7 +128,11 @@ export interface AdminActions {
   exportedHeld(): number;
   /** Deletes the messages of the last export; resolves with how many went. */
   deleteExportedHeld(): Promise<number>;
-  requestUpdate(location: string, force: boolean): Promise<string>;
+  /** `problem` says why a request was refused, when its status does not. */
+  requestUpdate(
+    location: string,
+    force: boolean,
+  ): Promise<{ accepted: boolean; status: string; problem: string | null }>;
   switchMode(mode: ControllerMode, force: boolean): Promise<string | null>;
   audit(limit: number, kind?: 'change' | 'attempt'): Promise<AuditRow[]>;
   appendAudit(
@@ -127,6 +140,11 @@ export interface AdminActions {
     kind?: 'change' | 'attempt',
   ): Promise<void>;
 }
+
+const NO_YES = [
+  ['false', 'No'],
+  ['true', 'Yes'],
+] as const;
 
 /** The offline settings in plain words (component.variable, as the actions name them). */
 const OFFLINE_FIELDS: Record<string, { label: string } & FieldOptions> = {
@@ -136,10 +154,7 @@ const OFFLINE_FIELDS: Record<string, { label: string } & FieldOptions> = {
   },
   'LocalController.AcceptConnectionWithoutAuthentication': {
     label: 'Accept stations without authentication',
-    options: [
-      ['false', 'No'],
-      ['true', 'Yes'],
-    ],
+    options: NO_YES,
   },
   'LocalController.LocalBootNotificationResponse': {
     label: 'Boot answer while the CSMS is unreachable',
@@ -159,10 +174,7 @@ const OFFLINE_FIELDS: Record<string, { label: string } & FieldOptions> = {
   },
   'AuthCtrlr.OfflineTxForUnknownIdEnabled': {
     label: 'Allow offline charging for unknown RFID cards',
-    options: [
-      ['false', 'No'],
-      ['true', 'Yes'],
-    ],
+    options: NO_YES,
   },
 };
 
@@ -191,6 +203,38 @@ const UNIVERSAL_ONLY = new Set([
   '/updates',
   '/budget',
 ]);
+
+const CSMS_BADGES = {
+  online: badge('Online', 'ok'),
+  offline: badge('Offline', 'bad'),
+  waiting: badge('Waiting for a station', 'info'),
+} as const;
+
+const AFTER_RESTART = badge('Applies after a restart', 'warn');
+const FROM_BOOTSTRAP = p(badge('Set by the bootstrap file', 'info'));
+
+/** The certificate chain, private key and passphrase fields of an upload, then the password. */
+const keyPairFields = (
+  f: Forms,
+  chain: { label: string; hint: string },
+  key: { label: string; hint: string } = { label: 'Private key', hint: 'PEM.' },
+): Html =>
+  grid(
+    f.field(chain.label, 'cert', { textarea: true, required: true, hint: chain.hint }),
+    f.field(key.label, 'key', { textarea: true, required: true, hint: key.hint }),
+    f.password('Key passphrase', 'passphrase', {
+      required: false,
+      autocomplete: 'off',
+      hint: 'Only when the key is encrypted.',
+    }),
+    adminPassword(f),
+  );
+
+const adminPassword = (f: Forms, label = 'Admin password'): Html =>
+  f.password(label, 'password', { hint: 'This change needs the password again.' });
+
+/** A certificate subject on one line. */
+const subjectLine = (subject: string): string => subject.replace(/\n/g, ', ');
 
 export interface AdminServerOptions {
   host: string;
@@ -231,12 +275,11 @@ export class AdminServer {
       (req, res) => {
         this.#handle(req, res).catch((err: unknown) => {
           if (err instanceof BodyTooLargeError) {
-            sendHtml(res, 413, page('Too Large', '<p>The form is too large.</p>', null));
+            sendMessage(res, 413, 'Too Large', 'The form is too large.');
             return;
           }
           this.#o.logger.error({ err }, 'admin page request failed');
-          if (!res.headersSent)
-            sendHtml(res, 500, page('Error', '<p>The request failed.</p>', null));
+          if (!res.headersSent) sendMessage(res, 500, 'Error', 'The request failed.');
         });
       },
     );
@@ -317,7 +360,7 @@ export class AdminServer {
       return;
     }
     if (req.method === 'POST' && !sameOrigin(req)) {
-      sendHtml(res, 403, page('Refused', '<p>The request came from another site.</p>', null));
+      sendMessage(res, 403, 'Refused', 'The request came from another site.');
       return;
     }
     if (!auth.hasAccount()) {
@@ -332,7 +375,7 @@ export class AdminServer {
     const session = auth.session(token);
     if (session === null) {
       if (req.method === 'POST') {
-        sendHtml(res, 403, page('Signed Out', '<p>Sign in again.</p>', null));
+        sendMessage(res, 403, 'Signed Out', 'Sign in again.');
         return;
       }
       redirect(res, '/sign-in');
@@ -342,24 +385,18 @@ export class AdminServer {
     if (req.method === 'POST') {
       body = await readForm(req);
       if (!sameToken(body.get('csrf') ?? '', session.csrf)) {
-        sendHtml(
-          res,
-          403,
-          page('Refused', '<p>The form is out of date. Open the page again.</p>', null),
-        );
+        sendMessage(res, 403, 'Refused', 'The form is out of date. Open the page again.');
         return;
       }
     }
     const universal = actions.mode().running === 'universal';
     if (!universal && UNIVERSAL_ONLY.has(path)) {
-      sendHtml(
+      sendMessage(
         res,
         404,
-        page(
-          'Not Found',
-          '<p>The CSMS sets this in EVtivity mode.</p>',
-          this.#frame(path, session),
-        ),
+        'Not Found',
+        'The CSMS sets this in EVtivity mode.',
+        this.#frame(path, session),
       );
       return;
     }
@@ -402,24 +439,31 @@ export class AdminServer {
     sendHtml(res, 200, this.#setupPage(null));
   }
 
-  #setupPage(error: { field: 'code' | 'password'; message: string } | null): string {
-    const fields = new Fields();
+  #setupPage(error: { field: 'code' | 'password'; message: string } | null): Html {
+    const f = new Forms(null);
     const at = (field: 'code' | 'password'): string | null =>
       error?.field === field ? error.message : null;
     return page(
       'Set Up the Local Controller',
-      `<p>Enter the first-run code from the file the controller wrote on the gateway (admin-first-run-code next to its store) and choose the admin password.</p>${REQUIRED_NOTE}<form method="post" action="/setup">${fields.field(
-        'First-run code',
-        'code',
-        { required: true, autocomplete: 'off', error: at('code') },
-      )}${fields.field('Admin password', 'password', {
-        type: 'password',
-        required: true,
-        autocomplete: 'new-password',
-        minlength: 12,
-        hint: 'At least 12 characters.',
-        error: at('password'),
-      })}<div class="actions"><button type="submit" class="btn primary">Set Up</button></div></form>`,
+      [
+        p(
+          'Enter the first-run code from the file the controller wrote on the gateway (admin-first-run-code next to its store) and choose the admin password.',
+        ),
+        REQUIRED_NOTE,
+        f.form('/setup', 'Set Up', [
+          f.field('First-run code', 'code', {
+            required: true,
+            autocomplete: 'off',
+            error: at('code'),
+          }),
+          f.password('Admin password', 'password', {
+            autocomplete: 'new-password',
+            minlength: 12,
+            hint: 'At least 12 characters.',
+            error: at('password'),
+          }),
+        ]),
+      ],
       null,
     );
   }
@@ -447,20 +491,18 @@ export class AdminServer {
     sendHtml(res, 200, this.#signInPage(null));
   }
 
-  #signInPage(error: string | null): string {
-    const fields = new Fields();
+  #signInPage(error: string | null): Html {
+    const f = new Forms(null);
     // One message for a wrong name and a wrong password alike: it belongs to the whole form.
     return page(
       'Sign In',
-      `${error === null ? '' : `<div class="banner bad" role="alert">${esc(error)}</div>`}<form method="post" action="/sign-in">${fields.field(
-        'Name',
-        'user',
-        { value: 'admin', required: true, autocomplete: 'username' },
-      )}${fields.field('Password', 'password', {
-        type: 'password',
-        required: true,
-        autocomplete: 'current-password',
-      })}<div class="actions"><button type="submit" class="btn primary">Sign In</button></div></form>`,
+      [
+        error !== null && banner('bad', error),
+        f.form('/sign-in', 'Sign In', [
+          f.field('Name', 'user', { value: 'admin', required: true, autocomplete: 'username' }),
+          f.password('Password'),
+        ]),
+      ],
       null,
     );
   }
@@ -473,7 +515,7 @@ export class AdminServer {
       identity: this.#o.identity,
       mode: modeLabel(running),
       universal: running === 'universal',
-      signOut: form('/sign-out', session.csrf, '', 'Sign Out', 'secondary'),
+      csrf: session.csrf,
     };
   }
 
@@ -492,7 +534,7 @@ export class AdminServer {
       res.end(JSON.stringify(this.#o.actions.layoutDraft(), null, 2));
       return;
     }
-    await this.#show(res, 200, path, session, universal, '');
+    await this.#show(res, 200, path, session, universal, null);
   }
 
   /** Sends one page, with a banner above it (the result of a save) when there is one. */
@@ -502,17 +544,17 @@ export class AdminServer {
     path: string,
     session: AdminSession,
     universal: boolean,
-    notice: string,
+    notice: Content,
   ): Promise<void> {
     const view = await this.#view(path, session, universal);
     if (view === null) {
-      sendHtml(res, 404, page('Not Found', '<p>No such page.</p>', this.#frame(path, session)));
+      sendMessage(res, 404, 'Not Found', 'No such page.', this.#frame(path, session));
       return;
     }
     sendHtml(
       res,
       status,
-      page(view.title, `${notice}${view.body}`, this.#frame(path, session), view.lead),
+      page(view.title, [notice, view.body], this.#frame(path, session), view.lead),
     );
   }
 
@@ -520,68 +562,79 @@ export class AdminServer {
     path: string,
     session: AdminSession,
     universal: boolean,
-  ): Promise<{ title: string; lead?: string; body: string } | null> {
+  ): Promise<{ title: string; lead?: string; body: Content } | null> {
     const { actions } = this.#o;
-    const csrf = session.csrf;
-    const fields = new Fields();
-    const password = (label = 'Admin password'): string =>
-      fields.field(label, 'password', {
-        type: 'password',
-        required: true,
-        autocomplete: 'current-password',
-        hint: 'This change needs the password again.',
-      });
+    const f = new Forms(session.csrf);
     switch (path) {
       case '/': {
         const o = actions.overview();
         const m = actions.mode();
         const c = actions.csms();
         const sharing = actions.powerSharing();
-        const admission = actions.members().admission;
-        const tile = (label: string, value: string, extra = ''): string =>
-          `<div class="tile"><p class="tile-label">${esc(label)}</p>${value}${extra}</div>`;
-        const tiles = [
-          tile(
-            'Mode',
-            `<p class="tile-value">${esc(modeLabel(m.running))}</p>`,
-            m.next === m.running
-              ? ''
-              : `<p class="hint">${esc(modeLabel(m.next))} at the next start.</p>`,
-          ),
-          tile(
-            'CSMS',
-            c.url === null
-              ? `<p>${badge('Not set up', 'warn')}</p>`
-              : `<p>${o.csmsReachable ? badge('Online', 'ok') : badge('Offline', 'bad')}</p><p class="tile-value small">${esc(c.url)}</p><p class="hint">${String(o.queued)} ${o.queued === 1 ? 'message' : 'messages'} queued for it.</p>`,
-            c.url === null
-              ? `<p class="hint">No CSMS set up yet. ${universal ? 'Set the CSMS address on the <a href="/csms">CSMS</a> page.' : 'The bootstrap file names it.'}</p>`
-              : '',
-          ),
-          tile(
-            'Stations',
-            `<p class="tile-value">${String(o.connected)} of ${String(o.admitted)} connected</p>`,
-            `<p class="hint">${esc(admissionLabel(admission))}.</p>`,
-          ),
-          tile(
-            'Power sharing',
-            `<p>${sharing === 'on' ? badge('On', 'ok') : badge('Off', 'off')}</p><p class="tile-value">${esc(o.budgetKw.toFixed(1))} kW</p>`,
-            `<p class="hint">${sharing === 'on' || sharing === 'off' ? 'Zone budget.' : esc(sharing.replace(/^off \(|\)$/g, ''))}</p>`,
-          ),
-        ].join('');
-        const rows = Object.entries(actions.status())
-          .map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${esc(v)}</td></tr>`)
-          .join('');
         return {
           title: 'Status',
           lead: 'How the controller runs now.',
-          body: `<div class="tiles">${tiles}</div>${
-            o.certificateWarnings.length === 0
-              ? ''
-              : card(
-                  'Station Certificate',
-                  `${o.certificateWarnings.map((w) => `<div class="banner warn">${esc(w)}</div>`).join('')}<p class="hint">Stations cannot connect with an expired certificate. ${universal ? 'Upload a new one on the <a href="/certificate">Certificate</a> page.' : 'The CSMS renews it, or the bootstrap file names a new one.'}</p>`,
-                )
-          }${card('Details', `<div class="table-wrap"><table>${rows}</table></div>`)}`,
+          body: [
+            tiles([
+              {
+                label: 'Mode',
+                value: modeLabel(m.running),
+                hint: m.next === m.running ? null : `${modeLabel(m.next)} at the next start.`,
+              },
+              c.url === null && c.next !== null
+                ? { label: 'CSMS', badge: AFTER_RESTART, value: c.next, mono: true, hint: null }
+                : c.url === null
+                  ? {
+                      label: 'CSMS',
+                      badge: badge('Not set up', 'warn'),
+                      hint: [
+                        'No CSMS set up yet. ',
+                        universal
+                          ? ['Set the CSMS address on the ', link('/csms', 'CSMS'), ' page.']
+                          : 'The bootstrap file names it.',
+                      ],
+                    }
+                  : {
+                      label: 'CSMS',
+                      badge: CSMS_BADGES[o.csms.state],
+                      value: c.url,
+                      mono: true,
+                      hint: [
+                        o.csms.state === 'waiting' &&
+                          'The connection opens with the first station that connects. ',
+                        c.next !== null && `${c.next} applies after a restart. `,
+                        o.csms.problem !== null && `Last attempt: ${o.csms.problem}. `,
+                        `${String(o.queued)} ${o.queued === 1 ? 'message' : 'messages'} queued for it.`,
+                      ],
+                    },
+              {
+                label: 'Stations',
+                value: `${String(o.connected)} of ${String(o.admitted)} connected`,
+                hint: `${admissionLabel(actions.members().admission)}.`,
+              },
+              {
+                label: 'Power sharing',
+                badge: sharing === 'on' ? badge('On', 'ok') : badge('Off', 'off'),
+                value: `${o.budgetKw.toFixed(1)} kW`,
+                hint:
+                  sharing === 'on' || sharing === 'off'
+                    ? 'Zone budget.'
+                    : sharing.replace(/^off \(|\)$/g, ''),
+              },
+            ]),
+            o.certificateWarnings.length > 0 &&
+              card(
+                'Station Certificate',
+                o.certificateWarnings.map((w) => banner('warn', w)),
+                hint(
+                  'Stations cannot connect with an expired certificate. ',
+                  universal
+                    ? ['Upload a new one on the ', link('/certificate', 'Certificate'), ' page.']
+                    : 'The CSMS renews it, or the bootstrap file names a new one.',
+                ),
+              ),
+            card('Details', table(null, Object.entries(actions.status()))),
+          ],
         };
       }
       case '/csms': {
@@ -590,39 +643,47 @@ export class AdminServer {
         return {
           title: 'CSMS',
           lead: 'The central system the controller connects to.',
-          body:
+          body: [
             card(
               'Current CSMS',
-              c.url === null
-                ? emptyState('No CSMS set up yet.', '<p>Set its address and root CA below.</p>')
-                : `<p class="mono">${esc(c.url)}</p>${c.fromBootstrap ? `<p>${badge('Set by the bootstrap file', 'info')}</p>` : ''}`,
-            ) +
+              c.url === null && c.next === null
+                ? emptyState('No CSMS set up yet.', 'Set its address and root CA below.')
+                : [
+                    c.url !== null && mono(c.url),
+                    c.fromBootstrap && FROM_BOOTSTRAP,
+                    c.next !== null && [mono(c.next), p(AFTER_RESTART)],
+                  ],
+            ),
             card(
               'Change the CSMS',
-              `<p class="note">A change applies after the controller restarts.</p>${
-                c.url === null
-                  ? ''
-                  : `<p class="note">With a new address the controller forgets the RFID cards, station passwords and charging limits of the current CSMS. Messages still waiting for it are kept on the <a href="/held">Refused Messages</a> page and are not sent to the new CSMS on their own. Limits stored on the stations themselves stay until they are cleared there.${queued === 0 ? '' : ` ${badge(`${String(queued)} waiting now`, 'warn')}`}</p>`
-              }${REQUIRED_NOTE}${form(
-                '/csms',
-                csrf,
+              note('A change applies after the controller restarts.'),
+              c.url !== null &&
+                note(
+                  'With a new address the controller forgets the RFID cards, station passwords and charging limits of the current CSMS. Messages still waiting for it are kept on the ',
+                  link('/held', 'Refused Messages'),
+                  ' page and are not sent to the new CSMS on their own. Limits stored on the stations themselves stay until they are cleared there.',
+                  queued > 0 && [' ', badge(`${String(queued)} waiting now`, 'warn')],
+                ),
+              REQUIRED_NOTE,
+              f.form('/csms', 'Save', [
                 grid(
-                  fields.field('CSMS URL', 'url', {
+                  f.field('CSMS URL', 'url', {
                     type: 'url',
                     required: true,
                     pattern: 'wss://.+',
-                    ...(c.url === null ? {} : { value: c.url }),
+                    value: c.next ?? c.url,
                     hint: 'Starts with wss://.',
-                  }) + password(),
-                ) +
-                  fields.field('CSMS root CA', 'ca', {
-                    textarea: true,
-                    required: true,
-                    hint: 'The PEM certificate of the CA that signed the CSMS certificate.',
                   }),
-                'Save',
-              )}`,
+                  adminPassword(f),
+                ),
+                f.field('CSMS root CA', 'ca', {
+                  textarea: true,
+                  required: true,
+                  hint: 'The PEM certificate of the CA that signed the CSMS certificate.',
+                }),
+              ]),
             ),
+          ],
         };
       }
       case '/members': {
@@ -632,35 +693,31 @@ export class AdminServer {
           lead: 'The stations the controller admits.',
           body: card(
             null,
-            `<p>Admission now: ${badge(admissionLabel(m.admission), 'info')}</p><p class="note">With a panel layout, exactly its stations are admitted.</p>${form(
-              '/members',
-              csrf,
-              fields.field('Station identities', 'list', {
+            p('Admission now: ', badge(admissionLabel(m.admission), 'info')),
+            note('With a panel layout, exactly its stations are admitted.'),
+            f.form('/members', 'Save', [
+              f.field('Station identities', 'list', {
                 value: m.list.join('\n'),
                 textarea: true,
                 hint:
                   m.list.length === 0
                     ? 'No stations listed yet. Enter one station identity per line, at most 200.'
                     : 'One per line, at most 200.',
-              }) +
-                fields.check(
-                  'Admit any station the CSMS accepts',
-                  'open',
-                  m.open,
-                  'Only without a panel layout.',
-                ) +
-                fields.field('Profile 3 stations', 'profile3', {
-                  value: m.profile3.join('\n'),
-                  textarea: true,
-                  hint: 'Stations that sign in only with a client certificate (security profile 3), one per line. Such a station with a valid certificate is accepted and any password it sends is ignored; one that offers only a password is refused. Every other station signs in with a password (profile 2) or a client certificate. Set up the station client CA on the Certificate page.',
-                }) +
-                fields.field('Admin password', 'password', {
-                  type: 'password',
-                  autocomplete: 'current-password',
-                  hint: 'Needed only when the profile 3 stations change.',
-                }),
-              'Save',
-            )}`,
+              }),
+              f.check('Admit any station the CSMS accepts', 'open', {
+                checked: m.open,
+                hint: 'Only without a panel layout.',
+              }),
+              f.field('Profile 3 stations', 'profile3', {
+                value: m.profile3.join('\n'),
+                textarea: true,
+                hint: 'Stations that sign in only with a client certificate (security profile 3), one per line. Such a station with a valid certificate is accepted and any password it sends is ignored; one that offers only a password is refused. Every other station signs in with a password (profile 2) or a client certificate. Set up the station client CA on the Certificate page.',
+              }),
+              f.password('Admin password', 'password', {
+                required: false,
+                hint: 'Needed only when the profile 3 stations change.',
+              }),
+            ]),
           ),
         };
       }
@@ -669,272 +726,107 @@ export class AdminServer {
         return {
           title: 'Panel Layout',
           lead: 'The electrical tree that bounds what the stations may draw.',
-          body:
-            `<p>Power sharing: ${sharing === 'on' ? badge('On', 'ok') : badge(sharing === 'off' ? 'Off' : sharing, 'off')}</p>` +
+          body: [
+            p(
+              'Power sharing: ',
+              sharing === 'on'
+                ? badge('On', 'ok')
+                : badge(sharing === 'off' ? 'Off' : sharing, 'off'),
+            ),
             renderLayoutEditor(
               actions.layoutDraft(),
-              csrf,
+              session.csrf,
               actions.layoutStatus(),
               actions.layoutVersion(),
             ),
+          ],
         };
       }
-      case '/offline': {
-        const values = actions.offline();
-        const inputs = Object.entries(values)
-          .map(([k, v]) => {
-            const o = OFFLINE_FIELDS[k];
-            return o === undefined
-              ? fields.field(k, k, { value: v })
-              : fields.field(o.label, k, {
-                  ...o,
-                  value: v,
-                  hint: `${o.hint ?? ''} OCPP variable ${k}.`.trim(),
-                });
-          })
-          .join('');
+      case '/offline':
         return {
           title: 'Offline',
           lead: 'How stations are served while the CSMS cannot be reached.',
           body: card(
             null,
-            `${universal ? '<p class="note">LocalLoadBalancing follows the panel layout: storing a layout adds it, and it stays while a removed layout holds the stations at 0 kW. Open admission after a removed layout takes it out.</p>' : ''}${form('/offline', csrf, grid(inputs), 'Save')}`,
+            universal &&
+              note(
+                'LocalLoadBalancing follows the panel layout: storing a layout adds it, and it stays while a removed layout holds the stations at 0 kW. Open admission after a removed layout takes it out.',
+              ),
+            f.form(
+              '/offline',
+              'Save',
+              grid(
+                Object.entries(actions.offline()).map(([key, value]) => {
+                  const o = OFFLINE_FIELDS[key];
+                  return o === undefined
+                    ? f.field(key, key, { value })
+                    : f.field(o.label, key, {
+                        ...o,
+                        value,
+                        hint: `${o.hint ?? ''} OCPP variable ${key}.`.trim(),
+                      });
+                }),
+              ),
+            ),
           ),
         };
-      }
-      case '/certificate': {
-        const sec = actions.stationSecurity();
-        const version = `<input type="hidden" name="version" value="${esc(sec.version)}">`;
-        const caRows = sec.cas.map((c) => [
-          c.subject.replace(/\n/g, ', '),
-          c.fingerprint256,
-          c.validTo,
-        ]);
-        const caCard = card(
-          'Station Client CA',
-          `<p class="note">Member client certificates (security profile 3) must be issued by one of these CAs. A change applies to new connections at once and closes the open ones it no longer admits.</p>${
-            sec.problems.length === 0 ? '' : `<p>${badge(sec.problems.join('; '), 'bad')}</p>`
-          }${
-            sec.caSource === 'bootstrap'
-              ? `<p>${badge('Set by the bootstrap file', 'info')}</p>`
-              : ''
-          }${table(['Subject', 'SHA-256 fingerprint', 'Valid until'], caRows, 'No station client CA set up: no client certificate counts, and stations sign in with a password.')}${
-            sec.caSource === 'bootstrap'
-              ? ''
-              : REQUIRED_NOTE +
-                form(
-                  '/certificate/client-ca',
-                  csrf,
-                  version +
-                    fields.field('CA certificates', 'ca', {
-                      textarea: true,
-                      required: true,
-                      hint: 'PEM, 1 to 4 CA certificates, at most 64 KiB. Upload the root or issuing CA of the member certificates (stations may send their intermediates, up to 3), and the next one during a CA change. Each must be a CA certificate valid now.',
-                    }) +
-                    password(),
-                  'Upload',
-                ) +
-                (sec.cas.length === 0
-                  ? ''
-                  : confirmForm(
-                      fields,
-                      '/certificate/client-ca/remove',
-                      csrf,
-                      version + password(),
-                      {
-                        open: 'Remove the station client CA',
-                        warning:
-                          'Profile 3 stations are disconnected and refused until a CA is uploaded again.',
-                        check: 'I want to remove the station client CA.',
-                        submit: 'Remove',
-                      },
-                    ))
-          }`,
-        );
-        const rulesCard = card(
-          'Member Certificate Rules',
-          REQUIRED_NOTE +
-            form(
-              '/certificate/rules',
-              csrf,
-              version +
-                fields.field('CSO name', 'cso', {
-                  value: sec.rules.csoName,
-                  hint: 'When set, a member certificate must name it as its organization (O), as OCPP A00.FR.404 asks. Leave empty for no check.',
-                }) +
-                fields.field('Denied certificates', 'denied', {
-                  value: sec.rules.denied.join('\n'),
-                  textarea: true,
-                  hint: 'SHA-256 fingerprints of revoked member certificates, one per line, at most 500. A denied certificate is refused and its open connection closed.',
-                }) +
-                password(),
-              'Save',
-            ),
-        );
-        const clientCard = card(
-          'Controller Client Certificate',
-          `<p class="note">The controller presents this certificate to the CSMS for every profile 3 station (OCA LC.082). The CSMS must accept it for each station identity. Without a valid one, profile 3 stations wait.</p>${
-            sec.client === null
-              ? `<p>${badge('Not set up', 'warn')}</p>`
-              : `<p class="mono">${esc(sec.client.subject.replace(/\n/g, ', '))}</p><p class="hint">Valid until ${esc(sec.client.validTo)}.</p>`
-          }${
-            sec.clientFromBootstrap
-              ? `<p>${badge('Set by the bootstrap file', 'info')}</p>`
-              : REQUIRED_NOTE +
-                form(
-                  '/certificate/client',
-                  csrf,
-                  version +
-                    grid(
-                      fields.field('Client certificate chain', 'cert', {
-                        textarea: true,
-                        required: true,
-                        hint: 'PEM, the leaf certificate first.',
-                      }) +
-                        fields.field('Private key', 'key', {
-                          textarea: true,
-                          required: true,
-                          hint: 'PEM.',
-                        }) +
-                        fields.field('Key passphrase', 'passphrase', {
-                          type: 'password',
-                          autocomplete: 'off',
-                          hint: 'Only when the key is encrypted.',
-                        }) +
-                        password(),
-                    ),
-                  'Upload',
-                )
-          }`,
-        );
-        const served = actions.servedServerPairs();
-        const servedTable = table(
-          ['Key type', 'Subject', 'Valid until'],
-          served.map((p) => [p.type.toUpperCase(), p.subject.replace(/\n/g, ', '), p.validTo]),
-          'No server certificate is served.',
-        );
-        const rsaCard = card(
-          'Station-Facing RSA Server Certificate',
-          `<p class="note">Stations that offer only the TLS_RSA cipher suites (OCPP 2.1 A00.FR.421) get this certificate. The certificate above keeps serving every other station.</p>${
-            REQUIRED_NOTE +
-            form(
-              '/certificate/rsa',
-              csrf,
-              grid(
-                fields.field('RSA certificate chain', 'cert', {
-                  textarea: true,
-                  required: true,
-                  hint: 'PEM, the leaf certificate first. It must name the controller host. Give it the keyEncipherment key usage, which the TLS_RSA suites need.',
-                }) +
-                  fields.field('RSA private key', 'key', {
-                    textarea: true,
-                    required: true,
-                    hint: 'PEM, an RSA key of at least 2048 bits.',
-                  }) +
-                  fields.field('Key passphrase', 'passphrase', {
-                    type: 'password',
-                    autocomplete: 'off',
-                    hint: 'Only when the key is encrypted.',
-                  }) +
-                  password(),
-              ),
-              'Upload',
-            ) +
-            (actions.hasServerTlsRsa()
-              ? confirmForm(fields, '/certificate/rsa/remove', csrf, password(), {
-                  open: 'Remove the RSA server certificate',
-                  warning:
-                    'Stations that offer only the TLS_RSA cipher suites can no longer connect.',
-                  check: 'I want to remove the RSA server certificate.',
-                  submit: 'Remove',
-                })
-              : '')
-          }`,
-        );
+      case '/certificate':
         return {
           title: 'Certificate',
           lead: 'The server certificates the stations see, and the client certificates of profile 3 stations.',
-          body:
-            card('Served Server Certificates', servedTable) +
-            card(
-              'Station-Facing Server Certificate',
-              REQUIRED_NOTE +
-                form(
-                  '/certificate',
-                  csrf,
-                  grid(
-                    fields.field('Server certificate chain', 'cert', {
-                      textarea: true,
-                      required: true,
-                      hint: 'PEM, the leaf certificate first.',
-                    }) +
-                      fields.field('Private key', 'key', {
-                        textarea: true,
-                        required: true,
-                        hint: 'PEM.',
-                      }) +
-                      fields.field('Key passphrase', 'passphrase', {
-                        type: 'password',
-                        autocomplete: 'off',
-                        hint: 'Only when the key is encrypted.',
-                      }) +
-                      password(),
-                  ),
-                  'Upload',
-                ),
-            ) +
-            rsaCard +
-            caCard +
-            rulesCard +
-            clientCard,
+          body: this.#certificateCards(f),
         };
-      }
       case '/held': {
         const held = await actions.held();
-        const rows = held
-          .map(
-            (h) =>
-              `<tr><td>${esc(h.stationId)}</td><td>${badge(`${String(h.count)} refused`, 'warn')}</td><td>${esc(new Date(h.oldestAt).toISOString())}</td></tr>`,
-          )
-          .join('');
+        const exported = actions.exportedHeld();
         return {
           title: 'Refused Messages',
           lead: 'Transaction messages the CSMS refused after every attempt, and messages that waited for an earlier CSMS. The controller sends them only on request.',
-          body:
+          body: [
             card(
               null,
               held.length === 0
                 ? emptyState(
                     'No refused messages.',
-                    '<p>A transaction message the CSMS refuses appears here, to export or send again.</p>',
+                    'A transaction message the CSMS refuses appears here, to export or send again.',
                   )
-                : `<div class="table-wrap"><table><thead><tr><th scope="col">Station</th><th scope="col">Refused</th><th scope="col">Oldest</th></tr></thead><tbody>${rows}</tbody></table></div>`,
-            ) +
-            // EVtivity mode: the CSMS asks for the messages again.
-            (universal
-              ? card(
-                  'Send Again',
-                  form(
-                    '/held/retry',
-                    csrf,
-                    fields.field('Station', 'stationId', {
-                      hint: 'Empty: every station. The messages go to the CSMS set up now.',
-                    }),
-                    'Send Again',
+                : table(
+                    ['Station', 'Refused', 'Oldest'],
+                    held.map((h) => [
+                      h.stationId,
+                      badge(`${String(h.count)} refused`, 'warn'),
+                      new Date(h.oldestAt).toISOString(),
+                    ]),
                   ),
-                )
-              : '') +
+            ),
+            // EVtivity mode: the CSMS asks for the messages again.
+            universal &&
+              card(
+                'Send Again',
+                f.form(
+                  '/held/retry',
+                  'Send Again',
+                  f.field('Station', 'stationId', {
+                    hint: 'Empty: every station. The messages go to the CSMS set up now.',
+                  }),
+                ),
+              ),
             card(
               'Export',
-              `<div class="btn-row">${form('/held/export', csrf, '', 'Export JSON', 'secondary')}</div>` +
-                (actions.exportedHeld() === 0
-                  ? '<p class="hint">After an export you can delete the exported messages here.</p>'
-                  : confirmForm(fields, '/held/delete', csrf, password(), {
+              f.form('/held/export', 'Export JSON', null, { kind: 'secondary' }),
+              exported === 0
+                ? hint('After an export you can delete the exported messages here.')
+                : f.confirm(
+                    '/held/delete',
+                    {
                       open: 'Delete Exported Messages',
-                      warning: `Deletes the ${String(actions.exportedHeld())} messages of the last export from the controller. They cannot be sent to the CSMS any more.`,
+                      warning: `Deletes the ${String(exported)} messages of the last export from the controller. They cannot be sent to the CSMS any more.`,
                       submit: 'Delete',
-                    })),
+                    },
+                    adminPassword(f),
+                  ),
             ),
+          ],
         };
       }
       case '/updates':
@@ -943,67 +835,74 @@ export class AdminServer {
           lead: 'Install a new controller image through the host update helper.',
           body: card(
             'Request an Update',
-            REQUIRED_NOTE +
-              form(
-                '/updates',
-                csrf,
-                grid(
-                  fields.field('Image', 'location', {
-                    required: true,
-                    hint: 'repository@sha256:digest',
-                  }) + password(),
-                ) + fields.check('Install while members charge', 'force', false),
-                'Request Update',
+            REQUIRED_NOTE,
+            f.form('/updates', 'Request Update', [
+              grid(
+                f.field('Image', 'location', { required: true, hint: 'repository@sha256:digest' }),
+                adminPassword(f),
               ),
+              f.check('Install while members charge', 'force'),
+            ]),
           ),
         };
       case '/mode': {
         const m = actions.mode();
         const other: ControllerMode = m.running === 'universal' ? 'evtivity' : 'universal';
+        const title = `Switch to ${modeLabel(other)}`;
         return {
           title: 'Mode',
           lead: 'Universal mode works with any CSMS. EVtivity mode is run by the EVtivity CSMS.',
-          body:
+          body: [
             card(
               null,
-              `<p>Running: ${badge(modeLabel(m.running), 'ok')}</p><p>Next start: ${badge(modeLabel(m.next), m.next === m.running ? 'info' : 'warn')}</p>`,
-            ) +
-            (m.fixed
-              ? card(null, '<p>The bootstrap file sets the mode.</p>')
+              p('Running: ', badge(modeLabel(m.running), 'ok')),
+              p('Next start: ', badge(modeLabel(m.next), m.next === m.running ? 'info' : 'warn')),
+            ),
+            m.fixed
+              ? card(null, p('The bootstrap file sets the mode.'))
               : card(
-                  `Switch to ${modeLabel(other)}`,
-                  confirmForm(
-                    fields,
+                  title,
+                  f.confirm(
                     '/mode',
-                    csrf,
-                    `<input type="hidden" name="mode" value="${other}">${fields.check(
-                      'Restart now, even while members charge',
-                      'force',
-                      false,
-                    )}${password('Password')}`,
                     {
-                      open: `Switch to ${modeLabel(other)}`,
+                      open: title,
                       warning:
                         'The controller restarts once no member charges, and then runs in the other mode.',
-                      submit: `Switch to ${modeLabel(other)}`,
+                      submit: title,
+                      hidden: { mode: other },
                     },
+                    [
+                      f.check('Restart now, even while members charge', 'force'),
+                      adminPassword(f, 'Password'),
+                    ],
                   ),
-                )),
+                ),
+          ],
         };
       }
       case '/audit': {
-        const rows = (list: AuditRow[]): string[][] =>
-          list.map((r) => [new Date(r.at).toISOString(), r.address, r.account, r.event, r.detail]);
-        const head = ['Time', 'Address', 'Account', 'Event', 'Detail'];
+        const log = (rows: AuditRow[], empty: string): Html =>
+          table(
+            ['Time', 'Address', 'Account', 'Event', 'Detail'],
+            rows.map((r) => [
+              new Date(r.at).toISOString(),
+              r.address,
+              r.account,
+              r.event,
+              r.detail,
+            ]),
+            empty,
+          );
         return {
           title: 'Audit Log',
           lead: 'Every sign-in and change, written before the change applies.',
-          body:
-            card('Changes', table(head, rows(await actions.audit(500)), 'No changes yet.')) +
+          body: [
+            card('Changes', log(await actions.audit(500), 'No changes yet.')),
             card(
               'Failed Sign-Ins',
-              table(head, rows(await actions.audit(200, 'attempt')), 'No failed sign-ins.'),
+              log(await actions.audit(200, 'attempt'), 'No failed sign-ins.'),
             ),
+          ],
         };
       }
       case '/account':
@@ -1012,31 +911,174 @@ export class AdminServer {
           lead: 'The admin account of this page.',
           body: card(
             'Change the Password',
-            REQUIRED_NOTE +
-              form(
-                '/account',
-                csrf,
-                grid(
-                  fields.field('Current password', 'current', {
-                    type: 'password',
-                    required: true,
-                    autocomplete: 'current-password',
-                  }) +
-                    fields.field('New password', 'next', {
-                      type: 'password',
-                      required: true,
-                      autocomplete: 'new-password',
-                      minlength: 12,
-                      hint: 'At least 12 characters. Every session ends after the change.',
-                    }),
-                ),
-                'Change Password',
+            REQUIRED_NOTE,
+            f.form(
+              '/account',
+              'Change Password',
+              grid(
+                f.password('Current password', 'current'),
+                f.password('New password', 'next', {
+                  autocomplete: 'new-password',
+                  minlength: 12,
+                  hint: 'At least 12 characters. Every session ends after the change.',
+                }),
               ),
+            ),
           ),
         };
       default:
         return null;
     }
+  }
+
+  #certificateCards(f: Forms): Html[] {
+    const { actions } = this.#o;
+    const sec = actions.stationSecurity();
+    const hidden = { version: sec.version };
+    const caCard = card(
+      'Station Client CA',
+      note(
+        'Member client certificates (security profile 3) must be issued by one of these CAs. A change applies to new connections at once and closes the open ones it no longer admits.',
+      ),
+      sec.problems.length > 0 && p(badge(sec.problems.join('; '), 'bad')),
+      sec.caSource === 'bootstrap' && FROM_BOOTSTRAP,
+      table(
+        ['Subject', 'SHA-256 fingerprint', 'Valid until'],
+        sec.cas.map((c) => [subjectLine(c.subject), c.fingerprint256, c.validTo]),
+        'No station client CA set up: no client certificate counts, and stations sign in with a password.',
+      ),
+      sec.caSource !== 'bootstrap' && [
+        REQUIRED_NOTE,
+        f.form(
+          '/certificate/client-ca',
+          'Upload',
+          [
+            f.field('CA certificates', 'ca', {
+              textarea: true,
+              required: true,
+              hint: 'PEM, 1 to 4 CA certificates, at most 64 KiB. Upload the root or issuing CA of the member certificates (stations may send their intermediates, up to 3), and the next one during a CA change. Each must be a CA certificate valid now.',
+            }),
+            adminPassword(f),
+          ],
+          { hidden },
+        ),
+        sec.cas.length > 0 &&
+          f.confirm(
+            '/certificate/client-ca/remove',
+            {
+              open: 'Remove the station client CA',
+              warning:
+                'Profile 3 stations are disconnected and refused until a CA is uploaded again.',
+              check: 'I want to remove the station client CA.',
+              submit: 'Remove',
+              hidden,
+            },
+            adminPassword(f),
+          ),
+      ],
+    );
+    const rulesCard = card(
+      'Member Certificate Rules',
+      REQUIRED_NOTE,
+      f.form(
+        '/certificate/rules',
+        'Save',
+        [
+          f.field('CSO name', 'cso', {
+            value: sec.rules.csoName,
+            hint: 'When set, a member certificate must name it as its organization (O), as OCPP A00.FR.404 asks. Leave empty for no check.',
+          }),
+          f.field('Denied certificates', 'denied', {
+            value: sec.rules.denied.join('\n'),
+            textarea: true,
+            hint: 'SHA-256 fingerprints of revoked member certificates, one per line, at most 500. A denied certificate is refused and its open connection closed.',
+          }),
+          adminPassword(f),
+        ],
+        { hidden },
+      ),
+    );
+    const clientCard = card(
+      'Controller Client Certificate',
+      note(
+        'The controller presents this certificate to the CSMS for every profile 3 station (OCA LC.082). The CSMS must accept it for each station identity. Without a valid one, profile 3 stations wait.',
+      ),
+      sec.client === null
+        ? p(badge('Not set up', 'warn'))
+        : [mono(subjectLine(sec.client.subject)), hint(`Valid until ${sec.client.validTo}.`)],
+      sec.clientFromBootstrap
+        ? FROM_BOOTSTRAP
+        : [
+            REQUIRED_NOTE,
+            f.form(
+              '/certificate/client',
+              'Upload',
+              keyPairFields(f, {
+                label: 'Client certificate chain',
+                hint: 'PEM, the leaf certificate first.',
+              }),
+              { hidden },
+            ),
+          ],
+    );
+    const rsaCard = card(
+      'Station-Facing RSA Server Certificate',
+      note(
+        'Stations that offer only the TLS_RSA cipher suites (OCPP 2.1 A00.FR.421) get this certificate. The certificate above keeps serving every other station.',
+      ),
+      REQUIRED_NOTE,
+      f.form(
+        '/certificate/rsa',
+        'Upload',
+        keyPairFields(
+          f,
+          {
+            label: 'RSA certificate chain',
+            hint: 'PEM, the leaf certificate first. It must name the controller host. Give it the keyEncipherment key usage, which the TLS_RSA suites need.',
+          },
+          { label: 'RSA private key', hint: 'PEM, an RSA key of at least 2048 bits.' },
+        ),
+      ),
+      actions.hasServerTlsRsa() &&
+        f.confirm(
+          '/certificate/rsa/remove',
+          {
+            open: 'Remove the RSA server certificate',
+            warning: 'Stations that offer only the TLS_RSA cipher suites can no longer connect.',
+            check: 'I want to remove the RSA server certificate.',
+            submit: 'Remove',
+          },
+          adminPassword(f),
+        ),
+    );
+    return [
+      card(
+        'Served Server Certificates',
+        table(
+          ['Key type', 'Subject', 'Valid until'],
+          actions
+            .servedServerPairs()
+            .map((s) => [s.type.toUpperCase(), subjectLine(s.subject), s.validTo]),
+          'No server certificate is served.',
+        ),
+      ),
+      card(
+        'Station-Facing Server Certificate',
+        REQUIRED_NOTE,
+        f.form(
+          '/certificate',
+          'Upload',
+          keyPairFields(f, {
+            label: 'Server certificate chain',
+            hint: 'PEM, the leaf certificate first.',
+          }),
+        ),
+      ),
+      rsaCard,
+      caCard,
+      rulesCard,
+      clientCard,
+    ];
   }
 
   async #post(
@@ -1051,34 +1093,34 @@ export class AdminServer {
     const account = session.account;
     const universal = actions.mode().running === 'universal';
     /** The page the form came from, with the result above it. */
-    const done = async (
-      _title: string,
-      problems: string[],
-      back: string,
-      success?: string,
-    ): Promise<void> => {
+    const done = async (problems: string[], back: string, success?: string): Promise<void> => {
       await this.#show(
         res,
         problems.length === 0 ? 200 : 400,
         back,
         session,
         universal,
-        banner(problems, success),
+        problems.length === 0 ? banner('ok', success ?? 'Saved.') : banner('bad', null, problems),
       );
     };
-    /** Audit first, then the change (U8); a failed change gets its own row. */
+    /** Audit first, then the change (U8); a failed change gets its own row. Shows the result. */
     const change = async (
+      back: string,
       event: string,
       detail: string,
-      run: () => Promise<string[]>,
-    ): Promise<string[]> => {
+      run: () => Promise<string[] | string | null>,
+      success?: string,
+    ): Promise<void> => {
       await this.#audit(req, account, event, detail);
-      const problems = await run();
+      const result = await run();
+      const problems = result === null ? [] : typeof result === 'string' ? [result] : result;
       if (problems.length > 0)
         await this.#audit(req, account, `${event}_refused`, problems.join('; ').slice(0, 500));
-      return problems;
+      await done(problems, back, success);
     };
-    const one = (p: string | null): string[] => (p === null ? [] : [p]);
+    const value = (name: string): string => body.get(name) ?? '';
+    const layoutVersion = Number(body.get('version') ?? 'NaN');
+    const keyPair = () => [value('cert'), value('key'), value('passphrase')] as const;
     // The CSMS, the certificate and updates need the password again (review M5).
     // Profile 3 settings too (profile 3 plan, admin page compromise).
     const certificatePath = path === '/certificate' || path.startsWith('/certificate/');
@@ -1087,21 +1129,17 @@ export class AdminServer {
       !(await auth.confirm(body.get('password') ?? '', address(req)))
     ) {
       await this.#audit(req, account, `${path.slice(1).replace(/\//g, '_')}_refused`, 'password');
-      await done(
-        path === '/csms' ? 'CSMS' : 'Certificate',
-        ['the password is wrong'],
-        certificatePath ? '/certificate' : path,
-      );
+      await done(['the password is wrong'], certificatePath ? '/certificate' : path);
       return;
     }
     if (path === '/certificate/rsa/remove' && body.get('confirm') !== '1') {
       await this.#audit(req, account, 'certificate_rsa_removed_refused', 'not confirmed');
-      await done('Certificate', ['Tick the box to confirm the removal.'], '/certificate');
+      await done(['Tick the box to confirm the removal.'], '/certificate');
       return;
     }
     if (path === '/certificate/client-ca/remove' && body.get('confirm') !== '1') {
       await this.#audit(req, account, 'client_ca_removed_refused', 'not confirmed');
-      await done('Certificate', ['Tick the box to confirm the removal.'], '/certificate');
+      await done(['Tick the box to confirm the removal.'], '/certificate');
       return;
     }
     // A removal needs its confirmation box ticked (the page's own confirmation step).
@@ -1117,25 +1155,29 @@ export class AdminServer {
           ? 'layout_removed'
           : `layout_${path.slice('/layout/'.length).replace('/', '_')}`;
       await this.#audit(req, account, `${event}_refused`, 'not confirmed');
-      await done('Panel Layout', ['Tick the box to confirm the removal.'], '/layout');
+      await done(['Tick the box to confirm the removal.'], '/layout');
       return;
     }
     switch (path) {
       case '/csms': {
-        const url = body.get('url') ?? '';
-        await done(
-          'CSMS',
-          await change('csms_changed', url, async () =>
-            one(await actions.setCsms(url, body.get('ca') ?? '')),
-          ),
+        const url = value('url');
+        await change(
           '/csms',
+          'csms_changed',
+          url,
+          () => actions.setCsms(url, value('ca')),
+          'Saved. The CSMS applies after the controller restarts.',
         );
         return;
       }
       case '/members': {
-        const list = (body.get('list') ?? '').split(/\s+/).filter((s) => s !== '');
+        const list = value('list')
+          .split(/\s+/)
+          .filter((s) => s !== '');
         const open = body.get('open') === '1';
-        const profile3 = (body.get('profile3') ?? '').split(/\s+/).filter((s) => s !== '');
+        const profile3 = value('profile3')
+          .split(/\s+/)
+          .filter((s) => s !== '');
         // A change of the profile 3 list needs the password again, like the certificates: a
         // session alone must not move a member back to a password (profile 3 plan, D2).
         // Compared with the enforced set, never the displayed one (security check finding).
@@ -1144,28 +1186,21 @@ export class AdminServer {
           !(await auth.confirm(body.get('password') ?? '', address(req)))
         ) {
           await this.#audit(req, account, 'members_profile3_refused', 'password');
-          await done('Members', ['the password is wrong'], '/members');
+          await done(['the password is wrong'], '/members');
           return;
         }
-        await done(
-          'Members',
-          await change(
-            'members_changed',
-            `${String(list.length)} listed, open ${String(open)}, profile 3 ${profile3.join(' ').slice(0, 300)}`,
-            async () => one(await actions.setMembers(list, open, profile3)),
-          ),
+        await change(
           '/members',
+          'members_changed',
+          `${String(list.length)} listed, open ${String(open)}, profile 3 ${profile3.join(' ').slice(0, 300)}`,
+          () => actions.setMembers(list, open, profile3),
         );
         return;
       }
       case '/layout': {
-        const layout = body.get('layout') ?? '';
-        await done(
-          'Panel Layout',
-          await change('layout_changed', layout.slice(0, 500), () =>
-            actions.setLayout(layout, Number(body.get('version') ?? 'NaN')),
-          ),
-          '/layout',
+        const layout = value('layout');
+        await change('/layout', 'layout_changed', layout.slice(0, 500), () =>
+          actions.setLayout(layout, layoutVersion),
         );
         return;
       }
@@ -1177,164 +1212,96 @@ export class AdminServer {
       case '/layout/station/remove': {
         const edit = path.slice('/layout/'.length);
         const fields = Object.fromEntries([...body.entries()].filter(([k]) => k !== 'csrf'));
-        await done(
-          'Panel Layout',
-          await change(
-            `layout_${edit.replace('/', '_')}`,
-            JSON.stringify(fields).slice(0, 500),
-            async () => {
-              let draft: LayoutDraft;
-              try {
-                draft = applyLayoutEdit(actions.layoutDraft(), edit, body);
-              } catch (err) {
-                if (err instanceof LayoutEditError) return [err.message];
-                throw err;
-              }
-              return actions.saveLayoutDraft(draft, Number(body.get('version') ?? 'NaN'));
-            },
-          ),
+        await change(
           '/layout',
+          `layout_${edit.replace('/', '_')}`,
+          JSON.stringify(fields).slice(0, 500),
+          async () => {
+            let draft: LayoutDraft;
+            try {
+              draft = applyLayoutEdit(actions.layoutDraft(), edit, body);
+            } catch (err) {
+              if (err instanceof LayoutEditError) return [err.message];
+              throw err;
+            }
+            return actions.saveLayoutDraft(draft, layoutVersion);
+          },
         );
         return;
       }
       case '/layout/remove':
-        await done(
-          'Panel Layout',
-          await change('layout_removed', '', () =>
-            actions.removeLayout(Number(body.get('version') ?? 'NaN')),
-          ),
-          '/layout',
-        );
+        await change('/layout', 'layout_removed', '', () => actions.removeLayout(layoutVersion));
         return;
       case '/budget':
-        await done(
-          'Panel Layout',
-          await change('budget_cap_cleared', '', async () => {
-            await actions.clearBudgetCap();
-            return [];
-          }),
-          '/layout',
-        );
+        await change('/layout', 'budget_cap_cleared', '', async () => {
+          await actions.clearBudgetCap();
+          return [];
+        });
         return;
       case '/offline': {
         const values = Object.fromEntries([...body.entries()].filter(([k]) => k !== 'csrf'));
-        await done(
-          'Offline',
-          await change('offline_changed', JSON.stringify(values).slice(0, 500), () =>
-            actions.setOffline(values),
-          ),
-          '/offline',
+        await change('/offline', 'offline_changed', JSON.stringify(values).slice(0, 500), () =>
+          actions.setOffline(values),
         );
         return;
       }
       case '/certificate':
-        await done(
-          'Certificate',
-          await change('certificate_changed', 'changed', async () =>
-            one(
-              await actions.setServerTls(
-                body.get('cert') ?? '',
-                body.get('key') ?? '',
-                body.get('passphrase') ?? '',
-              ),
-            ),
-          ),
-          '/certificate',
+        await change('/certificate', 'certificate_changed', 'changed', () =>
+          actions.setServerTls(...keyPair()),
         );
         return;
       case '/certificate/client-ca':
-        await done(
-          'Certificate',
-          await change('client_ca_changed', 'uploaded', async () =>
-            one(await actions.setClientCa(body.get('ca') ?? '', body.get('version') ?? '')),
-          ),
-          '/certificate',
+        await change('/certificate', 'client_ca_changed', 'uploaded', () =>
+          actions.setClientCa(value('ca'), value('version')),
         );
         return;
       case '/certificate/rsa':
-        await done(
-          'Certificate',
-          await change('certificate_rsa_changed', 'uploaded', async () =>
-            one(
-              await actions.setServerTlsRsa(
-                body.get('cert') ?? '',
-                body.get('key') ?? '',
-                body.get('passphrase') ?? '',
-              ),
-            ),
-          ),
-          '/certificate',
+        await change('/certificate', 'certificate_rsa_changed', 'uploaded', () =>
+          actions.setServerTlsRsa(...keyPair()),
         );
         return;
       case '/certificate/rsa/remove':
-        await done(
-          'Certificate',
-          await change('certificate_rsa_removed', '', async () =>
-            one(await actions.removeServerTlsRsa()),
-          ),
-          '/certificate',
+        await change('/certificate', 'certificate_rsa_removed', '', () =>
+          actions.removeServerTlsRsa(),
         );
         return;
       case '/certificate/client-ca/remove':
-        await done(
-          'Certificate',
-          await change('client_ca_removed', '', async () =>
-            one(await actions.removeClientCa(body.get('version') ?? '')),
-          ),
-          '/certificate',
+        await change('/certificate', 'client_ca_removed', '', () =>
+          actions.removeClientCa(value('version')),
         );
         return;
       case '/certificate/client':
-        await done(
-          'Certificate',
-          await change('controller_client_changed', 'uploaded', async () =>
-            one(
-              await actions.setControllerClient(
-                body.get('cert') ?? '',
-                body.get('key') ?? '',
-                body.get('passphrase') ?? '',
-                body.get('version') ?? '',
-              ),
-            ),
-          ),
-          '/certificate',
+        await change('/certificate', 'controller_client_changed', 'uploaded', () =>
+          actions.setControllerClient(...keyPair(), value('version')),
         );
         return;
       case '/certificate/rules': {
-        const cso = body.get('cso') ?? '';
-        const denied = body.get('denied') ?? '';
-        await done(
-          'Certificate',
-          await change(
-            'member_cert_rules_changed',
-            `cso ${cso.slice(0, 64)}, ${String(denied.split('\n').filter((l) => l.trim() !== '').length)} denied`,
-            async () => one(await actions.setCertRules(cso, denied, body.get('version') ?? '')),
-          ),
+        const cso = value('cso');
+        const denied = value('denied');
+        await change(
           '/certificate',
+          'member_cert_rules_changed',
+          `cso ${cso.slice(0, 64)}, ${String(denied.split('\n').filter((l) => l.trim() !== '').length)} denied`,
+          () => actions.setCertRules(cso, denied, value('version')),
         );
         return;
       }
       case '/held/retry': {
-        const stationId = (body.get('stationId') ?? '').trim();
+        const stationId = value('stationId').trim();
         await this.#audit(req, account, 'held_retry', stationId === '' ? 'all' : stationId);
         const released = await actions.retryHeld(stationId === '' ? null : stationId);
-        await done(
-          'Refused Messages',
-          [],
-          '/held',
-          `${String(released)} messages released for delivery.`,
-        );
+        await done([], '/held', `${String(released)} messages released for delivery.`);
         return;
       }
       case '/held/delete': {
         if (!(await auth.confirm(body.get('password') ?? '', address(req)))) {
           await this.#audit(req, account, 'held_delete_refused', 'password');
-          await done('Refused Messages', ['the password is wrong'], '/held');
+          await done(['the password is wrong'], '/held');
           return;
         }
         await this.#audit(req, account, 'held_delete', String(actions.exportedHeld()));
         const deleted = await actions.deleteExportedHeld();
-        await done('Refused Messages', [], '/held', `${String(deleted)} messages deleted.`);
+        await done([], '/held', `${String(deleted)} messages deleted.`);
         return;
       }
       case '/held/export': {
@@ -1350,46 +1317,44 @@ export class AdminServer {
         return;
       }
       case '/updates': {
-        const location = body.get('location') ?? '';
+        const location = value('location');
         const force = body.get('force') === '1';
         if (!(await auth.confirm(body.get('password') ?? '', address(req)))) {
           await this.#audit(req, account, 'update_refused', 'password');
-          await done('Updates', ['the password is wrong'], '/updates');
+          await done(['the password is wrong'], '/updates');
           return;
         }
         await this.#audit(req, account, 'update_requested', `${location} force ${String(force)}`);
-        const status = await actions.requestUpdate(location, force);
-        await done('Updates', [], '/updates', `Update request: ${status}.`);
+        const { accepted, status, problem } = await actions.requestUpdate(location, force);
+        const result = `Update request: ${status}.`;
+        if (accepted) {
+          await done([], '/updates', result);
+          return;
+        }
+        await this.#audit(req, account, 'update_refused', problem ?? status);
+        await done(problem === null ? [result] : [result, problem], '/updates');
         return;
       }
       case '/mode': {
         const mode = body.get('mode');
         if (mode !== 'universal' && mode !== 'evtivity') {
-          await done('Mode', ['unknown mode'], '/mode');
+          await done(['unknown mode'], '/mode');
           return;
         }
         if (!(await auth.confirm(body.get('password') ?? '', address(req)))) {
           await this.#audit(req, account, 'mode_switch_refused', 'password');
-          await done('Mode', ['the password is wrong'], '/mode');
+          await done(['the password is wrong'], '/mode');
           return;
         }
         const force = body.get('force') === '1';
-        await done(
-          'Mode',
-          await change('mode_switch', `${mode} force ${String(force)}`, async () =>
-            one(await actions.switchMode(mode, force)),
-          ),
-          '/mode',
+        await change('/mode', 'mode_switch', `${mode} force ${String(force)}`, () =>
+          actions.switchMode(mode, force),
         );
         return;
       }
       case '/account': {
         await this.#audit(req, account, 'password_change', '');
-        const result = await auth.changePassword(
-          body.get('current') ?? '',
-          body.get('next') ?? '',
-          address(req),
-        );
+        const result = await auth.changePassword(value('current'), value('next'), address(req));
         if (result === 'ok') {
           auth.signOut(token);
           redirect(res, '/sign-in');
@@ -1402,16 +1367,26 @@ export class AdminServer {
           result === 'wrong' ? 'wrong' : 'weak',
         );
         await done(
-          'Account',
           [result === 'wrong' ? 'the current password is wrong' : result.problem],
           '/account',
         );
         return;
       }
       default:
-        sendHtml(res, 404, page('Not Found', '<p>No such page.</p>', this.#frame(path, session)));
+        sendMessage(res, 404, 'Not Found', 'No such page.', this.#frame(path, session));
     }
   }
+}
+
+/** Answers with a page that only says what happened. */
+function sendMessage(
+  res: ServerResponse,
+  status: number,
+  title: string,
+  text: string,
+  frame: PageFrame | null = null,
+): void {
+  sendHtml(res, status, page(title, p(text), frame));
 }
 
 function address(req: IncomingMessage): string {

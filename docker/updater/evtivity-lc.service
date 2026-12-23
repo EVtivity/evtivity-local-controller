@@ -1,7 +1,8 @@
 # Example unit that runs the Local Controller container. The updater changes the image by writing
-# the LC_IMAGE line of /var/lib/evtivity-lc-updater/image.env and restarting this unit (safety spec 10.7).
+# the LC_IMAGE line of /var/lib/evtivity-lc-updater/image.env and restarting this unit.
 # Paths, ports and secrets are examples; see docker/updater/README.md. `--group-add 2550` is the
-# gid of the group evtivity-lc that shares the update spool with the updater (M3).
+# gid of the group evtivity-lc that shares the update spool with the updater. The container
+# runs as uid 1000: it reads /config and /run/secrets, and writes /data and /updates.
 [Unit]
 Description=EVtivity Local Controller
 After=network-online.target docker.service
@@ -15,11 +16,12 @@ ExecStart=/usr/bin/docker run --rm --name evtivity-lc \
   --read-only --tmpfs /tmp \
   --group-add 2550 \
   -p 8443:8443 \
+  -p 9443:9443 \
   -v /var/lib/evtivity-lc/data:/data \
   -v /var/lib/evtivity-lc/updates:/updates \
-  -v /etc/evtivity-lc/bootstrap:/bootstrap:ro \
+  -v /etc/evtivity-lc/config:/config:ro \
   -v /run/evtivity-lc/secrets:/run/secrets:ro \
-  -e LC_BOOTSTRAP_FILE=/bootstrap/bootstrap.json \
+  -e LC_BOOTSTRAP_FILE=/config/bootstrap.json \
   ${LC_IMAGE}
 ExecStop=/usr/bin/docker stop evtivity-lc
 Restart=always

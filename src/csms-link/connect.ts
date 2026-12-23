@@ -46,12 +46,64 @@ export type CsmsConnectResult =
   /** The CSMS answered the upgrade with another status, or picked no common subprotocol. */
   | { ok: false; reason: 'refused'; status?: number }
   /** No answer: network, TLS or timeout. */
-  | { ok: false; reason: 'unreachable'; error: string };
+  | { ok: false; reason: 'unreachable'; error: string; code?: string };
+
+export type CsmsConnectFailure = Exclude<CsmsConnectResult, { ok: true }>;
+
+/** The text of a certificate no given CA signed; Node cannot tell a missing intermediate apart. */
+export const UNKNOWN_CA_TEXT =
+  'the CSMS certificate is not signed by the CSMS root CA, or the CSMS does not send its intermediate certificate';
+
+const UNKNOWN_CA_CODES = new Set([
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'CERT_SIGNATURE_FAILURE',
+]);
+
+/** What went wrong, in plain words for the common certificate mistakes, with Node's code. */
+export function connectError(
+  err: Error & { code?: unknown },
+  host: string,
+): { error: string; code?: string } {
+  const code = typeof err.code === 'string' ? err.code : undefined;
+  if (code === undefined) return { error: err.message };
+  if (UNKNOWN_CA_CODES.has(code)) return { error: UNKNOWN_CA_TEXT, code };
+  switch (code) {
+    case 'ERR_TLS_CERT_ALTNAME_INVALID':
+      return { error: `the CSMS certificate does not name the host ${host}`, code };
+    case 'CERT_HAS_EXPIRED':
+      return { error: 'the CSMS certificate or its CA has expired', code };
+    case 'CERT_NOT_YET_VALID':
+      return { error: 'the CSMS certificate or its CA is not valid yet', code };
+    default:
+      // A host with several addresses fails with a code and no text.
+      return { error: err.message === '' ? code : err.message, code };
+  }
+}
+
+/** The log fields of a connection that did not open. They hold no credential. */
+export function failureFields(result: CsmsConnectFailure): Record<string, unknown> {
+  return result.reason === 'unreachable'
+    ? { reason: result.reason, error: result.error, code: result.code }
+    : { reason: result.reason, status: result.status };
+}
+
+/** One line for the Status page. */
+export function failureText(result: CsmsConnectFailure): string {
+  if (result.reason === 'unreachable')
+    return result.code === undefined ? result.error : `${result.error} (${result.code})`;
+  const what = result.reason === 'unauthorized' ? 'credentials' : 'connection';
+  const status = result.status === undefined ? '' : ` (HTTP ${String(result.status)})`;
+  return `the CSMS refused the ${what}${status}`;
+}
 
 /** The URL of a connection: the base URL plus the identity as the last path segment ([P4] 6.2). */
 export function csmsUrlFor(baseUrl: string, identity: string): string {
   const url = new URL(baseUrl);
-  if (url.protocol !== 'wss:') throw new Error('the CSMS URL must use wss:// (D8)');
+  if (url.protocol !== 'wss:') throw new Error('the CSMS URL must use wss://');
   url.pathname = `${url.pathname.replace(/\/+$/, '')}/${encodeURIComponent(identity)}`;
   return url.toString();
 }
@@ -112,7 +164,11 @@ export function connectCsms(options: CsmsConnectOptions): Promise<CsmsConnectRes
       done(
         refused
           ? { ok: false, reason: 'refused' }
-          : { ok: false, reason: 'unreachable', error: error.message },
+          : {
+              ok: false,
+              reason: 'unreachable',
+              ...connectError(error, new URL(options.baseUrl).hostname),
+            },
       );
     };
     socket.on('error', onError);

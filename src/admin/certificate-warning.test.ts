@@ -12,7 +12,7 @@ function warnings(pairs: { type: string; validTo: string }[]): string[] {
   const deps = {
     servedServerPairs: () => pairs.map((p) => ({ ...p, subject: 'CN=lc' })),
     now: () => NOW,
-    csmsReachable: () => true,
+    csmsStatus: () => ({ state: 'online', problem: null }),
     admission: { list: () => [] },
     members: { stationIds: () => [] },
     balancer: { zoneBudgetKw: () => 0 },

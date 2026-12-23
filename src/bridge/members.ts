@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { WebSocket } from 'ws';
-import { connectCsms, type CsmsAuth, type CsmsConnectResult } from '../csms-link/connect.js';
+import {
+  connectCsms,
+  failureFields,
+  failureText,
+  type CsmsAuth,
+  type CsmsConnectResult,
+} from '../csms-link/connect.js';
 import { closeSocket, keepalive } from '../csms-link/keepalive.js';
 import { backoffMs } from '../csms-link/own-connection.js';
 import type { Logger } from '../lib/logger.js';
@@ -76,6 +82,8 @@ export interface MemberConnectionsOptions {
   hasRoom?: (stationId: string) => boolean;
   /** A member's CSMS socket opened (true) or closed (false): the CSMS reachability signal. */
   onCsmsSocket?: (stationId: string, open: boolean) => void;
+  /** Why a member's CSMS connection did not open, for the Status page. */
+  onCsmsFailure?: (problem: string) => void;
 }
 
 /** What member admission tells the credentials cache (LC.051, LC.052, LC.055). */
@@ -321,9 +329,10 @@ export class MemberConnections implements MemberLinkGate {
         });
       }
       this.#o.logger.info(
-        { stationId, reason: result.reason },
+        { stationId, ...failureFields(result) },
         'CSMS did not open the member connection',
       );
+      this.#o.onCsmsFailure?.(failureText(result));
       if (unreachable(result)) {
         const local = await this.#admitOffline(request, auth, pending, replaced);
         if (local !== null) {
@@ -667,7 +676,12 @@ export class MemberConnections implements MemberLinkGate {
       return;
     }
     if (!result.ok) {
+      this.#o.onCsmsFailure?.(failureText(result));
       if (unreachable(result)) {
+        this.#o.logger.info(
+          { stationId, ...failureFields(result) },
+          'CSMS did not reopen the member connection; tried again',
+        );
         this.#scheduleReopen(live);
         return;
       }
@@ -678,7 +692,7 @@ export class MemberConnections implements MemberLinkGate {
         });
       }
       this.#o.logger.info(
-        { stationId, reason: result.reason },
+        { stationId, ...failureFields(result) },
         'CSMS refused the reopened member connection; station closed',
       );
       this.#end(live, 1000, 'CSMS refused the connection');

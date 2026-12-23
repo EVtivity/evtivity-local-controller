@@ -8,6 +8,7 @@ import { LOAD_MANAGEMENT_PROFILE_ID } from '@evtivity/load-rules/load-management
 import { ADMISSION_KEY, type Admission } from '../bridge/admission.js';
 import { parseMemberList, type MemberList } from '../bridge/member-list.js';
 import type { MemberConnections } from '../bridge/members.js';
+import type { CsmsStatus } from '../csms-link/reachability.js';
 import type { DeviceModel } from '../device-model/index.js';
 import {
   checkServerTls,
@@ -41,7 +42,7 @@ import { parseFunctions } from '../device-model/variables.js';
 import { layoutFunctions, powerSharingLabel, setLayoutFunctions } from '../zone/power-sharing.js';
 import type { LayoutDraft } from './layout-editor.js';
 import type { AdminActions } from './server.js';
-import { admissionLabel, modeLabel } from './http.js';
+import { admissionLabel, modeLabel } from './ui.js';
 
 /** The answer to a Certificate page form opened before the last profile 3 change. */
 export const STALE_TRUST =
@@ -75,7 +76,7 @@ export interface AdminActionDeps {
   /** The CSMS of the bootstrap file, when it sets one. */
   bootstrapCsmsUrl: string | undefined;
   csmsUrl: string | undefined;
-  csmsReachable: () => boolean;
+  csmsStatus: () => CsmsStatus;
   queueDepth: () => number;
   /** The store size against its quota and what was dropped (LC.140). */
   storeStatus: () => string;
@@ -104,6 +105,14 @@ export interface AdminActionDeps {
   logger: Logger;
   /** Each limited member's count reasons and lifts (the redesign's Status page alarms). */
   memberLimits?: () => MemberLimitState[];
+}
+
+/** The CSMS line of the Status details. */
+function reachableText(csms: CsmsStatus): string {
+  if (csms.state === 'online') return 'Yes';
+  if (csms.state === 'waiting')
+    return 'Not known yet. The connection opens with the first station.';
+  return csms.problem === null ? 'No' : `No: ${csms.problem}`;
 }
 
 /** The admin page's view of the controller (plan 5.4): every change stores before it applies. */
@@ -173,7 +182,12 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       universal() ? storedZone() : readStoredZone(() => undefined),
       d.deviceModel.functions(),
     );
-  return {
+  const csmsLine = (): string => {
+    const { url, next } = actions.csms();
+    if (next === null) return url ?? 'Not set up';
+    return `${url === null ? '' : `${url}, `}${next} after a restart`;
+  };
+  const actions: AdminActions = {
     powerSharing,
     mode: () => ({
       running: d.mode.controllerMode(),
@@ -185,8 +199,8 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         d.mode.nextMode() === d.mode.controllerMode()
           ? modeLabel(d.mode.controllerMode())
           : `${modeLabel(d.mode.controllerMode())}, ${modeLabel(d.mode.nextMode())} at the next start`,
-      CSMS: d.csmsUrl ?? 'Not set up',
-      'CSMS reachable': d.csmsReachable() ? 'Yes' : 'No',
+      CSMS: csmsLine(),
+      'CSMS reachable': reachableText(d.csmsStatus()),
       Admission: admissionLabel(d.admission.kind()),
       'Admitted stations': d.admission.list().join(', ') || 'None',
       'Connected stations': d.members.stationIds().sort().join(', ') || 'None',
@@ -201,7 +215,7 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       'Repeated CSMS lifts': repeatedLifts(d.memberLimits?.() ?? []),
     }),
     overview: () => ({
-      csmsReachable: d.csmsReachable(),
+      csms: d.csmsStatus(),
       admitted: d.admission.list().length,
       connected: d.members.stationIds().length,
       budgetKw: d.balancer.zoneBudgetKw(),
@@ -210,7 +224,15 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         .servedServerPairs()
         .flatMap((p) => expiring(`${p.type.toUpperCase()} station certificate`, p.validTo)),
     }),
-    csms: () => ({ url: d.csmsUrl ?? null, fromBootstrap: d.bootstrapCsmsUrl !== undefined }),
+    csms: () => {
+      const saved =
+        d.bootstrapCsmsUrl === undefined ? d.deviceModel.internal(CSMS_URL_KEY) : undefined;
+      return {
+        url: d.csmsUrl ?? null,
+        next: saved === undefined || saved === d.csmsUrl ? null : saved,
+        fromBootstrap: d.bootstrapCsmsUrl !== undefined,
+      };
+    },
     async setCsms(url, caPem) {
       if (d.bootstrapCsmsUrl !== undefined) return 'the bootstrap file sets the CSMS';
       const parsed = URL.parse(url);
@@ -477,8 +499,14 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         ...customData,
       };
       const reply = await d.updateFirmware(request);
-      const info = reply['statusInfo'] as { reasonCode?: string } | undefined;
-      return `${String(reply['status'])}${info?.reasonCode === undefined ? '' : ` (${info.reasonCode})`}`;
+      const info = reply['statusInfo'] as
+        { reasonCode?: string; additionalInfo?: string } | undefined;
+      const reason = info?.reasonCode === undefined ? '' : ` (${info.reasonCode})`;
+      return {
+        accepted: String(reply['status']).startsWith('Accepted'),
+        status: `${String(reply['status'])}${reason}`,
+        problem: info?.additionalInfo ?? null,
+      };
     },
     async switchMode(mode, force) {
       if (d.mode.fixedByBootstrap()) return 'the bootstrap file sets the mode';
@@ -497,4 +525,5 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
     audit: (limit, kind) => d.store.listAudit(limit, kind),
     appendAudit: (row, kind) => d.store.appendAudit(row, kind),
   };
+  return actions;
 }
