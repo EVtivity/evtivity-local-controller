@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -32,6 +32,11 @@ describe('power sharing follows the panel layout in Universal mode (owner decisi
     expect(powerSharingLabel('universal', none, ['Proxy'])).toBe('off');
     expect(powerSharingLabel('universal', removed, ['Proxy'])).toBe(
       'off (every station held at 0 kW until a panel layout is stored)',
+    );
+    // One stored by a version with another zone schema: the operator saves it once more.
+    const older: StoredZone = { kind: 'unreadable', reason: 'not a valid zone configuration' };
+    expect(powerSharingLabel('universal', older, ['LocalLoadBalancing'])).toBe(
+      'off (save the panel layout again: every station is held at 0 kW until then)',
     );
     expect(powerSharingLabel('evtivity', removed, ['LocalLoadBalancing'])).toBe('on');
   });

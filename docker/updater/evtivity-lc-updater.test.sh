@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of the updater (plan Task 6.2, safety spec 10.7: U1 images only from the pinned repository
 # by digest, U3 rollback, U6 the spool is untrusted): a full install, a digest mismatch, an
-# interrupted pull, a new image that never becomes healthy (rollback), a resumed window, a location outside
+# interrupted pull, a new image that never becomes healthy (rollback) or refuses the store, a resumed
+# window, a host that was off, a clock that jumps, a location outside
 # the pinned repository, a location swapped after verification, a forged state in the spool,
 # symlinked spool files, and the `health` check. The container runtime, systemctl, date and sleep
 # are fakes on PATH: no
@@ -44,7 +45,9 @@ case "$1" in
     case "$3" in
       '{{.Config.Image}}') echo "$image" ;;
       '{{.State.Health.Status}}')
-        if [ -f "$c/healthy" ] && grep -qxF "$image" "$c/healthy"; then echo healthy; else echo starting; fi ;;
+        # Healthy only after two polls when healthy_late exists.
+        if [ -f "$c/healthy_late" ] && [ "$(wc -l < "$c/sleeps" 2>/dev/null || echo 0)" -lt 2 ]; then echo starting
+        elif [ -f "$c/healthy" ] && grep -qxF "$image" "$c/healthy"; then echo healthy; else echo starting; fi ;;
       *) exit 9 ;;
     esac ;;
   *) exit 9 ;;
@@ -152,8 +155,10 @@ run
 check "Downloading,Downloaded,Installing,InstallRebooting,InstallVerificationFailed:RolledBack" "$(statuses)" "rollback: statuses"
 check "$OLD" "$(image)" "rollback: the previous image runs again"
 check 2 "$(count systemctl)" "rollback: restarted twice (install, rollback)"
+check 120 "$(count sleeps)" "rollback: after 600 seconds watched, whatever the clock says"
 
-# 6. U3 the updater stopped during the window: the next run resumes it from the stored start.
+# 6. U3 the updater stopped during the window: the next run goes on with the time watched so far. The
+# state of an older script has only the start, which no longer counts.
 new_case resume
 request "{\"requestId\":12,\"location\":\"$NEW\"}"
 printf 'LC_IMAGE=%s\n' "$NEW" > "$case_dir/image.env"
@@ -173,8 +178,44 @@ jq -nc --arg prev "$OLD" --arg image "$NEW" \
 echo 5000 > "$case_dir/clock"
 echo "$NEW" > "$case_dir/healthy"
 run
-check "InstallVerificationFailed:RolledBack" "$(statuses)" "resume: past the window rolls back"
+check "Installed" "$(statuses)" "resume: a host that was off long past the window keeps an image that works"
+check "$NEW" "$(image)" "resume: the new image stays"
+new_case resume-watched
+request "{\"requestId\":13,\"location\":\"$NEW\"}"
+printf 'LC_IMAGE=%s\n' "$NEW" > "$case_dir/image.env"
+jq -nc --arg prev "$OLD" --arg image "$NEW" \
+  '{requestId: 13, phase: "installing", image: $image, startedAt: 1000, previous: $prev, watched: 300}' \
+  > "$case_dir/state/state.json"
+echo 900000000 > "$case_dir/clock"
+run
+check 60 "$(count sleeps)" "resume: a clock that jumped leaves the new image its other 300 seconds"
+check "InstallVerificationFailed:RolledBack" "$(statuses)" "resume: then the previous image comes back"
 check "$OLD" "$(image)" "resume: the previous image runs again"
+
+# 6b. A new image that cannot use the store says so: back at once, with the reason.
+for why in schema:RolledBack copy:StoreCopy; do
+  new_case "refused-${why%:*}"
+  request "{\"requestId\":30,\"location\":\"$NEW\"}"
+  run
+  allow 30
+  mkdir -p "$case_dir/bin"
+  # The new image writes its reason while it starts.
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$FAKE_CASE/systemctl"\n[ "$(wc -l < "$FAKE_CASE/systemctl")" -gt 1 ] || echo "{\\"why\\":\\"%s\\"}" > "$FAKE_CASE/spool/store-refused.json"\n' "${why%:*}" > "$case_dir/bin/systemctl"
+  chmod +x "$case_dir/bin/systemctl"
+  LC_SYSTEMCTL="$case_dir/bin/systemctl" run
+  check "Downloading,Downloaded,Installing,InstallRebooting,InstallVerificationFailed:${why#*:}" "$(statuses)" "refused: ${why%:*}"
+  check 0 "$(count sleeps)" "refused: ${why%:*} waits for nothing"
+  check "$OLD" "$(image)" "refused: ${why%:*} the previous image runs again"
+done
+new_case refused-before
+request "{\"requestId\":31,\"location\":\"$NEW\"}"
+echo '{"why":"schema"}' > "$case_dir/spool/store-refused.json"
+echo "$NEW" > "$case_dir/healthy"
+touch "$case_dir/healthy_late"
+run
+allow 31
+run
+check "Downloading,Downloaded,Installing,InstallRebooting,Installed" "$(statuses)" "refused: what an earlier try said does not count"
 
 # 7. U1 a location outside the pinned repository: refused before any pull.
 n=0
@@ -271,6 +312,11 @@ ln -s "$case_dir/elsewhere.json" "$case_dir/spool/request.json"
 run
 check 1 $? "link-request: refused"
 check 0 "$(count pulls)" "link-request: nothing pulled"
+new_case link-refused
+request "{\"requestId\":21,\"location\":\"$NEW\"}"
+ln -s "$case_dir/elsewhere" "$case_dir/spool/store-refused.json"
+run
+check 1 $? "link-refused: refused"
 new_case link-install
 request "{\"requestId\":22,\"location\":\"$NEW\"}"
 run

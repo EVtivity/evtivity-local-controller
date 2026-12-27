@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Store load test (plan 7.9, Task 2.9): `npm run test:load`, in the image on Node 26

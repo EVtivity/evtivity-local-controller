@@ -1,0 +1,10 @@
+# A host of the package smoke test: one supported Linux with systemd as its first process.
+ARG BASE
+FROM ${BASE}
+RUN if command -v apt-get > /dev/null; then \
+    apt-get update -qq && apt-get install -y -qq --no-install-recommends systemd systemd-sysv ca-certificates curl; \
+  else dnf install -y -q systemd ca-certificates util-linux; command -v curl > /dev/null || dnf install -y -q curl; fi
+STOPSIGNAL SIGRTMIN+3
+# systemd hands credentials to a service through a shared mount, as every real host has; Docker makes
+# the mounts of a container private.
+CMD ["/bin/sh", "-c", "mount --make-rshared / && exec /sbin/init"]

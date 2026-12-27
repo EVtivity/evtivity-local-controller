@@ -12,6 +12,7 @@
 #   request.json   written by the LC: { requestId, location, retries?, retryInterval? }
 #   install.json   written by the LC once no member charges or the operator forced it (U2)
 #   status.jsonl   written here, one FirmwareStatus per line; the running LC forwards them
+#   store-refused.json  written by a new image that cannot use the store: { why }
 # The updater is more privileged than the LC, so everything in the spool is untrusted input:
 # - Its own progress, the verified image and the rollback image live in $LC_STATE_DIR, which the
 #   LC container never mounts (U6). Nothing in the spool can claim a phase or name an image.
@@ -24,9 +25,13 @@
 #
 # The LC runs as the systemd service $LC_SERVICE, whose container image is the `LC_IMAGE=` line of
 # $LC_IMAGE_FILE. An install keeps the running image as the rollback image, writes the new one
-# and restarts the service; when the new container is not healthy (its own BootNotification
-# Accepted and its station port listening, the image HEALTHCHECK) within the rollback window, the
-# previous image goes back (U3).
+# and restarts the service. The new image stays as soon as its container is healthy (the image
+# HEALTHCHECK: the controller works by itself). When it is not within the rollback window, the
+# previous image goes back (U3). Only time this script watched counts, never the time of day: a host
+# that was off or a clock that jumps takes nothing back. A new image that says in the spool that it
+# cannot use the store (store-refused.json) goes back at once: waiting does not help.
+# The store itself is no matter of this script: the new image copies it before a change, and the
+# image that comes back puts that copy in place (src/store/migration-copy.ts).
 set -euo pipefail
 
 runtime="${LC_CONTAINER_RUNTIME:-docker}"
@@ -79,7 +84,7 @@ no_link() {
 
 no_link "$spool"
 [ -d "$spool" ] || refuse "the spool $spool is missing"
-for name in request.json install.json status.jsonl; do no_link "$spool/$name"; done
+for name in request.json install.json status.jsonl store-refused.json; do no_link "$spool/$name"; done
 [ -L "$state_dir" ] && refuse "$state_dir is a symlink"
 mkdir -p "$state_dir"
 chmod 700 "$state_dir"
@@ -130,8 +135,9 @@ save_state() {
   local tmp
   tmp=$(mktemp "$state_dir/state.XXXXXX")
   jq -nc --argjson r "$1" --arg p "$2" --arg image "${3:-}" --argjson t "${4:-0}" \
-    --arg prev "${5:-}" \
-    '{requestId: $r, phase: $p, image: $image, startedAt: $t, previous: $prev}' > "$tmp"
+    --arg prev "${5:-}" --argjson w "${6:-0}" \
+    '{requestId: $r, phase: $p, image: $image, startedAt: $t, previous: $prev, watched: $w}' \
+    > "$tmp"
   mv "$tmp" "$state_dir/state.json"
 }
 
@@ -221,34 +227,54 @@ install() {
     return
   fi
   status "$rid" Installing
+  # What an earlier try said does not count for this one.
+  rm -f "$spool/store-refused.json"
   save_state "$rid" installing "$image" "$(now)" "$previous"
   write_image "$image"
   status "$rid" InstallRebooting # L01.FR.15, .32 (a): the new image reports Installed
   "$systemctl" restart "$service"
 }
 
-# The new container must be healthy and run the new image within the window, else rollback (U3).
+# Why the new image cannot use the store, or empty.
+refused() {
+  no_link "$spool/store-refused.json"
+  [ -f "$spool/store-refused.json" ] || { echo ""; return; }
+  jq -r '.why | select(. == "schema" or . == "copy")' "$spool/store-refused.json" 2>/dev/null || echo ""
+}
+
+# Watches the new image: kept as soon as it is healthy, else rolled back (U3). The health comes
+# before the time, so an image that works is never taken back for being late.
 watch_install() {
-  local rid="$1" started deadline image previous running
+  local rid="$1" started image previous running watched why reason=RolledBack
   started=$(state_field startedAt)
   previous=$(state_field previous)
   image=$(state_field image)
-  [[ "$started" =~ ^[0-9]+$ ]] || started=$(now)
-  deadline=$((started + window))
-  while [ "$(now)" -lt "$deadline" ]; do
+  # Seconds watched so far, by this run and those before it. A state of an older script has none.
+  watched=$(state_field watched)
+  [[ "$started" =~ ^[0-9]+$ ]] || started=0
+  [[ "$watched" =~ ^[0-9]+$ ]] || watched=0
+  while :; do
     running=$("$runtime" inspect --format '{{.Config.Image}}' "$container" 2>/dev/null || echo "")
     if valid_ref "$image" && [ "$running" = "$image" ] && health "$container" >/dev/null; then
       status "$rid" Installed
       save_state "$rid" done "$image" "$started" "$previous"
       return
     fi
+    why=$(refused)
+    if [ -n "$why" ]; then
+      [ "$why" = copy ] && reason=StoreCopy
+      break
+    fi
+    [ "$watched" -lt "$window" ] || break
     sleep "$poll"
+    watched=$((watched + poll))
+    save_state "$rid" installing "$image" "$started" "$previous" "$watched"
   done
   if valid_ref "$previous"; then
     write_image "$previous"
     "$systemctl" restart "$service" || true
   fi
-  status "$rid" InstallVerificationFailed RolledBack
+  status "$rid" InstallVerificationFailed "$reason"
   save_state "$rid" done
 }
 

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 /**
@@ -13,9 +13,6 @@ export type ControllerMode = (typeof CONTROLLER_MODES)[number];
 
 /** Store key of the mode the operator chose (the only writer is `ModeStore.store`). */
 export const MODE_KEY = 'lc:mode';
-
-/** Store keys whose presence shows the store belonged to an EVtivity mode controller (D6). */
-const EVTIVITY_DATA_KEYS = ['lc:memberList', 'lc:zoneConfig'] as const;
 
 /** Where the mode persists: the device model's internal values (the encrypted store). */
 export interface ModeStore {
@@ -49,24 +46,33 @@ export class ModeState {
   /**
    * Decides the mode of this run:
    * - the bootstrap `mode`, when present, fixes it;
+   * - a new `setup` of the bootstrap file decides it once (`decided`), over the stored one;
    * - else the stored mode;
-   * - else (the first start of this version) an existing EVtivity install is stamped EVtivity
-   *   mode (owner decision D6): its store holds an EVtivity member list or zone configuration, or
-   *   its bootstrap file carries the own connection's credentials (`security`), which only
-   *   EVtivity mode uses. Any other start is Universal mode.
+   * - else (the first start of this version) a bootstrap file with the own connection's
+   *   credentials (`security`) is an EVtivity install (owner decision D6): only EVtivity mode uses
+   *   them, and every version from before the modes needed them. Any other start is Universal mode.
+   *   What the store holds says nothing: both modes keep a member list.
    * The stamp is stored, so later data never flips the mode.
    */
   static async load(
     store: ModeStore,
     bootstrapMode: ControllerMode | undefined,
     bootstrapHasOwnCredentials = false,
+    decided?: ControllerMode,
   ): Promise<ModeState> {
-    if (bootstrapMode !== undefined) return new ModeState(bootstrapMode, 'bootstrap', store);
+    if (bootstrapMode !== undefined) {
+      // Remembered: a file that later leaves the mode out changes nothing.
+      if (store.internal(MODE_KEY) !== bootstrapMode)
+        await store.setInternal({ [MODE_KEY]: bootstrapMode });
+      return new ModeState(bootstrapMode, 'bootstrap', store);
+    }
+    if (decided !== undefined) {
+      await store.setInternal({ [MODE_KEY]: decided });
+      return new ModeState(decided, 'stored', store);
+    }
     const stored = store.internal(MODE_KEY);
     if (isMode(stored)) return new ModeState(stored, 'stored', store);
-    const upgraded =
-      bootstrapHasOwnCredentials ||
-      EVTIVITY_DATA_KEYS.some((key) => store.internal(key) !== undefined);
+    const upgraded = bootstrapHasOwnCredentials;
     const mode: ControllerMode = upgraded ? 'evtivity' : 'universal';
     await store.setInternal({ [MODE_KEY]: mode });
     return new ModeState(mode, upgraded ? 'upgrade' : 'default', store);
@@ -94,10 +100,11 @@ export class ModeState {
 
   /**
    * Stores the mode the next start runs in (a switch, section 4.4). Refused when the bootstrap
-   * file fixes the mode. The caller restarts the controller once no member charges.
+   * file fixes the mode. The caller restarts the controller once no member charges. `also`: what
+   * the mode needs, stored in the same commit.
    */
-  async storeNext(mode: ControllerMode): Promise<void> {
+  async storeNext(mode: ControllerMode, also: Record<`lc:${string}`, string> = {}): Promise<void> {
     if (this.fixedByBootstrap()) throw new Error('the bootstrap file fixes the mode');
-    await this.#store.setInternal({ [MODE_KEY]: mode });
+    await this.#store.setInternal({ ...also, [MODE_KEY]: mode });
   }
 }

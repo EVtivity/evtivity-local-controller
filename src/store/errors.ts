@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 /** Base class of store errors; `name` survives the trip from the worker thread. */
@@ -43,10 +43,21 @@ export class StoreSchemaError extends StoreError {
   }
 }
 
+/** The store could not be copied before a change of its format, so it was not changed. */
+export class StoreCopyError extends StoreError {
+  constructor(reason: string) {
+    super(
+      `the store was not copied, so this version did not change it (is the disk full?): ${reason}`,
+      'StoreCopyError',
+    );
+  }
+}
+
 const NAMED: Record<string, (message: string) => StoreError> = {
   StaleWriterError: (m) => Object.assign(new StaleWriterError('', 0, 0), { message: m }),
   StoreLockedError: (m) => Object.assign(new StoreLockedError(''), { message: m }),
   StoreKeyError: (m) => Object.assign(new StoreKeyError(''), { message: m }),
+  StoreCopyError: (m) => Object.assign(new StoreCopyError(''), { message: m }),
   StoreSchemaError: (m) => Object.assign(new StoreSchemaError(0, 0), { message: m }),
 };
 

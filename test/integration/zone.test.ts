@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Local power sharing (plan Phase 5, safety spec 10.6): a whole controller in-process between a
@@ -70,7 +70,7 @@ function member(n: number): Record<string, unknown> {
     circuitId: 'c1',
     maxPowerKw: 22,
     loadPriority: 1,
-    minPowerKw: 0,
+    configuredMinPowerKw: 0,
     rateUnit: 'A',
     supportedRateUnits: ['A', 'W'],
     profileId: 100,
@@ -102,7 +102,7 @@ const NODE = {
 };
 
 const ZONE = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   hash: HASH,
   strategy: 'equal_share',
   root: {
@@ -233,7 +233,7 @@ function zoneStatuses(): Record<string, unknown>[] {
 }
 
 describe('local power sharing through a controller (plan 13, safety spec 10.6)', () => {
-  it('shares the CSMS budget between the members and reports the zone bounded', async () => {
+  it('shares the CSMS budget between the members and reports the zone', async () => {
     await startZone();
     expect(
       await csmsCall('DataTransfer', {
@@ -285,11 +285,11 @@ describe('local power sharing through a controller (plan 13, safety spec 10.6)',
     // I11: the two together stay within the 20 A budget.
     expect((limits1.at(-1) ?? 0) + (limits2.at(-1) ?? 0)).toBeLessThanOrEqual(20 + 1e-6);
     await waitFor(
-      () => zoneStatuses().some((s) => s['bounded'] === true),
-      'a bounded zone status',
+      () => zoneStatuses().some((s) => s['counted'] !== null),
+      'a zone status that counts both',
       30_000,
     );
-    expect(zoneStatuses().at(-1)).toMatchObject({ schemaVersion: 1, configHash: HASH });
+    expect(zoneStatuses().at(-1)).toMatchObject({ schemaVersion: 2, configHash: HASH });
     one.socket.close();
     two.socket.close();
   }, 60_000);

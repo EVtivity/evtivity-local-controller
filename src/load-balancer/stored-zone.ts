@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { parseZoneConfig, type ZoneConfig } from '../zone/config.js';
@@ -19,6 +19,9 @@ import { LAYOUT_REMOVED } from '../zone/effective.js';
 export type StoredZone =
   { kind: 'none' } | { kind: 'valid'; zone: ZoneConfig } | { kind: 'unreadable'; reason: string };
 
+/** Why a removed layout reads as unreadable. */
+export const REASON_REMOVED = 'the layout was removed';
+
 /** Reads the stored zone configuration into the state model; never throws. */
 export function readStoredZone(read: () => string | undefined): StoredZone {
   let raw: string | undefined;
@@ -32,7 +35,7 @@ export function readStoredZone(read: () => string | undefined): StoredZone {
   }
   // An empty value is a layout the operator removed and replaced by open admission (review L3).
   if (raw === undefined || raw === '') return { kind: 'none' };
-  if (raw === LAYOUT_REMOVED) return { kind: 'unreadable', reason: 'the layout was removed' };
+  if (raw === LAYOUT_REMOVED) return { kind: 'unreadable', reason: REASON_REMOVED };
   let json: unknown;
   try {
     json = JSON.parse(raw);

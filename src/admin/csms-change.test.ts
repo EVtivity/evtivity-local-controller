@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { randomBytes } from 'node:crypto';
@@ -11,7 +11,13 @@ import type { ControllerMode } from '../mode/index.js';
 import { openStore, type Store } from '../store/index.js';
 import { CONTEXT, memoryLogger } from '../testing/fakes.js';
 import { CSMS_STATION_CAPS_KEY, CSMS_TX_PROFILES_KEY } from '../zone/csms-tx-profiles.js';
-import { forgetOldCsms } from './csms-change.js';
+import {
+  CSMS_CHANGED_KEY,
+  CSMS_COMPARE,
+  CSMS_IS_ANOTHER,
+  DATA_CSMS_KEY,
+  forgetOldCsms,
+} from './csms-change.js';
 
 const OLD = 'wss://old.example.com/ocpp';
 const NEW = 'wss://new.example.com/ocpp';
@@ -122,5 +128,35 @@ describe('forgetOldCsms', () => {
     await fill();
     await start('evtivity', NEW);
     expect(await state()).toEqual(UNTOUCHED);
+  });
+
+  it('after a new setup, another address is another CSMS in EVtivity mode too, once', async () => {
+    await start('evtivity', OLD);
+    await fill();
+    await store.setConfig({ [CSMS_CHANGED_KEY]: CSMS_COMPARE });
+    await start('evtivity', OLD);
+    expect(await state()).toEqual(UNTOUCHED);
+    await store.setConfig({ [CSMS_CHANGED_KEY]: CSMS_COMPARE });
+    await start('evtivity', NEW);
+    expect(await state()).toEqual(FORGOTTEN);
+    expect(await store.getConfig(CSMS_CHANGED_KEY)).toBe('');
+  });
+
+  it('a stop in the middle repeats the cleanup at the next start', async () => {
+    for (const mark of [CSMS_COMPARE, CSMS_IS_ANOTHER]) {
+      await start('evtivity', OLD);
+      await fill();
+      // The commit of the setup, then a power cut: this start never came to the cleanup.
+      await store.setConfig({ [CSMS_CHANGED_KEY]: mark });
+      const { clearAuthCache } = store;
+      store.clearAuthCache = () => Promise.reject(new Error('power cut'));
+      await expect(start('evtivity', NEW)).rejects.toThrow('power cut');
+      store.clearAuthCache = clearAuthCache;
+      await start('evtivity', NEW);
+      expect(await state(), mark).toEqual(FORGOTTEN);
+      await store.setConfig({ [DATA_CSMS_KEY]: '' });
+      await store.deleteHeld([{ stationId: 'CS01', seq: 1 }]);
+      await store.deleteHeld([{ stationId: 'CS01', seq: 2 }]);
+    }
   });
 });

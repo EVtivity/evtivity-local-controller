@@ -17,11 +17,12 @@ npm run lint          # ESLint (typescript-eslint on the TypeScript 6 API)
 npm run format:check  # Prettier
 npm test              # Vitest unit tests, source guards and the requirement list check
 npm run test:integration -- test/integration/<file>.test.ts  # one integration file at a time
-npx tsx test/mutation/<offline|zone|firmware|universal|conformance-fixes>.ts  # mutation checks of the safety tests
+npx tsx test/mutation/<offline|zone|firmware|native|universal|conformance-fixes>.ts  # mutation checks of the safety tests
 MUTATION_MODE=universal npx tsx test/mutation/zone.ts  # only the mode-specific mutations, against that mode's tests
 npm run test:load     # store load test, run in the image: docker build --target loadtest
 npm run test:scripts  # shell tests of scripts/ and docker/updater/
 npm run check:node-image  # base image rule
+packaging/linux/smoke.sh  # the Linux packages in systemd containers (needs Docker)
 ```
 
 `test/integration/csms.test.ts` runs against a real CSMS checkout and needs `CSMS_DIR`; the other integration files use the CSMS stub in `src/testing/`.
@@ -32,7 +33,7 @@ npm run check:node-image  # base image rule
 - TypeScript 7 compiles and type checks. It ships no compiler API, so `typescript` in `package.json` is an npm alias of `@typescript/typescript6` for typescript-eslint, and `@typescript/native` is the alias of `typescript@7` that provides `tsc`.
 - `tsconfig.json`: ES2024, NodeNext, `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noImplicitReturns`, `verbatimModuleSyntax`, `skipLibCheck` false. `test/tsconfig.json` covers `test/`.
 - Every `.ts` and `.js` file starts with the BSL 1.1 header (`eslint --fix` adds it):
-  `// Copyright (c) 2026 EVtivity. All rights reserved.` and `// SPDX-License-Identifier: BUSL-1.1`.
+  `// Copyright (c) 2026-2027 EVtivity. All rights reserved.` and `// SPDX-License-Identifier: BUSL-1.1`.
 - Prettier: single quotes, trailing commas, 100 columns, 2 spaces.
 - Shared code comes from the CSMS as `@evtivity/ocpp-protocol` and `@evtivity/load-rules`, bundled in `vendor/` as tarballs built from a CSMS release and pinned with `file:vendor/...`. Installs and image builds need no token. The maintainers refresh them for each release; never edit `vendor/` by hand, and never copy CSMS code into this repository.
 
@@ -41,6 +42,7 @@ npm run check:node-image  # base image rule
 - `src/main.ts`: bootstrap file, startup line, wiring. `src/controller.ts` builds the controller.
 - `src/<module>/`: `station-server`, `csms-link`, `bridge`, `credentials-cache`, `offline-queue`, `auth`, `load-balancer`, `device-model`, `own-handlers`, `store`, plus `ocpp16/`, `zone/` (power sharing), `firmware/` (updates, resets, published files) `lib/` (clock, ids, logger, bootstrap, keys), `mode/` (Universal and EVtivity mode) and `admin/` (the admin page; every UI element is a component of `admin/ui.ts`, and no other admin file holds an HTML tag). The member command guard is `zone/member-guard.ts`; the third-party CSMS test double is `src/testing/third-party-csms.ts`. Tests sit beside the code (`*.test.ts`). A module stub throws `NotImplementedError`.
 - `test/`: integration, load, property and mutation tests, fixtures, source guards and the requirement list check (`test/README.md`).
+- `src/native/`: installs without a container: the launcher that starts the active release, the updater, the setup command. `packaging/` builds the payloads and the Linux, Windows and macOS installers from it.
 - `docker/`: `Dockerfile` (base pinned by digest), `compose.dev.yml`, `updater/` (the host update helper and its systemd units).
 - `scripts/`: release version, changelog, base image, commit message and smoke scripts, with their tests.
 

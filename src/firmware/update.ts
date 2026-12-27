@@ -1,9 +1,10 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { UpdateFirmwareRequest } from '@evtivity/ocpp-protocol';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
+import { escapeRegExp } from './native-location.js';
 import type { SpoolStatus, UpdateSpool } from './spool.js';
 
 /**
@@ -36,6 +37,7 @@ export const INSTALL_DEADLINE_MS = 30 * 60_000;
 /** Statuses that end an update (nothing follows them). */
 const FINAL = new Set([
   'Installed',
+  'InvalidSignature',
   'InstallVerificationFailed',
   'InstallationFailed',
   'DownloadFailed',
@@ -67,7 +69,8 @@ interface UpdateRecord {
 export interface FirmwareUpdateOptions {
   /** The spool; null when the bootstrap names no updater, which refuses every update. */
   spool: UpdateSpool | null;
-  imageRepository: string;
+  /** The locations this install takes: `imageLocationPattern` or `nativeLocationPattern`. */
+  locationPattern: RegExp;
   store: {
     internal(key: string): string | undefined;
     setInternal(entries: Record<string, string>): Promise<void>;
@@ -88,8 +91,9 @@ export type UpdateAnswer = {
   statusInfo?: { reasonCode: string; additionalInfo?: string };
 };
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** A digest of the pinned image repository (F5, U1). */
+export function imageLocationPattern(repository: string): RegExp {
+  return new RegExp(`^${escapeRegExp(repository)}@sha256:[0-9a-f]{64}$`);
 }
 
 /**
@@ -105,11 +109,13 @@ export class FirmwareUpdate {
   /** Steps that failed in a row. */
   #failures = 0;
   #closed = false;
-  readonly #locationPattern: RegExp;
+  /** When this run began: a host that was off gives its updater the whole time again. */
+  #startedAt = -Infinity;
+  /** The id of the last request taken in this run. */
+  #newest: number | undefined;
 
   constructor(o: FirmwareUpdateOptions) {
     this.#o = o;
-    this.#locationPattern = new RegExp(`^${escapeRegExp(o.imageRepository)}@sha256:[0-9a-f]{64}$`);
   }
 
   #record(): UpdateRecord | null {
@@ -127,8 +133,20 @@ export class FirmwareUpdate {
     await this.#o.store.setInternal({ [RECORD_KEY]: JSON.stringify(record) });
   }
 
+  /**
+   * Saves a step of the running check. False when a newer request replaced the record while the step
+   * waited (for the CSMS to answer a status): the old one must not come back over it.
+   */
+  async #keep(record: UpdateRecord): Promise<boolean> {
+    // Not the stored record: a newer one may still be on its way to the store.
+    if (this.#newest !== undefined && this.#newest !== record.requestId) return false;
+    await this.#save(record);
+    return true;
+  }
+
   /** Resumes a stored update after a start (the new image after an install, or a restart). */
   start(): void {
+    this.#startedAt = this.#o.now();
     const record = this.#record();
     if (record !== null && record.phase !== 'done') this.#schedule(0);
   }
@@ -148,7 +166,7 @@ export class FirmwareUpdate {
     const { firmware } = req;
     if (this.#o.spool === null)
       return { status: 'Rejected', statusInfo: { reasonCode: 'NoUpdater' } };
-    if (!this.#locationPattern.test(firmware.location)) {
+    if (!this.#o.locationPattern.test(firmware.location)) {
       return { status: 'Rejected', statusInfo: { reasonCode: 'Location' } };
     }
     const now = this.#o.now();
@@ -194,8 +212,16 @@ export class FirmwareUpdate {
       forwarded: 0,
       waitingSent: null,
     };
-    // Stored before the answer, so an Accepted update survives a restart (P4).
-    await this.#save(record);
+    const newestBefore = this.#newest;
+    this.#newest = record.requestId;
+    try {
+      // Stored before the answer, so an Accepted update survives a restart (P4).
+      await this.#save(record);
+    } catch (err) {
+      // The old update is still the stored one: its steps are saved again.
+      this.#newest = newestBefore;
+      throw err;
+    }
     this.#o.logger.info(
       { requestId: record.requestId, location: record.location, force: record.force, status },
       'firmware update accepted',
@@ -235,7 +261,7 @@ export class FirmwareUpdate {
     return (
       record.phase === 'install' &&
       record.installStartedAt !== undefined &&
-      now - record.installStartedAt > INSTALL_DEADLINE_MS
+      now - Math.max(record.installStartedAt, this.#startedAt) > INSTALL_DEADLINE_MS
     );
   }
 
@@ -291,7 +317,7 @@ export class FirmwareUpdate {
       if (now < record.retrieveAt) {
         if (record.waitingSent !== 'DownloadScheduled') {
           if (await this.#send(record.requestId, 'DownloadScheduled')) {
-            await this.#save({ ...record, waitingSent: 'DownloadScheduled' });
+            if (!(await this.#keep({ ...record, waitingSent: 'DownloadScheduled' }))) return;
           }
         }
         return;
@@ -302,7 +328,7 @@ export class FirmwareUpdate {
         ...(record.retries === undefined ? {} : { retries: record.retries }),
         ...(record.retryInterval === undefined ? {} : { retryInterval: record.retryInterval }),
       });
-      await this.#save({ ...record, phase: 'requested', waitingSent: null });
+      if (!(await this.#keep({ ...record, phase: 'requested', waitingSent: null }))) return;
       return;
     }
 
@@ -312,7 +338,7 @@ export class FirmwareUpdate {
     if (next.phase === 'install' && next.installStartedAt === undefined) {
       // A record from before the deadline existed: the deadline counts from now.
       next = { ...next, installStartedAt: now };
-      await this.#save(next);
+      if (!(await this.#keep(next))) return;
     }
     if (statuses.length < next.forwarded) {
       // The updater started its status file again (a host reboot mid-run): a new sequence, which
@@ -332,7 +358,7 @@ export class FirmwareUpdate {
         next = { ...next, phase: 'verified' };
       }
       if (FINAL.has(entry.status)) next = { ...next, phase: 'done' };
-      await this.#save(next);
+      if (!(await this.#keep(next))) return;
     }
     if (this.#installOverdue(next, now)) {
       // L7: no final status within the deadline; the update ends as failed and new ones are taken.
@@ -341,7 +367,7 @@ export class FirmwareUpdate {
           { requestId: next.requestId },
           'no final status from the updater within the install deadline; InstallationFailed',
         );
-        await this.#save({ ...next, phase: 'done' });
+        if (!(await this.#keep({ ...next, phase: 'done' }))) return;
       }
       return;
     }
@@ -353,13 +379,13 @@ export class FirmwareUpdate {
     if (timeLeft || charging.length > 0) {
       if (next.waitingSent !== 'InstallScheduled') {
         if (await this.#send(next.requestId, 'InstallScheduled')) {
-          await this.#save({ ...next, waitingSent: 'InstallScheduled' });
+          if (!(await this.#keep({ ...next, waitingSent: 'InstallScheduled' }))) return;
         }
       }
       return;
     }
     // Recorded before the permission is written: a restart never writes it twice.
-    await this.#save({ ...next, phase: 'install', installStartedAt: now });
+    if (!(await this.#keep({ ...next, phase: 'install', installStartedAt: now }))) return;
     await spool.writeInstall(next.requestId);
     this.#o.logger.info(
       { requestId: next.requestId, force: next.force },

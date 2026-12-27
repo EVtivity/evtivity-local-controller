@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { request } from 'node:https';
@@ -14,8 +14,14 @@ export class AdminClient {
   readonly #port: number;
   readonly #ca: string;
   cookie: string | undefined;
+  /** Accepts any certificate, as a person does who clicks through the warning. */
+  insecure = false;
 
-  constructor(port: number, ca: string) {
+  readonly #servername: string | undefined;
+
+  /** `servername`: the name the certificate carries when it does not name 127.0.0.1. */
+  constructor(port: number, ca: string, servername?: string) {
+    this.#servername = servername;
     this.#port = port;
     this.#ca = ca;
   }
@@ -39,6 +45,8 @@ export class AdminClient {
           path,
           method,
           ca: this.#ca,
+          rejectUnauthorized: !this.insecure,
+          ...(this.#servername === undefined ? {} : { servername: this.#servername }),
           headers: {
             ...(method === 'POST' ? { origin: this.origin } : {}),
             ...(body === undefined ? {} : { 'content-type': 'application/x-www-form-urlencoded' }),

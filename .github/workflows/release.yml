@@ -6,7 +6,7 @@
 # Builds each platform natively on its own runner (arm64 on an arm64 runner, no QEMU), as the
 # CSMS release workflow does, joins both digests into one multi-arch index under the numbered tag
 # and its floating aliases, and creates the GitHub release with the notes and the SPDX SBOM. No
-# stored secrets (F29). The conformance suite is not part of a release: conformance.yml runs it on
+# stored secrets (F29) but the keys of the packages, in the environment release-signing. The conformance suite is not part of a release: conformance.yml runs it on
 # request. Images are not signed (LCD-74): the controller and its
 # updater accept only the pinned repository by digest.
 #
@@ -203,9 +203,77 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for $IMAGE:$VERSION"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+  # The Linux packages (packaging/). Off until the signing keys exist: vars.NATIVE_PACKAGES.
+  packages-smoke:
+    name: Packages ${{ matrix.arch }}
+    needs: [prepare, test]
+    if: vars.NATIVE_PACKAGES == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: packaging/linux/smoke.sh
+
+  packages:
+    name: Sign the packages
+    needs: [prepare, packages-smoke]
+    if: vars.NATIVE_PACKAGES == 'true'
+    runs-on: ubuntu-latest
+    # Holds the signing keys; a maintainer approves each run.
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+      - run: packaging/linux/install-nfpm.sh
+      - run: node packaging/build-payload.mjs linux-x64 linux-arm64
+      # Each key is known only to the step that signs with it.
+      - name: Sign the release list
+        env:
+          RELEASE_MANIFEST_KEY: ${{ secrets.RELEASE_MANIFEST_KEY }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          mv packaging/out/*.tar.gz "$RUNNER_TEMP/release/"
+          node packaging/sign-release.mjs manifest "$RUNNER_TEMP/release"
+      - name: Build and sign the packages and checksums
+        env:
+          GPG_SECRET: ${{ secrets.RELEASE_GPG_KEY }}
+          NFPM_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg" LC_GPG_KEY_FILE="$RUNNER_TEMP/release.key"
+          mkdir -m 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME" "$LC_GPG_KEY_FILE"' EXIT
+          (umask 077 && printf '%s\n' "$GPG_SECRET" > "$LC_GPG_KEY_FILE")
+          gpg --batch --quiet --import "$LC_GPG_KEY_FILE"
+          RELEASE_GPG_KEY=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')
+          export RELEASE_GPG_KEY
+          packaging/linux/build.sh x64 arm64
+          mv packaging/out/*.deb packaging/out/*.rpm "$RUNNER_TEMP/release/"
+          node packaging/sign-release.mjs checksums "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          retention-days: 1
+
   github-release:
     name: GitHub release
-    needs: [prepare, publish]
+    needs: [prepare, publish, packages]
+    # Without the signing keys the packages are skipped; a failed one stops the release.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -214,6 +282,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.packages.result == 'success'
+        with:
+          name: packages
+          path: packages
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -230,7 +303,9 @@ jobs:
           # shellcheck disable=SC2016 # the backticks are Markdown, not a command
           printf '\nImage: `%s@%s`\n' "$IMAGE" "$DIGEST" >> notes.md
           docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM }}' > sbom.spdx.json
+          files=(sbom.spdx.json)
+          [ ! -d packages ] || files+=(packages/*)
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${flags[@]}" \
-            sbom.spdx.json
+            "${files[@]}"

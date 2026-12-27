@@ -1,12 +1,30 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { BOOTSTRAP_ENV, loadBootstrap, type Bootstrap } from './lib/bootstrap.js';
+import {
+  EXIT_STORE_SCHEMA,
+  PACKAGE_VERSION_ENV,
+  SHUTDOWN_MESSAGE,
+} from './lib/launcher-protocol.js';
 import { createLogger, type Logger } from './lib/logger.js';
 import { satisfiesNodeRange } from './lib/node-version.js';
 import { loadKeys } from './lib/keys.js';
 import { startController, type Controller } from './controller.js';
+import { writeImageRefused } from './native/state-files.js';
+import { StoreSnapshot } from './native/store-snapshot.js';
+import { StoreCopyError, StoreSchemaError } from './store/errors.js';
+import { dropMigrationCopies } from './store/migration-copy.js';
+import { SCHEMA_VERSION } from './store/schema.js';
+
+/**
+ * How long a container keeps the store of before a change of the format. Longer than any host updater
+ * waits before it goes back (10 minutes), and short, so a downgrade weeks later never brings an old
+ * store back.
+ */
+export const KEEP_MIGRATION_COPY_MS = 30 * 60_000;
 
 export interface RunOptions {
   bootstrapPath: string | undefined;
@@ -72,29 +90,73 @@ export async function main(
     process.once('SIGINT', () => {
       stop('SIGINT');
     });
+    // A native install: the launcher is the parent. A closed channel means it is gone, and its
+    // service starts a new one, which needs the ports.
+    if (process.send !== undefined) {
+      process.on('message', (message) => {
+        if ((message as { type?: unknown } | null)?.type === SHUTDOWN_MESSAGE.type)
+          stop('launcher');
+      });
+      process.once('disconnect', () => {
+        stop('launcher gone');
+      });
+      // Listening must not keep the process alive once the controller has stopped.
+      process.channel?.unref();
+    }
   },
+  keepCopyMs = KEEP_MIGRATION_COPY_MS,
 ): Promise<number> {
   let controller: Controller;
   let resolveStop: (reason: StopReason) => void = () => undefined;
   const stopped = new Promise<StopReason>((resolve) => {
     resolveStop = resolve;
   });
+  let refused: ((why: 'schema' | 'copy') => Promise<void>) | undefined;
   try {
     const bootstrap = await run({ bootstrapPath: env[BOOTSTRAP_ENV], logger });
     const keys = await loadKeys(bootstrap);
-    controller = await startController({
-      bootstrap,
-      keys,
-      version: packageVersion(),
-      logger,
-      resetAdmin: env['LC_ADMIN_RESET'],
-      onStop: (reason) => {
-        resolveStop({ reason, code: reason === 'store failed' ? 1 : 0 });
-      },
+    const { storeFile, updates } = bootstrap;
+    // A container: what the launcher does for a package install.
+    const container = updates?.kind !== 'native';
+    const snapshot = new StoreSnapshot(dirname(storeFile), storeFile);
+    if (container) {
+      await snapshot.resume();
+      if (updates !== undefined) refused = (why) => writeImageRefused(updates.spoolDir, why);
+    }
+    const start = (): Promise<Controller> =>
+      startController({
+        bootstrap,
+        keys,
+        version: packageVersion(),
+        packageVersion: env[PACKAGE_VERSION_ENV],
+        logger,
+        resetAdmin: env['LC_ADMIN_RESET'],
+        onStop: (reason) => {
+          resolveStop({ reason, code: reason === 'store failed' ? 1 : 0 });
+        },
+      });
+    controller = await start().catch(async (err: unknown) => {
+      if (!container || !(err instanceof StoreSchemaError)) throw err;
+      if (!(await snapshot.restoreMigrationCopy(SCHEMA_VERSION))) throw err;
+      logger.warn('the store of before the update is back');
+      return start();
     });
+    if (container) {
+      setTimeout(() => {
+        dropMigrationCopies(dirname(storeFile));
+      }, keepCopyMs).unref();
+    }
   } catch (err) {
     logger.fatal({ err }, 'local controller failed to start');
-    return 1;
+    const why =
+      err instanceof StoreSchemaError ? 'schema' : err instanceof StoreCopyError ? 'copy' : null;
+    if (why !== null) {
+      // The host updater then goes back at once instead of waiting.
+      await refused?.(why).catch((e: unknown) => {
+        logger.error({ err: e }, 'the host updater was not told');
+      });
+    }
+    return err instanceof StoreSchemaError ? EXIT_STORE_SCHEMA : 1;
   }
   onSignal((reason) => {
     resolveStop({ reason, code: 0 });

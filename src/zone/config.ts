@@ -1,15 +1,14 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { z } from 'zod';
+import { ZONE_SCHEMA_VERSION } from '@evtivity/load-rules/load-management-zone';
 import type { HierarchyNode, StationPowerInfo } from '@evtivity/load-rules/load-management-model';
 
 /** DataTransfer messageId of the zone configuration on the own connection (plan 7.6). */
 export const ZONE_CONFIG_MESSAGE_ID = 'ZoneConfig';
 /** DataTransfer messageId of the zone status the LC reports (plan 7.6). */
 export const ZONE_STATUS_MESSAGE_ID = 'ZoneStatus';
-/** Zone configuration schema versions this build reads (`ZoneConfigSchemaVersions`). */
-export const ZONE_CONFIG_SCHEMA_VERSIONS = [1] as const;
 /** Most members one zone holds (plan F13). */
 export const MAX_ZONE_STATIONS = 200;
 
@@ -30,7 +29,6 @@ const station = z
     circuitId: z.string().max(128).nullable(),
     maxPowerKw: kw,
     loadPriority: z.number().int().min(0).max(1000),
-    minPowerKw: kw,
     rateUnit: z.enum(['A', 'W']),
     profileId: z.number().int().min(1).max(2_147_483_647),
     limitMethod: z.literal('station_max'),
@@ -150,7 +148,7 @@ function depthOf(n: ConfigNode): number {
 }
 
 const zoneConfig = z.object({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.literal(ZONE_SCHEMA_VERSION),
   hash: z.string().regex(/^[0-9a-f]{64}$/),
   strategy: z.enum(['equal_share', 'priority_based']),
   root: node,
@@ -179,7 +177,7 @@ function circuitsOnly(n: ConfigNode): boolean {
 
 /**
  * Validates a ZoneConfig DataTransfer body (plan 7.6, safety spec 10.6). Null for anything that
- * is not a complete schema version 1 configuration: the LC keeps the last valid one (10.3).
+ * is not a complete configuration of the schema version: the LC keeps the last valid one (10.3).
  */
 export function parseZoneConfig(data: unknown): ZoneConfig | null {
   const parsed = zoneConfig.safeParse(data);

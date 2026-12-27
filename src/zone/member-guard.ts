@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { ActionRegistry, ActionRegistry16, ActionRegistry201 } from '@evtivity/ocpp-protocol';

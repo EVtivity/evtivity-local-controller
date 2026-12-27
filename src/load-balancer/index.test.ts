@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -12,6 +12,7 @@ import { REFUSAL_BACKOFF_FIRST_MS } from '@evtivity/load-rules/load-limit-state'
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger } from '../testing/fakes.js';
 import { ZoneState } from '../zone/state.js';
+import type { ZoneStatus } from '@evtivity/load-rules/load-management-zone';
 import { createLoadBalancer, type LoadBalancer } from './index.js';
 import { HOLD_FALLBACK_PROFILE_ID } from './zone-hold.js';
 
@@ -52,7 +53,7 @@ function station(n: number): Record<string, unknown> {
     circuitId: 'c1',
     maxPowerKw: 22,
     loadPriority: 1,
-    minPowerKw: 0,
+    configuredMinPowerKw: 0,
     rateUnit: 'A',
     supportedRateUnits: ['A', 'W'],
     profileId: 100,
@@ -84,7 +85,7 @@ function zoneConfig(hash = HASH): Record<string, unknown> {
     perPhaseCapacityKw: null,
   };
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     hash,
     strategy: 'equal_share',
     root: {
@@ -143,7 +144,7 @@ let lb: LoadBalancer;
 let active: boolean;
 let sent: { stationId: string; payload: Record<string, unknown> }[];
 let replyOf: (stationId: string) => Reply;
-let statuses: Record<string, unknown>[];
+let statuses: ZoneStatus[];
 let config: string | undefined;
 /** How the balancer reads the stored configuration; a test may make it throw. */
 let readConfig: () => string | undefined;
@@ -329,7 +330,7 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
       ['unreadable JSON', () => '{"schemaVersion":1,'],
       [
         'a stored body that fails the schema',
-        () => JSON.stringify({ ...zoneConfig(), schemaVersion: 2 }),
+        () => JSON.stringify({ ...zoneConfig(), schemaVersion: 1 }),
       ],
       ['a removed layout (Universal mode)', () => '"removed"'],
       [
@@ -353,9 +354,8 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
         expect(statuses.at(-1)).toMatchObject({
           configHash: null,
           budgetKw: 0,
-          // L3: a held zone is never bounded, even with every member at 0 kW.
-          bounded: false,
-          countedKw: 0,
+          // L3: a held zone counts nothing, even with every member at 0 kW.
+          counted: null,
         });
         expect(await lb.onBudget(budgetRequest(20))).toBe('Rejected');
         expect(log.lines().some((l) => String(l['msg']).includes('held at 0 kW'))).toBe(true);
@@ -397,7 +397,7 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
       await restartHeld(() => 'not json');
       await run();
       expect(held()).toEqual([['CS1', 0, 'W']]);
-      expect(statuses.at(-1)).toMatchObject({ bounded: false });
+      expect(statuses.at(-1)).toMatchObject({ counted: null });
       sent = [];
       state.connected('CS2');
       await run(1_000);
@@ -425,7 +425,7 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
         ['CS1', 0, 'A'],
         ['CS2', 0, 'A'],
       ]);
-      expect(statuses.at(-1)).toMatchObject({ countedKw: 0 });
+      expect(statuses.at(-1)?.members[0]).toMatchObject({ state: 'accepted', countedKw: 0 });
       sent = [];
       await run(LOAD_MANAGEMENT_REFRESH_MS);
       expect(held()).toEqual([
@@ -447,7 +447,7 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
         ['A', LOAD_MANAGEMENT_PROFILE_ID],
         ['A', HOLD_FALLBACK_PROFILE_ID],
       ]);
-      expect(statuses.at(-1)).toMatchObject({ countedKw: 0 });
+      expect(statuses.at(-1)?.members[0]).toMatchObject({ state: 'accepted', countedKw: 0 });
       sent = [];
       await run(LOAD_MANAGEMENT_REFRESH_MS);
       expect(sent.map((s) => unitAndId(s.payload))).toEqual([['A', HOLD_FALLBACK_PROFILE_ID]]);
@@ -676,7 +676,7 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
 
   it('refuses an invalid zone configuration and keeps the last valid one', async () => {
     expect(await lb.onZoneConfig(zoneConfig())).toBe('Accepted');
-    expect(await lb.onZoneConfig({ ...zoneConfig(), schemaVersion: 2 })).toBe('Rejected');
+    expect(await lb.onZoneConfig({ ...zoneConfig(), schemaVersion: 1 })).toBe('Rejected');
     const broken = zoneConfig('b'.repeat(64));
     (broken['root'] as Record<string, unknown>)['maxContinuousKw'] = -1;
     expect(await lb.onZoneConfig(broken)).toBe('Rejected');
@@ -1053,14 +1053,17 @@ describe('zone cycle (Task 5.2, safety spec 10.6)', () => {
     expect(sent.map((s) => s.stationId)).toEqual(['CS2']);
   });
 
-  it('I13: the zone status is bounded only when every member holds a limit within the budget', async () => {
+  it('I13: the zone status counts the members only when each holds a limit', async () => {
     await lb.onZoneConfig(zoneConfig());
     replyOf = (id) => (id === 'CS2' ? 'Rejected' : 'Accepted');
     await run();
-    expect(statuses.at(-1)).toMatchObject({ schemaVersion: 1, bounded: false, countedKw: null });
+    expect(statuses.at(-1)).toMatchObject({ schemaVersion: 2, counted: null });
     replyOf = () => 'Accepted';
     await run(30_000);
-    expect(statuses.at(-1)).toMatchObject({ bounded: true, countedKw: 0, configHash: HASH });
+    expect(statuses.at(-1)).toMatchObject({
+      configHash: HASH,
+      counted: { most: { kw: 0 }, least: { kw: 0 } },
+    });
   });
 
   it('F12: a 1.6 member in a cut-off reserve is in force only once its reserve limit is accepted', async () => {

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // The admin page in a real browser (headless Chromium): first-run setup and sign-in must pass the
@@ -125,11 +125,16 @@ describe('admin page in a real browser', () => {
       }
       await page.getByLabel('First-run code').fill(code);
       await page.getByLabel('Admin password').fill(PASSWORD);
+      await page.getByLabel('Repeat the password').fill(PASSWORD);
       const [setup] = await Promise.all([
         page.waitForResponse((r) => r.url() === `${origin}/setup`),
         page.getByRole('button', { name: 'Set Up' }).click(),
       ]);
       expect(setup.status()).toBe(303);
+      // This controller has its CSMS: no guided setup, and the person is signed in already.
+      await page.waitForURL(`${origin}/`);
+      expect(await page.content()).not.toContain('Finish the Setup');
+      await page.getByRole('button', { name: 'Sign Out' }).click();
       await page.waitForURL(`${origin}/sign-in`);
 
       await page.getByLabel('Password').fill(PASSWORD);
@@ -146,6 +151,7 @@ describe('admin page in a real browser', () => {
 
       expect(posted).toEqual([
         { path: '/setup', origin },
+        { path: '/sign-out', origin },
         { path: '/sign-in', origin },
       ]);
 
@@ -154,6 +160,25 @@ describe('admin page in a real browser', () => {
       await page.getByLabel('Layout JSON').fill(JSON.stringify(LAYOUT));
       await page.getByRole('button', { name: 'Import JSON' }).click();
       await expect.poll(() => page.locator('.banner.ok').count()).toBe(1);
+
+      // The minimum power is for DC charging only: hidden until the EVSEs name a DC one.
+      await page.goto(`${origin}/layout`);
+      const evses = page.locator('input[name="evses"]').first();
+      const minimum = page.locator('form', { has: evses }).locator('input[name="minPowerKw"]');
+      for (const [value, visible] of [
+        ['1:ac:32', false],
+        ['1:ac:32, 2:DC:200', true],
+        ['1:ac:32', false],
+      ] as const) {
+        await evses.evaluate((e, v) => {
+          (e as HTMLInputElement).value = v;
+          e.dispatchEvent(new Event('input'));
+        }, value);
+        expect(
+          await minimum.first().evaluate((e) => e.closest<HTMLElement>('.field')?.hidden),
+          value,
+        ).toBe(!visible);
+      }
 
       for (const [, path] of PAGES) {
         await page.goto(`${origin}${path}`);

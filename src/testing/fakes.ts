@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { Writable } from 'node:stream';
@@ -30,6 +30,9 @@ export const CONTEXT: DeviceModelContext = {
   vendorName: 'EVtivity',
   model: 'Local Controller',
   firmwareVersion: '0.0.0',
+  installKind: 'image',
+  platform: 'linux-x64',
+  releaseBaseUrl: undefined,
 };
 
 /** A logger that keeps its lines in memory. */

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { DEFAULT_TARIFF_LOAD_PRIORITY } from '@evtivity/load-rules/load-allocation';
@@ -9,6 +9,7 @@ import type {
   StationPowerInfo,
 } from '@evtivity/load-rules/load-management-model';
 import {
+  dcMinimumPowerKw,
   fixedPhaseLoad,
   nodeCapacityKw,
   ownFixedKw,
@@ -28,33 +29,10 @@ const UNRATED_A = 32;
  */
 export const READING_MAX_AGE_MS = 3 * READING_INTERVAL_MAX_S * 1000;
 
-/** The longest a new session waits for a CSMS budget that knows it (LCD-76, owner 2026-12-16). */
-export const SESSION_BUDGET_WAIT_MS = 30_000;
-
-/**
- * Whether a session still waits for its budget (LCD-76): the controller saw it start, the stored
- * budget was received no later than that (without a stored budget the root capacity bounds, I12,
- * and nothing waits), fewer than SESSION_BUDGET_WAIT_MS
- * passed, and the CSMS link is up (offline no budget can come, so the offline rules decide at
- * once). A waiting session stays out of the cycle's input: the rules allocate it nothing and
- * decide no pause for it, so its EVSE keeps the station limit it holds.
- */
-export function awaitsBudget(
-  session: ZoneSession,
-  budgetReceivedAtMs: number | null,
-  linkUp: boolean,
-  nowMs: number,
-): boolean {
-  const seen = session.startSeenAtMs;
-  if (!linkUp || seen === undefined) return false;
-  if (nowMs - seen >= SESSION_BUDGET_WAIT_MS) return false;
-  return budgetReceivedAtMs != null && budgetReceivedAtMs <= seen;
-}
-
 function liveStation(
   station: StationPowerInfo,
   state: ZoneState,
-  waiting: (session: ZoneSession) => boolean,
+  waiting: (session: ZoneSession, stationId: string) => boolean,
   nowMs: number,
 ): StationPowerInfo {
   const readings = state.readings(station.stationId);
@@ -63,7 +41,7 @@ function liveStation(
     return nowMs - since > READING_MAX_AGE_MS;
   });
   const evses = new Map((station.stationEvses ?? []).map((e) => [e.evseNumber, e]));
-  const live = state.sessions(station.stationId).filter((s) => !waiting(s));
+  const live = state.sessions(station.stationId).filter((s) => !waiting(s, station.stationId));
   const sessions: EvseSessionInfo[] = live.map((s) => {
     const evse = evses.get(s.evseNumber);
     const reading = readings.get(s.evseNumber);
@@ -94,6 +72,14 @@ function liveStation(
   }
   return {
     ...station,
+    // The configured minimum is for DC sessions only, so it follows the running ones.
+    minPowerKw: dcMinimumPowerKw(
+      station.configuredMinPowerKw ?? 0,
+      station.hasDcEvse === true,
+      state
+        .sessions(station.stationId)
+        .map((s) => ({ kind: evses.get(s.evseNumber)?.kind ?? 'ac' })),
+    ),
     currentDrawKw: stale ? Math.max(drawKw, stationMaximumKw(station)) : drawKw,
     phasePowerKw: null,
     isOnline: state.isOnline(station.stationId),
@@ -140,7 +126,7 @@ export function liveZoneTree(
   budgetKw: number,
   reserve: ReadonlySet<string>,
   nowMs: number,
-  waiting: (session: ZoneSession) => boolean,
+  waiting: (session: ZoneSession, stationId: string) => boolean,
 ): HierarchyNode[] {
   const live = (node: HierarchyNode): HierarchyNode => {
     const stations = withCutOffReserve(

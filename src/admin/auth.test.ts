@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -9,6 +9,8 @@ import { memoryLogger } from '../testing/fakes.js';
 import {
   ADMIN_ACCOUNT_KEY,
   AdminAuth,
+  CARRIED_SESSION_KEY,
+  CARRIED_SESSION_MS,
   FIRST_RUN_CODE_TTL_MS,
   FREE_FAILURES,
   GLOBAL_FAILURES,
@@ -234,5 +236,64 @@ describe('admin brute force limits (plan 5.4, Task 17)', () => {
     for (let i = 0; i < FREE_FAILURES; i++)
       expect(await a.confirm('wrong', '10.0.0.5')).toBe(false);
     expect(await a.confirm(PASSWORD, '10.0.0.5')).toBe(false);
+  });
+});
+
+describe('the session of the first-run code over the restart of the guided setup', () => {
+  async function carried(): Promise<{ a: AdminAuth; token: string }> {
+    const a = await ready();
+    const { token } = a.openFirstRun(true);
+    expect(a.session(token)?.firstRun).toBe(true);
+    await a.carryOver(token);
+    return { a, token };
+  }
+  async function restarted(): Promise<AdminAuth> {
+    const next = auth();
+    await next.resumeSession();
+    return next;
+  }
+
+  it('is there after one start and gone after the next, and types the password from then on', async () => {
+    const { a, token } = await carried();
+    expect(a.session(token)?.firstRun).toBeUndefined();
+    const session = (await restarted()).session(token);
+    expect(session?.account).toBe('admin');
+    expect(session?.firstRun).toBeUndefined();
+    expect((await restarted()).session(token)).toBeNull();
+  });
+
+  it('keeps only a hash, for ten minutes, and not after a clock that went back', async () => {
+    for (const [ms, there] of [
+      [CARRIED_SESSION_MS - 1, true],
+      [CARRIED_SESSION_MS, false],
+      [-1, false],
+    ] as const) {
+      values = new Map();
+      const { token } = await carried();
+      expect(values.get(CARRIED_SESSION_KEY)).not.toContain(token);
+      now += ms;
+      expect((await restarted()).session(token) !== null, String(ms)).toBe(there);
+      now -= ms;
+    }
+  });
+
+  it('is only for the first-run session, and ends with a reset, a sign-out or a new password', async () => {
+    const a = await ready();
+    const signedIn = await a.signIn('admin', PASSWORD, '1');
+    if (!signedIn.ok) throw new Error('not signed in');
+    await a.carryOver(signedIn.token);
+    expect(values.get(CARRIED_SESSION_KEY)).toBeUndefined();
+    const ends: ((x: AdminAuth, token: string) => Promise<unknown>)[] = [
+      (x) => x.reset(),
+      (x, token) => x.signOut(token),
+      (x) => x.changePassword(PASSWORD, `${PASSWORD}-2`, '1'),
+    ];
+    for (const end of ends) {
+      values = new Map();
+      const { a: before, token } = await carried();
+      await end(before, token);
+      expect((await restarted()).session(token)).toBeNull();
+      expect(values.get(CARRIED_SESSION_KEY)).toBe('');
+    }
   });
 });

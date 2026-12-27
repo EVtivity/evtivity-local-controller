@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type {
@@ -223,13 +223,15 @@ export function applyLayoutEdit(
       const original = text(f, 'originalId');
       const circuit = circuitsOf(layout).find((c) => c.id === f.get('circuitId'));
       if (circuit === undefined) throw new LayoutEditError('choose the circuit the station is on');
+      const evses = parseEvses(f.get('evses') ?? '');
       const station: LocalStation = {
         stationId,
         maxPowerKw: num(f, 'maxPowerKw'),
-        minPowerKw: num(f, 'minPowerKw', 0),
+        // For DC charging only: the load rules read no minimum for a station with AC alone.
+        minPowerKw: evses.some((e) => e.kind === 'dc') ? num(f, 'minPowerKw', 0) : 0,
         loadPriority: num(f, 'loadPriority', 5),
         rateUnit: f.get('rateUnit') === 'W' ? 'W' : 'A',
-        evses: parseEvses(f.get('evses') ?? ''),
+        evses,
       };
       if (original !== '') takeStation(layout, original);
       else if (circuitsOf(layout).some((c) => c.stations.some((s) => s.stationId === stationId))) {
@@ -307,7 +309,13 @@ const FIELD: Record<string, { label: string } & FieldOptions> = {
   stationId: { label: 'Station identity' },
   circuitId: { label: 'Circuit' },
   maxPowerKw: { label: 'Maximum power', unit: 'kW', type: 'number', min: 0 },
-  minPowerKw: { label: 'Minimum power', unit: 'kW', type: 'number', min: 0 },
+  minPowerKw: {
+    label: 'Minimum power',
+    unit: 'kW',
+    type: 'number',
+    min: 0,
+    hint: 'For DC charging only.',
+  },
   loadPriority: {
     label: 'Load priority',
     type: 'number',

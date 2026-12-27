@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.evtivity.lc</string>
+  <key>ServiceDescription</key><string>EVtivity Local Controller</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/evtivity-lc/bin/evtivity-lc</string>
+    <string>run</string>
+  </array>
+  <key>UserName</key><string>_evtivitylc</string>
+  <key>GroupName</key><string>_evtivitylc</string>
+  <key>WorkingDirectory</key><string>/Library/Application Support/EVtivity/Local Controller/data</string>
+  <key>RunAtLoad</key><true/>
+  <!-- Every end starts it again: a crash, a Reset from the CSMS and a new active version all exit. -->
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>ExitTimeOut</key><integer>35</integer>
+  <!-- 0027: the updater reads the update folder through the group. -->
+  <key>Umask</key><integer>23</integer>
+  <key>StandardOutPath</key><string>/Library/Logs/EVtivity/local-controller.log</string>
+  <key>StandardErrorPath</key><string>/Library/Logs/EVtivity/local-controller.log</string>
+</dict>
+</plist>

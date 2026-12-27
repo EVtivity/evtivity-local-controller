@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Mutation check of the Universal mode safety tests (the design plan,
@@ -21,14 +21,14 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM1 an upgraded EVtivity store starts in Universal mode (D6)',
     file: 'src/mode/index.ts',
-    from: '      EVTIVITY_DATA_KEYS.some((key) => store.internal(key) !== undefined);',
-    to: '      false;',
+    from: 'const upgraded = bootstrapHasOwnCredentials;',
+    to: 'const upgraded = false;',
     tests: ['src/mode/index.test.ts'],
   },
   {
     name: 'UM2 the stored mode wins over the bootstrap (U7)',
     file: 'src/mode/index.ts',
-    from: "    if (bootstrapMode !== undefined) return new ModeState(bootstrapMode, 'bootstrap', store);\n",
+    from: "      return new ModeState(bootstrapMode, 'bootstrap', store);\n",
     to: '',
     tests: ['src/mode/index.test.ts'],
   },
@@ -325,8 +325,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM43 the session cookie is readable by script',
     file: 'src/admin/server.ts',
-    from: '; Path=/; Secure; HttpOnly; SameSite=Strict`,',
-    to: '; Path=/; Secure; SameSite=Strict`,',
+    from: '; Path=/; Secure; HttpOnly; SameSite=Strict`;',
+    to: '; Path=/; Secure; SameSite=Strict`;',
     tests: [],
     command: INTEGRATION('admin'),
   },
@@ -384,8 +384,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM51 LC_ADMIN_RESET keeps the sessions',
     file: 'src/admin/auth.ts',
-    from: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });\n    this.#sessions.clear();",
-    to: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });",
+    from: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '', [CARRIED_SESSION_KEY]: '' });\n    this.#sessions.clear();",
+    to: "    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '', [CARRIED_SESSION_KEY]: '' });",
     tests: ['src/admin/auth.test.ts'],
   },
   {
@@ -849,8 +849,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'UM116 a member whose send ended counts at its accepted limit at once (focused review M-B)',
     file: 'src/load-balancer/index.ts',
-    from: '        pin.acceptFromCycle !== undefined || [...pin.holds].some((t) => !roomWaiters.has(t));',
-    to: '        false || [...pin.holds].some((t) => !roomWaiters.has(t));',
+    from: '        pin.acceptFromCycle !== undefined || [...pin.holds.keys()].some((t) => !roomWaiters.has(t));',
+    to: '        false || [...pin.holds.keys()].some((t) => !roomWaiters.has(t));',
     tests: ['src/load-balancer/index.test.ts'],
   },
   {

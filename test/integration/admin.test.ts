@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // The admin page (Universal mode plan 5.4, U8, Tasks 16 to 21): first run, sign-in, sessions,
@@ -84,6 +84,7 @@ describe('admin page first run and sign-in (plan 5.4, Task 17)', () => {
     );
     expect(existsSync(join(lc?.dir ?? '', 'admin-first-run-code'))).toBe(false);
     // The account exists: the setup form is gone and the code is used up.
+    client.cookie = undefined;
     expect((await client.send('GET', '/')).status).toBe(303);
     expect((await client.send('POST', '/setup', { code: good, password: PASSWORD })).status).toBe(
       403,

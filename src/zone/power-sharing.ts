@@ -1,10 +1,10 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { DeviceModel } from '../device-model/index.js';
 import { parseFunctions, type LcFunction } from '../device-model/variables.js';
 import type { Logger } from '../lib/logger.js';
-import type { StoredZone } from '../load-balancer/stored-zone.js';
+import { REASON_REMOVED, type StoredZone } from '../load-balancer/stored-zone.js';
 import type { ControllerMode } from '../mode/index.js';
 
 /**
@@ -42,7 +42,7 @@ export function powerSharingActive(
 
 /**
  * The Status and Layout pages' line, from the same functions the cycle runs. A removed layout
- * reads off, with the hold it keeps.
+ * reads off, with the hold it keeps, and so does one stored by a version with another zone schema.
  */
 export function powerSharingLabel(
   mode: ControllerMode,
@@ -50,7 +50,9 @@ export function powerSharingLabel(
   stored: readonly LcFunction[],
 ): string {
   if (mode === 'universal' && zone.kind === 'unreadable') {
-    return 'off (every station held at 0 kW until a panel layout is stored)';
+    return zone.reason === REASON_REMOVED
+      ? 'off (every station held at 0 kW until a panel layout is stored)'
+      : 'off (save the panel layout again: every station is held at 0 kW until then)';
   }
   return powerSharingActive(mode, zone, stored) ? 'on' : 'off';
 }

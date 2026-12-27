@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { dirname } from 'node:path';
@@ -8,6 +8,7 @@ import { folderProblem, writeProblem } from '../lib/file-problem.js';
 import { systemScheduler, type Scheduler } from '../lib/scheduler.js';
 import { droppableWhenFull } from '../offline-queue/index.js';
 import { GroupCommit } from './group-commit.js';
+import { copyBeforeMigration } from './migration-copy.js';
 import {
   StaleWriterError,
   StoreError,
@@ -36,6 +37,9 @@ export const THIN_BATCH = 200;
  */
 export const THIN_KEEP_ONE_IN = 4;
 
+/** The config key with what came of each store whose messages were taken over (`adoptQueue`). */
+export const STORES_TAKEN_OVER = 'lc:storesTakenOver';
+
 /** Rows the admin page audit log keeps (Universal mode plan 5.4). */
 export const AUDIT_LOG_MAX = 10_000;
 /** Rows the sign-in attempt log keeps, apart from the change log (review M4). */
@@ -58,6 +62,8 @@ export interface StoreCoreOptions {
   scheduler?: Scheduler;
   fullWindowMs?: number;
   normalWindowMs?: number;
+  /** Copy the store before a change of its format (a container; see migration-copy.ts). */
+  copyBeforeMigration?: boolean;
 }
 
 export interface FencedText {
@@ -229,6 +235,7 @@ export class StoreCore {
   readonly #full: Db;
   readonly #normal: Db;
   readonly #scheduler: Scheduler;
+  readonly #key: Buffer;
   readonly #fullCommit: GroupCommit;
   readonly #normalCommit: GroupCommit;
   #closed = false;
@@ -237,6 +244,7 @@ export class StoreCore {
     this.#lock = lock;
     this.#full = full;
     this.#normal = normal;
+    this.#key = Buffer.from(options.key);
     this.#scheduler = options.scheduler ?? systemScheduler;
     this.#fullCommit = new GroupCommit(
       full,
@@ -260,6 +268,9 @@ export class StoreCore {
     let normal: Db | undefined;
     try {
       full = openConnection(options.path, options.key, 'FULL');
+      const schema = full.pragma('user_version', { simple: true }) as number;
+      if (options.copyBeforeMigration === true && schema > 0 && schema < SCHEMA_VERSION)
+        copyBeforeMigration(full, options.path, schema);
       migrate(full);
       normal = openConnection(options.path, options.key, 'NORMAL');
       return new StoreCore(lock, full, normal, options);
@@ -498,6 +509,68 @@ export class StoreCore {
       attempts: r.attempts,
       nextAttemptAt: r.next_attempt_at,
     }));
+  }
+
+  /**
+   * Takes over the waiting messages of the store of a version that was taken back (safety spec I8),
+   * once per store: the transaction that adds them also records its name. Its messages come in their
+   * order after those only this store has, or before them once this store took new ones (`later`):
+   * both keep each station's order. A message both have is there once.
+   *
+   * Reads named columns of `offline_queue` only, whatever the schema version: later migrations keep
+   * them. Messages of another CSMS (`csmsKey`) come as held ones, which go out only on request.
+   * `now` is false when the store was taken over before; the result is the one of that time.
+   */
+  adoptQueue(
+    file: string,
+    o: { name: string; csmsKey: string; later: boolean },
+  ): { taken: number; held: boolean; now: boolean } {
+    this.#fullCommit.flush();
+    const db = this.#full;
+    const done = JSON.parse(this.getConfig(STORES_TAKEN_OVER) ?? '{}') as Record<
+      string,
+      { taken: number; held: boolean }
+    >;
+    const before = done[o.name];
+    if (before !== undefined) return { ...before, now: false };
+    db.prepare(`ATTACH DATABASE ? AS aside KEY "x'${this.#key.toString('hex')}'"`).run(file);
+    try {
+      return db.transaction(() => {
+        const csms = (schema: 'main' | 'aside'): unknown =>
+          db.prepare(`SELECT value FROM ${schema}.config WHERE key = ?`).pluck().get(o.csmsKey);
+        const held = csms('aside') !== csms('main');
+        const columns = 'station_id, action, payload, enqueued_at, attempts, next_attempt_at, held';
+        db.exec(`CREATE TEMP TABLE merged AS
+          SELECT ${columns}, row_number() OVER (PARTITION BY station_id ORDER BY part, seq) AS place
+          FROM (
+            SELECT ${o.later ? '1' : '0'} AS part, seq, ${columns} FROM main.offline_queue AS own
+            WHERE NOT EXISTS (
+              SELECT 1 FROM aside.offline_queue AS other
+              WHERE other.station_id = own.station_id AND other.seq = own.seq
+                AND other.payload = own.payload)
+            UNION ALL
+            SELECT ${o.later ? '0' : '1'}, seq, station_id, action, payload, enqueued_at, attempts,
+              next_attempt_at, ${held ? '1' : 'held'} FROM aside.offline_queue)`);
+        db.exec('DELETE FROM main.offline_queue');
+        db.exec(`INSERT INTO main.offline_queue (seq, ${columns})
+          SELECT place, ${columns} FROM temp.merged`);
+        db.exec('DROP TABLE temp.merged');
+        const taken = db
+          .prepare('SELECT count(*) FROM aside.offline_queue')
+          .pluck()
+          .get() as number;
+        db.prepare(
+          'INSERT INTO main.config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+        ).run(
+          STORES_TAKEN_OVER,
+          JSON.stringify({ ...done, [o.name]: { taken, held } }),
+          this.#now(),
+        );
+        return { taken, held, now: true };
+      })();
+    } finally {
+      db.exec('DETACH DATABASE aside');
+    }
   }
 
   markAttempt(stationId: string, seq: number, nextAttemptAt: number): Promise<void> {

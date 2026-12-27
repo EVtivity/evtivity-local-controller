@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { createHash } from 'node:crypto';
@@ -14,6 +14,7 @@ import {
   computeTransformerCapacityKw,
 } from '@evtivity/load-rules/load-allocation';
 import { LOAD_MANAGEMENT_PROFILE_ID } from '@evtivity/load-rules/load-management-profiles';
+import { ZONE_SCHEMA_VERSION } from '@evtivity/load-rules/load-management-zone';
 import { MAX_ZONE_STATIONS, parseZoneConfig, type ZoneConfig } from './config.js';
 
 /**
@@ -194,7 +195,7 @@ export function compileLocalLayout(input: unknown): CompileResult {
     circuitId,
     maxPowerKw: s.maxPowerKw,
     loadPriority: s.loadPriority,
-    minPowerKw: s.minPowerKw,
+    configuredMinPowerKw: s.minPowerKw,
     rateUnit: s.rateUnit,
     profileId: LOAD_MANAGEMENT_PROFILE_ID,
     limitMethod: 'station_max',
@@ -337,7 +338,7 @@ export function compileLocalLayout(input: unknown): CompileResult {
     tree = panel(r, null);
   }
   if (problems.length > 0) return { ok: false, problems };
-  const withoutHash = { schemaVersion: 1, strategy: layout.strategy, root: tree };
+  const withoutHash = { schemaVersion: ZONE_SCHEMA_VERSION, strategy: layout.strategy, root: tree };
   const hash = createHash('sha256').update(canonical(withoutHash)).digest('hex');
   const body = { ...withoutHash, hash };
   const zone = parseZoneConfig(body);

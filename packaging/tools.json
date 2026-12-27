@@ -1,0 +1,26 @@
+{
+  "node": {
+    "version": "26.15.0",
+    "sha256": {
+      "linux-x64": "8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6",
+      "linux-arm64": "9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af",
+      "win-x64": "879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53",
+      "win-arm64": "bc314197252db356d936f0e3d9c5e6f7fe3440769d1e34360994dae99cbdf32b",
+      "darwin-arm64": "301ba5407ac685098145d542eebcba79937595064d4b65a57a94321821c2cf1f"
+    }
+  },
+  "nfpm": {
+    "version": "2.49.2",
+    "sha256": {
+      "amd64.deb": "e0bdebb4da741c4aa36a807543769fef350f0c9c444e4838b57477162af75456",
+      "arm64.deb": "d6ea210a9bb2807674e260229d20d8132ea43b355b97705517b1732334bcbdba"
+    }
+  },
+  "winsw": {
+    "version": "2.15.0",
+    "sha256": {
+      "x64": "224bc2a25e9a7897cd465fa77e1e042d8fe317e48ab45c6f8ae1f15452f8f99a",
+      "arm64": "3e8c02dade7bdc4d03eae5d67424a13ec81b4d4cd15d8824f7fa96caf8014a5d"
+    }
+  }
+}

@@ -1,10 +1,11 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { UpdateFirmwareRequest } from '@evtivity/ocpp-protocol';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger, settle } from '../testing/fakes.js';
+import { DEFAULT_RELEASE_BASE_URL, nativeLocationPattern } from './native-location.js';
 import type { SpoolRequest, SpoolStatus, UpdateSpool } from './spool.js';
 import { fileSpool, parseStatusLines } from './spool.js';
 import {
@@ -13,6 +14,7 @@ import {
   INSTALL_DEADLINE_MS,
   STEP_RETRY_MAX_MS,
   UPDATE_TICK_MS,
+  imageLocationPattern,
 } from './update.js';
 
 const DIGEST = 'a'.repeat(64);
@@ -53,22 +55,38 @@ let sent: { action: string; payload: Record<string, unknown> }[];
 let events: string[];
 let charging: string[];
 let accepted: boolean;
+/** Set while the CSMS leaves a status unanswered. */
+let hold: Promise<void> | undefined;
+let storing = Promise.resolve();
+/** This many of the next writes fail. */
+let failStore = 0;
 
-function create(withSpool = true): FirmwareUpdate {
+function create(
+  withSpool = true,
+  locationPattern = imageLocationPattern(DEFAULT_IMAGE_REPOSITORY),
+): FirmwareUpdate {
   return new FirmwareUpdate({
     spool: withSpool ? spool : null,
-    imageRepository: DEFAULT_IMAGE_REPOSITORY,
+    locationPattern,
     store: {
       internal: (k) => internal.get(k),
+      // As the device model: written in order, readable once the store has it.
       setInternal: (entries) => {
-        for (const [k, v] of Object.entries(entries)) internal.set(k, v);
-        return Promise.resolve();
+        if (failStore > 0) {
+          failStore--;
+          return Promise.reject(new Error('disk full'));
+        }
+        const written = storing.then(() => {
+          for (const [k, v] of Object.entries(entries)) internal.set(k, v);
+        });
+        storing = written;
+        return written;
       },
     },
     link: {
       call: (action, payload) => {
         sent.push({ action, payload });
-        return Promise.resolve({});
+        return (hold ?? Promise.resolve()).then(() => ({}));
       },
     },
     canSend: () => accepted,
@@ -170,6 +188,25 @@ describe('U1 images only from the pinned repository by digest', () => {
     });
     await tick(10_000);
     expect(spool.requests).toEqual([]);
+  });
+
+  it('a native install takes the archive of its platform and no image, and ends on InvalidSignature', async () => {
+    const fw = create(true, nativeLocationPattern(DEFAULT_RELEASE_BASE_URL, 'linux-arm64'));
+    const location = `${DEFAULT_RELEASE_BASE_URL}/v0.1.57/evtivity-lc-0.1.57-linux-arm64.tar.gz`;
+    for (const other of [LOCATION, location.replace('arm64', 'x64'), `${location}?x`]) {
+      expect(await fw.onUpdateFirmware(request({}, { location: other }))).toEqual({
+        status: 'Rejected',
+        statusInfo: { reasonCode: 'Location' },
+      });
+    }
+    const req = request({}, { location });
+    expect(await fw.onUpdateFirmware(req)).toEqual({ status: 'Accepted' });
+    await tick(UPDATE_TICK_MS);
+    spool.add(req.requestId, 'Downloading', 'InvalidSignature');
+    await tick(UPDATE_TICK_MS * 2);
+    // A signature that does not verify ends the update: the next one is not a cancellation.
+    expect(await fw.onUpdateFirmware(request({}, { location }))).toEqual({ status: 'Accepted' });
+    expect(spool.installs).toEqual([]);
   });
 
   it('refuses a location that is not a digest of the pinned repository', async () => {
@@ -353,6 +390,28 @@ describe('self update through the spool (plan Task 6.2)', () => {
     expect(statuses()).toEqual(['Downloading', 'Downloaded']);
   });
 
+  // The CSMS sends the next update as soon as it got the end of this one: at any moment while the
+  // controller stores that end.
+  it.each([0, 1, 2, 3, 4, 5, 6, 8, 12])(
+    'a request that comes %i steps after the end of the last one was reported is kept',
+    async (steps) => {
+      const fw = create();
+      await fw.onUpdateFirmware(request());
+      await tick();
+      spool.add(7, 'DownloadFailed');
+      let answer = (): void => undefined;
+      hold = new Promise((resolve) => (answer = resolve));
+      await tick(UPDATE_TICK_MS);
+      hold = undefined;
+      answer();
+      for (let i = 0; i < steps; i++) await Promise.resolve();
+      expect((await fw.onUpdateFirmware(request({ requestId: 8 }))).status).toMatch(/^Accepted/);
+      await tick(UPDATE_TICK_MS);
+      await tick(UPDATE_TICK_MS);
+      expect(spool.requests.map((r) => r.requestId)).toEqual([7, 8]);
+    },
+  );
+
   it('L01.FR.24 a second update before installing cancels the first (AcceptedCanceled); L01.FR.27 refuses one while installing', async () => {
     const fw = create();
     await fw.onUpdateFirmware(request());
@@ -433,6 +492,18 @@ describe('review fixes of the self update', () => {
     await tick(UPDATE_TICK_MS);
     expect(statuses().at(-1)).toBe('Installed');
     expect(await fw.onUpdateFirmware(request({ requestId: 8 }))).toEqual({ status: 'Accepted' });
+  });
+
+  it('L7 a new request that could not be stored leaves the old one going on', async () => {
+    const fw = create();
+    await fw.onUpdateFirmware(request());
+    await tick();
+    spool.add(7, 'Downloading');
+    failStore = 1;
+    await expect(fw.onUpdateFirmware(request({ requestId: 8 }))).rejects.toThrow();
+    await tick(UPDATE_TICK_MS);
+    await tick(UPDATE_TICK_MS);
+    expect(statuses().filter((s) => s === 'Downloading')).toHaveLength(1);
   });
 
   it('I6 answers Idle when the stored last status is unreadable', async () => {

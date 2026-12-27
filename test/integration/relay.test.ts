@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // A whole controller in-process between a TLS CSMS stub and TLS test stations (plan 13):
@@ -524,7 +524,8 @@ describe.each(MODES)('$name mode', (mode) => {
       const conn = await stub.waitForConnection('CS01');
       cs.socket.send('[2,"a-1","Authorize",{"idToken":{"idToken":"04A1","type":"ISO14443"}}]');
       await waitFor(() => conn.frames.length === 1, 'the relayed Authorize');
-      conn.socket.send('[3,"a-1",{"idTokenInfo":{"status":"Accepted"}}]');
+      // The third-party CSMS of Universal mode answers an Authorize by itself.
+      if (own) conn.socket.send('[3,"a-1",{"idTokenInfo":{"status":"Accepted"}}]');
       await waitFor(() => cs.frames.length === 1, 'the relayed reply');
       const cached = await waitForValue(
         () => lc?.controller.store.getAuthCache('ISO14443:04A1') ?? Promise.resolve(null),
@@ -711,8 +712,9 @@ describe.each(MODES)('$name mode', (mode) => {
         async () => ((await fetch(url)).status === 200 ? true : null),
         'a healthy LC',
       );
-      expect(await (await fetch(url)).json()).toEqual({
+      expect(await (await fetch(url)).json()).toMatchObject({
         healthy: true,
+        running: true,
         mode: mode.name,
         // Universal mode never sends an own boot.
         ownBoot: own ? 'accepted' : 'idle',

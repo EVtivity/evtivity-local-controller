@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { DataTransferRequest } from '@evtivity/ocpp-protocol';
@@ -13,6 +13,7 @@ import {
 import { LocalAuthorizer } from './auth/index.js';
 import { CredentialsCache } from './credentials-cache/index.js';
 import { OWN_PASSWORDS_KEY, OwnPassword } from './csms-link/own-password.js';
+import { PUBLIC_CA, trustComputerCertificates } from './csms-link/connect.js';
 import { CLOSE_GRACE_MS, OwnConnection, type CsmsAuth } from './csms-link/index.js';
 import { CsmsReachability } from './csms-link/reachability.js';
 import { ModeState, type ControllerMode } from './mode/index.js';
@@ -21,12 +22,18 @@ import { chargingMembers } from './firmware/charging.js';
 import { IdleReset } from './firmware/idle-reset.js';
 import { FirmwarePublisher } from './firmware/publish.js';
 import { fileSpool } from './firmware/spool.js';
-import { DEFAULT_IMAGE_REPOSITORY, FirmwareUpdate } from './firmware/update.js';
+import { nativeLocationPattern, platformId } from './firmware/native-location.js';
+import {
+  DEFAULT_IMAGE_REPOSITORY,
+  FirmwareUpdate,
+  imageLocationPattern,
+} from './firmware/update.js';
 import type { Bootstrap } from './lib/bootstrap.js';
 import { readText } from './lib/keys.js';
 import { CsmsClock } from './lib/csms-clock.js';
 import { startHealthServer } from './lib/health.js';
 import type { Logger } from './lib/logger.js';
+import { urlHost } from './lib/host-names.js';
 import { systemScheduler, type Scheduler } from './lib/scheduler.js';
 import { dirname, join } from 'node:path';
 import { createLoadBalancer, type LoadBalancer } from './load-balancer/index.js';
@@ -37,6 +44,7 @@ import {
   RETRY_HELD_MESSAGES_ID,
   StoreQuota,
 } from './offline-queue/index.js';
+import { setAsideStores, setAsideText, takeOverMessages } from './offline-queue/set-aside.js';
 import {
   LC_KEY_TYPES,
   LcCertificate,
@@ -46,11 +54,18 @@ import {
   createOwnHandlers,
 } from './own-handlers/index.js';
 import { StationServer } from './station-server/index.js';
+import { loadSettings } from './setup/settings.js';
+import {
+  STATION_CA_KEY,
+  makeStationCertificate,
+  needsRenewal,
+  parseStationCa,
+} from './setup/station-ca.js';
 import { openStore, type Store } from './store/index.js';
 import { ZONE_CONFIG_MESSAGE_ID, ZONE_STATUS_MESSAGE_ID } from './zone/config.js';
 import { sourcesFor } from './mode/sources.js';
 import { CSMS_CA_KEY, CSMS_URL_KEY } from './admin/actions.js';
-import { forgetOldCsms } from './admin/csms-change.js';
+import { DATA_CSMS_KEY, forgetOldCsms } from './admin/csms-change.js';
 import { Admission } from './bridge/admission.js';
 import { createAdminActions } from './admin/actions.js';
 import { AdminAuth } from './admin/auth.js';
@@ -109,6 +124,8 @@ export interface ControllerOptions {
   bootstrap: Bootstrap;
   keys: ControllerKeys;
   version: string;
+  /** The version of the package on this host, which may be older than the running one. */
+  packageVersion?: string | undefined;
   logger: Logger;
   scheduler?: Scheduler;
   /** The relay of a member pair; the bridge of Task 2.4 by default. */
@@ -182,22 +199,41 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const store = await openStore({
     path: bootstrap.storeFile,
     key: keys.storeKey,
+    // A package install has its launcher do it, for every version and not only for a change.
+    copyBeforeMigration: bootstrap.updates?.kind !== 'native',
     onFatal: (error) => {
       logger.fatal({ err: error }, 'store failed');
       o.onStop('store failed');
     },
   });
+  // Before anything reads the queue: what stations sent to a version that was taken back (I8).
+  const takenOver: string[] = [];
+  await takeOverMessages({
+    store,
+    storeFile: bootstrap.storeFile,
+    csmsKey: DATA_CSMS_KEY,
+    report: (text) => takenOver.push(text),
+    logger,
+  });
+  const storesSetAside = (await setAsideStores(bootstrap.storeFile)).map(setAsideText);
   let queueDepth = await store.queueDepth();
+  // The bootstrap file and what the admin page stored, decided in one place.
+  const settings = await loadSettings(store, bootstrap, keys.csmsCa);
   const deviceModel = await DeviceModel.load(
     {
-      identity: bootstrap.identity,
-      securityProfile: bootstrap.security?.profile ?? 2,
+      identity: settings.identity,
+      securityProfile: settings.security?.profile ?? 2,
       lcUrl: defaultLcUrl(bootstrap),
       lcTlsPort: bootstrap.stationListen.port,
       healthPort: bootstrap.healthPort,
       vendorName: 'EVtivity',
       model: 'Local Controller',
       firmwareVersion: o.version,
+      installKind: bootstrap.updates?.kind ?? 'image',
+      platform: platformId(),
+      releaseBaseUrl:
+        bootstrap.updates?.kind === 'native' ? bootstrap.updates.releaseBaseUrl : undefined,
+      packageVersion: o.packageVersion,
     },
     { queueDepth: () => queueDepth },
     store,
@@ -205,14 +241,16 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   // The mode of this run (Universal mode plan 4.1): fixed until the process restarts.
   const modeState = await ModeState.load(
     deviceModel,
-    bootstrap.mode,
-    bootstrap.security !== undefined,
+    settings.fixedMode,
+    settings.security !== undefined,
+    settings.decidedMode,
   );
+  if (settings.applied !== null) await deviceModel.setInternal(settings.applied);
   const mode: ControllerMode = modeState.controllerMode();
   // Everything that differs between the modes, picked once (plan 4.2).
   const sources = sourcesFor(mode);
   {
-    const missing = sources.bootstrapNeeds.filter((key) => bootstrap[key] === undefined);
+    const missing = sources.needs.filter((key) => settings[key] === undefined);
     if (missing.length > 0) {
       await store.close();
       throw new Error(`EVtivity mode needs ${missing.join(', ')} in the bootstrap file`);
@@ -220,10 +258,14 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   }
   // The CSMS the members connect to: the bootstrap's, or in Universal mode the admin page's.
   // Without one, every member connection waits (503) until the operator sets it up.
-  const csmsUrl =
-    bootstrap.csmsUrl ?? (sources.csmsFromStore ? deviceModel.internal(CSMS_URL_KEY) : undefined);
-  const csmsCa =
-    keys.csmsCa ?? (sources.csmsFromStore ? deviceModel.internal(CSMS_CA_KEY) : undefined);
+  // The address and its CA always come from the same place.
+  const storedCsms =
+    sources.csmsFromStore &&
+    !settings.locks.csms &&
+    deviceModel.internal(CSMS_URL_KEY) !== undefined;
+  const csmsUrl = storedCsms ? deviceModel.internal(CSMS_URL_KEY) : settings.csmsUrl;
+  const csmsCa = storedCsms ? deviceModel.internal(CSMS_CA_KEY) : settings.csmsCa;
+  if (csmsCa === PUBLIC_CA) trustComputerCertificates();
   const csmsConfigured = csmsUrl !== undefined && csmsCa !== undefined;
   // Profile 3 members (profile 3 plan): the one reader of the station client CA, the certificate
   // rules and the member profiles, and of the controller client certificate. The bootstrap
@@ -484,8 +526,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     limitView: (stationId, member, nowMs) => {
       const view = memberLimitView(limitSources, stationId, member, nowMs);
       return {
-        rating: view.counting === 'reread',
-        countOnly: view.counting === 'lasting',
+        counting: view.counting,
+        ...(view.count.at === 'rating' ? { reasons: view.count.reasons } : {}),
         capKw: view.capKw,
         stackLevel: view.plan.stackLevel,
         stationMaxId: view.plan.stationMaxId,
@@ -809,10 +851,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   // The own connection's credentials (EVtivity mode). Universal mode never opens the own
   // connection (plan 4.3): `own.connect()` runs only in EVtivity mode, so the empty values below
   // are never sent.
-  const security = bootstrap.security;
+  const { security } = settings;
   const ownPassword =
     security?.profile === 2
-      ? new OwnPassword(bootstrap.identity, security.password, {
+      ? new OwnPassword(settings.identity, security.password, {
           read: () => deviceModel.internal(OWN_PASSWORDS_KEY),
           write: (text) => deviceModel.setInternal({ [OWN_PASSWORDS_KEY]: text }),
         })
@@ -831,7 +873,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   } = {};
   const own = new OwnConnection({
     baseUrl: csmsUrl ?? '',
-    identity: bootstrap.identity,
+    identity: settings.identity,
     ca: csmsCa ?? '',
     auth: () => ownPassword?.auth() ?? ownCertificate,
     onAuth: (accepted) => {
@@ -871,6 +913,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   });
   // Review M5: lost held CSMS transaction profiles are an operator alert (the security event
   // path, like a full store), sent with the next flush.
+  // Kept until the CSMS is back, as every security event: the store set aside stays on this host.
+  for (const text of takenOver) securityEvents.report('StoreSetAside', text);
   const heldProblem = heldTx.problem();
   if (heldProblem !== null) securityEvents.report('HeldChargingProfilesLost', heldProblem);
   // The LC server certificate the CSMS signs (plan 8.3); served instead of the bootstrap one
@@ -878,7 +922,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const lcCertificate = new LcCertificate({
     store: deviceModel,
     link: own,
-    identity: bootstrap.identity,
+    identity: settings.identity,
     lcUrl: () => deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap),
     now: () => clock.now(),
     logger,
@@ -900,12 +944,44 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       }
     })();
   };
+  /** The name or address stations connect to, as a certificate names it. */
+  const stationHost = (): string =>
+    urlHost(deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap)) ??
+    bootstrap.stationListen.host;
+  /** Why the last renewal failed. The certificate served now goes on; nothing stops for it. */
+  let renewalProblem: string | null = null;
+  /** Universal mode: a certificate of the controller's own CA is renewed by itself. */
+  const renewStationCertificate = (): void => {
+    const { passphrase } = keys.stationTls;
+    const ca = parseStationCa(deviceModel.internal(STATION_CA_KEY));
+    const served = parseStoredServerTls(deviceModel.internal(SERVER_TLS_KEY));
+    if (!sources.serverTlsFromStore || passphrase === undefined || ca === null || served === null)
+      return;
+    const failed = (err: unknown): void => {
+      logger.error({ err }, 'station certificate not renewed; tried again at the next check');
+      renewalProblem = err instanceof Error ? err.message : String(err);
+    };
+    try {
+      const host = stationHost();
+      if (!needsRenewal({ ca, served, host, nowMs: clock.now() })) return;
+      const { tls } = makeStationCertificate({ ca, host, passphrase, nowMs: clock.now() });
+      deviceModel.setInternal({ [SERVER_TLS_KEY]: JSON.stringify(tls) }).then(() => {
+        renewalProblem = null;
+        logger.info({ host }, 'station certificate renewed');
+        applyServerPairs();
+      }, failed);
+    } catch (err) {
+      failed(err);
+    }
+  };
   const checkLcCertificate = (): void => {
-    if (stopped || !sources.ownConnection) return;
+    if (stopped) return;
+    scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
+    renewStationCertificate();
+    if (!sources.ownConnection) return;
     // An installed certificate that expired stops being served (T2).
     applyServerPairs();
     if (bootFlow.state() === 'accepted') requestLcCertificate();
-    scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
   };
   scheduler.after(LC_CERTIFICATE_CHECK_MS, checkLcCertificate);
   /**
@@ -1048,7 +1124,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       };
   const firmwareUpdate = new FirmwareUpdate({
     spool: bootstrap.updates === undefined ? null : fileSpool(bootstrap.updates.spoolDir),
-    imageRepository: bootstrap.updates?.imageRepository ?? DEFAULT_IMAGE_REPOSITORY,
+    locationPattern:
+      bootstrap.updates?.kind === 'native'
+        ? nativeLocationPattern(bootstrap.updates.releaseBaseUrl, platformId())
+        : imageLocationPattern(bootstrap.updates?.imageRepository ?? DEFAULT_IMAGE_REPOSITORY),
     store: deviceModel,
     link: firmwareLink,
     canSend: () => !sources.ownConnection || bootFlow.state() === 'accepted',
@@ -1078,7 +1157,10 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     idleReset.poke();
     firmwareUpdate.poke();
   };
-  await publisher.start();
+  await publisher.start().catch((err: unknown) => {
+    // Published station firmware is an extra: the stations charge without it.
+    logger.error({ err }, 'published firmware not available');
+  });
 
   const ownHandlers = createOwnHandlers({
     deviceModel,
@@ -1184,17 +1266,23 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     late.stationServer?.setClientCa(stationTrust.stationClientCa());
     late.stationServer?.recheck();
   });
-  const health = await startHealthServer(bootstrap.healthPort, () => ({
-    mode,
-    ownBoot: bootFlow.state(),
-    stationServer: stationListening,
-  }));
-  ports.station = stationPort;
   // The admin page (plan 5.4): on by default, in both modes (EVtivity mode read-only, D2).
   let admin: AdminServer | null = null;
   let adminPort: number | null = null;
   const adminListen = bootstrap.admin;
-  if (adminListen?.enabled !== false) {
+  const health = await startHealthServer(
+    bootstrap.healthPort,
+    () => ({
+      mode,
+      ownBoot: bootFlow.state(),
+      stationServer: stationListening,
+      adminPage: adminListen?.enabled === false || adminPort !== null,
+      version: o.version,
+    }),
+    charging,
+  );
+  ports.station = stationPort;
+  const startAdminPage = async (): Promise<void> => {
     const auth = new AdminAuth({
       store: deviceModel,
       now: () => scheduler.now(),
@@ -1207,6 +1295,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       await store.appendAudit({ address: 'host', account: '', event: 'admin_reset', detail: '' });
     }
     await auth.startFirstRun();
+    await auth.resumeSession();
     const adminTls =
       adminListen?.certificateFile !== undefined && adminListen.keyFile !== undefined
         ? {
@@ -1231,21 +1320,33 @@ export async function startController(o: ControllerOptions): Promise<Controller>
           ];
         }),
       mode: modeState,
+      installKind: bootstrap.updates?.kind ?? 'image',
       deviceModel,
       store,
       memberList,
       admission,
       members,
       balancer,
-      bootstrapCsmsUrl: bootstrap.csmsUrl,
+      locks: settings.locks,
+      installed: bootstrap.setup !== undefined,
       csmsUrl,
+      csmsCa,
       csmsStatus: () => reachability.status(),
       queueDepth: () => queueDepth,
       storeStatus: () => storeQuota.status(),
+      storesSetAside,
       keyPassphrase: keys.stationTls.passphrase,
-      certificateHost: () =>
-        URL.parse(deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap))
-          ?.hostname ?? bootstrap.stationListen.host,
+      identity: settings.identity,
+      ownState: () => ({
+        accepted: sources.ownConnection && bootFlow.state() === 'accepted',
+        problem: sources.ownConnection ? own.problem() : null,
+      }),
+      stationUrl: () =>
+        deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap),
+      stationPort: () => stationPort,
+      certificateHost: stationHost,
+      renewalProblem: () => renewalProblem,
+      charging,
       applyServerTls: () => {
         applyServerPairs();
       },
@@ -1272,12 +1373,23 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       auth,
       actions,
       logger,
-      identity: bootstrap.identity,
+      identity: settings.identity,
       now: () => scheduler.now(),
     });
     adminPort = await admin.start();
+  };
+  if (adminListen?.enabled !== false) {
+    await startAdminPage().catch(async (err: unknown) => {
+      // The stations charge without the page (a port another program holds, an unreadable
+      // certificate). The health endpoint says that it is missing, so an update that breaks it is
+      // still taken back.
+      logger.error({ err }, 'the admin page did not start');
+      await admin?.stop().catch(() => undefined);
+      admin = null;
+    });
   }
   balancer.start();
+  renewStationCertificate();
   firmwareUpdate.start();
   logger.info({ stationPort, members: admission.list().length }, 'local controller running');
 

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -25,6 +25,38 @@ const power = (value: number | string, unit?: string) => [
 ];
 
 describe('zone state (plan 10.2 inputs)', () => {
+  it('keeps that a session had a share, over later events and the 1.6 transactionId (U15)', () => {
+    const state = new ZoneState();
+    state.observeCall('CS16', 'StartTransaction', { connectorId: 1 }, 1_000);
+    expect(state.sessions('CS16')[0]?.hadShare).toBeUndefined();
+    state.gaveShare('CS16', 'pending:1');
+    state.observeReply('CS16', 'StartTransaction', { connectorId: 1 }, { transactionId: 7 });
+    expect(state.sessions('CS16')).toEqual([
+      {
+        transactionId: '7',
+        evseNumber: 1,
+        startedAtMs: 1_000,
+        startSeenAtMs: 1_000,
+        hadShare: true,
+      },
+    ]);
+    const event = (eventType: string, transactionId: string): void => {
+      state.observeCall(
+        'CS21',
+        'TransactionEvent',
+        { eventType, transactionInfo: { transactionId }, evse: { id: 1 } },
+        1_000,
+      );
+    };
+    event('Started', 'T1');
+    state.gaveShare('CS21', 'T1');
+    event('Updated', 'T1');
+    expect(state.sessions('CS21')[0]?.hadShare).toBe(true);
+    // The next car starts without one.
+    event('Started', 'T2');
+    expect(state.sessions('CS21')[0]?.hadShare).toBeUndefined();
+  });
+
   it('reads 2.x sessions and their power readings', () => {
     const events: ZoneEvent[] = [];
     const state = new ZoneState((_id, e) => events.push(e));

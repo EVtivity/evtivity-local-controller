@@ -13,13 +13,20 @@ cat > "$tmp/index.json" <<JSON
 ]
 JSON
 echo 26 > "$tmp/nvmrc"
+# The installers' runtime: the version of the fixture image, unless a check sets RUNTIME.
+runtime() { printf '{"node":{"version":"%s"}}' "$1" > "$tmp/tools.json"; }
+export PACKAGING_TOOLS="$tmp/tools.json"
+runtime 26.15.0
 fails=0
 expect() {
   local name="$1" want="$2" from="$3" date="${4:-2026-12-12}"
   printf 'ARG NODE_IMAGE=%s\nFROM ${NODE_IMAGE} AS build\nFROM ${NODE_IMAGE}\n' "$from" > "$tmp/Dockerfile"
+  local version="${from#node:}"
+  runtime "${RUNTIME:-${version%%-*}}"
   NODE_DIST_INDEX="$tmp/index.json" CHECK_DATE="$date" NVMRC="$tmp/nvmrc" \
     bash "$dir/check-node-image.sh" "$tmp/Dockerfile" >/dev/null 2>&1
   local status=$?
+  runtime 26.15.0
   if { [ "$want" = pass ] && [ $status -ne 0 ]; } || { [ "$want" = fail ] && [ $status -eq 0 ]; }; then
     echo "FAIL $name: expected $want, exit $status"
     fails=$((fails + 1))
@@ -31,6 +38,7 @@ expect "young release refused" fail "node:26.16.0-trixie-slim@sha256:$digest"
 expect "young release accepted after 14 days" pass "node:26.16.0-trixie-slim@sha256:$digest" 2026-12-24
 expect "missing digest refused" fail "node:26.15.0-trixie-slim"
 expect "major differs from .nvmrc" fail "node:24.21.0-trixie-slim@sha256:$digest"
+RUNTIME=26.15.1 expect "the installers bring another version" fail "node:26.15.0-trixie-slim@sha256:$digest"
 expect "unknown version refused" fail "node:26.99.0-trixie-slim@sha256:$digest"
 
 printf 'ARG NODE_IMAGE=node:26.15.0-trixie-slim@sha256:%s\nFROM ${NODE_IMAGE}\nFROM debian:trixie-slim\n' "$digest" > "$tmp/Dockerfile"

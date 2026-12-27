@@ -4,12 +4,14 @@
 #   2. its Node major equals .nvmrc, and its full version too when .nvmrc names one (CI then
 #      runs the Node the image runs);
 #   3. the pinned Node version is at least 14 days old, unless the nodejs.org dist index marks
-#      it `security: true` (an official security release is taken at once).
+#      it `security: true` (an official security release is taken at once);
+#   4. the runtime of the installers (packaging/tools.json) is the same version.
 # Prints one PASS or FAIL line per check; exit 1 on any failure.
 #
 # Usage: scripts/check-node-image.sh [Dockerfile]
 # Env: NODE_DIST_INDEX (a local copy of https://nodejs.org/dist/index.json, for tests),
-#      CHECK_DATE (YYYY-MM-DD, default today in UTC), NVMRC (default .nvmrc at the repo root).
+#      CHECK_DATE (YYYY-MM-DD, default today in UTC), NVMRC (default .nvmrc at the repo root),
+#      PACKAGING_TOOLS (default packaging/tools.json).
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dockerfile="${1:-$root/docker/Dockerfile}"
@@ -62,6 +64,14 @@ if [[ "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   else
     fail "node $version differs from .nvmrc ($want)"
   fi
+fi
+
+runtime=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).node.version' \
+  "${PACKAGING_TOOLS:-$root/packaging/tools.json}")
+if [ "$runtime" = "$version" ]; then
+  pass "the installers bring node $version too"
+else
+  fail "the installers bring node $runtime: run packaging/update-node-runtime.sh $version"
 fi
 
 if [ -n "${NODE_DIST_INDEX:-}" ]; then

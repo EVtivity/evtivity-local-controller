@@ -1,0 +1,38 @@
+#!/bin/sh
+# Before the files: the accounts of the services, reused when they exist, and the old package files.
+set -e
+directory=/usr/bin/dscl
+free_id() {
+  id=400
+  while "$directory" . -list /Users UniqueID | awk '{print $2}' | grep -qx "$id" ||
+    "$directory" . -list /Groups PrimaryGroupID | awk '{print $2}' | grep -qx "$id"; do
+    id=$((id + 1))
+    [ "$id" -lt 500 ] || { echo 'no free system account id'; exit 1; }
+  done
+  echo "$id"
+}
+if ! "$directory" . -read /Groups/_evtivitylc > /dev/null 2>&1; then
+  gid=$(free_id)
+  "$directory" . -create /Groups/_evtivitylc
+  "$directory" . -create /Groups/_evtivitylc PrimaryGroupID "$gid"
+  "$directory" . -create /Groups/_evtivitylc RealName 'EVtivity Local Controller'
+fi
+gid=$("$directory" . -read /Groups/_evtivitylc PrimaryGroupID | awk '{print $2}')
+for user in _evtivitylc _evtivitylcupd; do
+  "$directory" . -read "/Users/$user" > /dev/null 2>&1 && continue
+  uid=$(free_id)
+  "$directory" . -create "/Users/$user"
+  "$directory" . -create "/Users/$user" UniqueID "$uid"
+  "$directory" . -create "/Users/$user" PrimaryGroupID "$gid"
+  "$directory" . -create "/Users/$user" UserShell /usr/bin/false
+  "$directory" . -create "/Users/$user" NFSHomeDirectory /var/empty
+  "$directory" . -create "/Users/$user" RealName 'EVtivity Local Controller'
+  "$directory" . -create "/Users/$user" IsHidden 1
+done
+# What an installation left that stopped halfway: Installer adds files and never removes one. The
+# files that run are not touched before all new ones are here (postinstall).
+rm -rf /usr/local/evtivity-lc/package.new
+# Halfway through the two renames of postinstall: the old files go back.
+if [ ! -d /usr/local/evtivity-lc/package ] && [ -d /usr/local/evtivity-lc/package.old ]; then
+  mv /usr/local/evtivity-lc/package.old /usr/local/evtivity-lc/package
+fi

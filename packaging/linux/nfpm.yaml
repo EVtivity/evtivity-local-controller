@@ -1,0 +1,66 @@
+# The .deb and .rpm of the EVtivity Local Controller (packaging/linux/build.sh fills the variables).
+name: evtivity-lc
+arch: ${LC_ARCH}
+platform: linux
+version: ${LC_VERSION}
+version_schema: semver
+section: net
+priority: optional
+vendor: EVtivity
+maintainer: EVtivity <evtivity@gmail.com>
+homepage: https://www.evtivity.com
+license: BUSL-1.1
+description: |-
+  OCPP Local Controller for a charging site
+  Runs on a gateway between the charging stations of a site and their CSMS. It
+  relays OCPP 1.6, 2.0.1 and 2.1, and keeps charging, power sharing and
+  transaction data going while the CSMS cannot be reached.
+contents:
+  - src: ${LC_PAYLOAD}/
+    dst: /opt/evtivity-lc/package
+    type: tree
+    expand: true
+  - src: packaging/linux/evtivity-lc
+    dst: /opt/evtivity-lc/bin/evtivity-lc
+    file_info: { mode: 0755 }
+  - src: /opt/evtivity-lc/bin/evtivity-lc
+    dst: /usr/bin/evtivity-lc
+    type: symlink
+  - src: ${LC_KEYS}
+    expand: true
+    dst: /opt/evtivity-lc/keys/release-keys.json
+    file_info: { mode: 0644 }
+  - src: packaging/linux/systemd/evtivity-lc.service
+    dst: /usr/lib/systemd/system/evtivity-lc.service
+    file_info: { mode: 0644 }
+  - src: packaging/linux/systemd/evtivity-lc-updater.service
+    dst: /usr/lib/systemd/system/evtivity-lc-updater.service
+    file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/doc/evtivity-lc/copyright
+    file_info: { mode: 0644 }
+scripts:
+  preremove: packaging/linux/scripts/preremove.sh
+  postremove: packaging/linux/scripts/postremove.sh
+overrides:
+  deb:
+    # The store module needs glibc 2.34: Debian 12, Ubuntu 22.04 and newer. Node.js needs libatomic,
+    # which a minimal host does not have.
+    depends: [libc6 (>= 2.34), libstdc++6, libatomic1, ca-certificates, passwd, systemd, tar, gzip]
+    scripts:
+      postinstall: packaging/linux/scripts/postinstall.sh
+  rpm:
+    depends:
+      [glibc >= 2.34, libstdc++, libatomic, ca-certificates, shadow-utils, systemd, tar, gzip]
+deb:
+  compression: xz
+  signature:
+    key_file: ${LC_GPG_KEY_FILE}
+rpm:
+  compression: xz
+  summary: OCPP Local Controller for a charging site
+  scripts:
+    # After the files of the old version are gone: the release copy holds only the new ones.
+    posttrans: packaging/linux/scripts/postinstall.sh
+  signature:
+    key_file: ${LC_GPG_KEY_FILE}

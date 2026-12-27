@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>EVtivity Local Controller</title>
+  <organization>com.evtivity</organization>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+  <allowed-os-versions><os-version min="15.0"/></allowed-os-versions>
+  <background file="background.pdf" uti="com.adobe.pdf" alignment="bottomleft" scaling="none"/>
+  <background-darkAqua file="background.pdf" uti="com.adobe.pdf" alignment="bottomleft" scaling="none"/>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <license file="license.html" mime-type="text/html"/>
+  <conclusion file="conclusion.html" mime-type="text/html"/>
+  <choices-outline><line choice="controller"/></choices-outline>
+  <choice id="controller" title="EVtivity Local Controller"><pkg-ref id="com.evtivity.lc"/></choice>
+  <pkg-ref id="com.evtivity.lc" version="@VERSION@" onConclusion="none">controller.pkg</pkg-ref>
+</installer-gui-script>

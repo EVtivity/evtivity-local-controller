@@ -127,6 +127,8 @@ To build from source: Node.js 26.15.0 or later on the 26 line (`.nvmrc`) and npm
 
 ## Running the Controller
 
+The controller is released as a container image. Packages that run it without Docker are in preparation: [`packaging/`](packaging/) holds their sources, and no release carries them yet.
+
 The controller image is `ghcr.io/evtivity/evtivity-local-controller`. It reads one JSON bootstrap file, named by `LC_BOOTSTRAP_FILE`. Start from [`docker/bootstrap.universal.example.json`](docker/bootstrap.universal.example.json).
 
 | Field           | Description                                                                                                                                                                                                                            |
@@ -236,16 +238,16 @@ To try the controller without a charger, see [Try It Without a Charger](https://
 Universal mode:
 
 1. Start the controller with a bootstrap file that names no CSMS.
-2. Open `https://<gateway>:9443/` in a browser on the site network.
+2. Open `https://<gateway>:9443/` in a browser on the site network. Use the name the stations use, since a container does not know the name of its host.
 3. Read the first-run code with `sudo cat data/admin-first-run-code`, enter it, and choose the admin password.
-4. Set the CSMS and restart the controller. Then set the stations or the panel layout. A stored panel layout turns power sharing on.
+4. The page guides you through the rest: the CSMS, the certificate for the stations and the stations. Then set the panel layout on its own page to share the power.
 5. A new controller starts with `AuthorizationCache`: an RFID card the CSMS accepted at the site also works while the CSMS is offline. Change `Functions` on the Offline page.
 6. Point the stations at the controller. They keep their identity and password at the CSMS.
 
 EVtivity mode:
 
 1. Turn on **Enable Local Controllers** in the CSMS settings and set up the **Local Controller CA**.
-2. Register the controller in the CSMS, then start it with its bootstrap file (`mode: "evtivity"`).
+2. Register the controller in the CSMS. Create a setup code on its page, start the controller with a bootstrap file that names no `mode` and no CSMS, open its admin page and enter the code. Or start it with a complete bootstrap file (`mode: "evtivity"`).
 3. Add stations as members. Optionally delegate a panel for local power sharing.
 
 The [EVtivity docs](https://www.evtivity.com/docs/csms/local-controllers) cover each step.
@@ -281,6 +283,6 @@ Report a vulnerability privately as described in [SECURITY.md](SECURITY.md). Do 
 
 ## License
 
-Copyright (c) 2026 EVtivity. All rights reserved.
+Copyright (c) 2026-2027 EVtivity. All rights reserved.
 
 Business Source License 1.1. See [LICENSE](LICENSE) for full terms. For licensing inquiries, contact evtivity@gmail.com.

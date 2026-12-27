@@ -1,0 +1,13 @@
+#!/bin/sh
+# Lets the controller receive connections through the macOS firewall, when that is on. Run by the
+# job com.evtivity.lc.firewall after an install and after each switch to another version.
+state='/Library/Application Support/EVtivity/Local Controller'
+# The request goes first: one written from now on starts this script again.
+find "$state/firewall" -mindepth 1 -delete
+firewall=/usr/libexec/ApplicationFirewall/socketfilterfw
+"$firewall" --getglobalstate | grep -q 'enabled' || exit 0
+for node in /usr/local/evtivity-lc/releases/*/node/bin/node "$state"/updater/releases/*/node/bin/node; do
+  [ -f "$node" ] || continue
+  "$firewall" --add "$node" > /dev/null
+  "$firewall" --unblockapp "$node" > /dev/null
+done

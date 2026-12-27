@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -39,6 +39,39 @@ async function write(content: unknown): Promise<string> {
 }
 
 describe('loadBootstrap', () => {
+  describe('updates', () => {
+    const load = async (updates: unknown) =>
+      (await loadBootstrap(await write({ ...valid, updates }))).updates;
+
+    it('without a kind names an image, as before the native packages', async () => {
+      expect(await load({ spoolDir: '/updates' })).toEqual({
+        kind: 'image',
+        spoolDir: '/updates',
+        imageRepository: 'ghcr.io/evtivity/evtivity-local-controller',
+      });
+      await expect(load({ spoolDir: '/u', imageRepository: 'Bad Name' })).rejects.toThrow(
+        'updates.imageRepository: must be an image repository',
+      );
+      await expect(load({ spoolDir: '/u', releaseBaseUrl: 'https://a.example' })).rejects.toThrow(
+        BootstrapError,
+      );
+    });
+
+    it('native takes an https release address only', async () => {
+      expect(await load({ kind: 'native', spoolDir: '/updates' })).toEqual({
+        kind: 'native',
+        spoolDir: '/updates',
+        releaseBaseUrl: 'https://github.com/EVtivity/evtivity-local-controller/releases/download',
+      });
+      await expect(
+        load({ kind: 'native', spoolDir: '/u', releaseBaseUrl: 'http://a.example/x' }),
+      ).rejects.toThrow('updates.releaseBaseUrl: must use https://');
+      await expect(
+        load({ kind: 'native', spoolDir: '/u', imageRepository: 'a.example/x' }),
+      ).rejects.toThrow(BootstrapError);
+    });
+  });
+
   describe('per mode (Universal mode plan, Task 2)', () => {
     const universal = {
       identity: 'LC01',
@@ -148,7 +181,8 @@ describe('loadBootstrap', () => {
     const bootstrap = await loadBootstrap(
       join(import.meta.dirname, '../../docker/bootstrap.universal.example.json'),
     );
-    expect(bootstrap.mode).toBe('universal');
+    // Not fixed: the admin page may switch to EVtivity mode. A new store starts in Universal mode.
+    expect(bootstrap.mode).toBeUndefined();
     expect(bootstrap.csmsUrl).toBeUndefined();
     expect(bootstrap.admin?.port).toBe(9443);
   });

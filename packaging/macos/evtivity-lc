@@ -1,0 +1,5 @@
+#!/bin/sh
+# EVtivity Local Controller: the command line and the entry of both services. It runs the package's
+# own copy, so a downloaded release never replaces the updater that can take it back.
+root=/usr/local/evtivity-lc
+exec "$root/package/node/bin/node" --use-system-ca "$root/package/app/dist/native/cli.js" "$@"

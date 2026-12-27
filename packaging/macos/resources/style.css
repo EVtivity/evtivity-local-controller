@@ -1,0 +1,61 @@
+:root {
+  color-scheme: light dark;
+  --text: #0f172a;
+  --muted: #5b6472;
+  --soft: #dcfce7;
+  --code: #f1f5f9;
+  --link: #166534;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --soft: #14351f;
+    --code: #1e293b;
+    --link: #4ade80;
+  }
+}
+body {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--text);
+  font:
+    13px/1.5 -apple-system,
+    sans-serif;
+  background: transparent;
+}
+h1 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+p {
+  margin: 0 0 10px;
+}
+.muted {
+  color: var(--muted);
+}
+ul {
+  margin: 0 0 10px;
+  padding-left: 18px;
+}
+code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--code);
+  font:
+    12px ui-monospace,
+    Menlo,
+    monospace;
+  word-break: break-word;
+}
+.box {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--soft);
+}
+.box p:last-child {
+  margin: 0;
+}
+a {
+  color: var(--link);
+}

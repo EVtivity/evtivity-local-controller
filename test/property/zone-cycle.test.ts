@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Property test of the zone cycle (plan 10.4): 300 random runs of sessions, budget changes,
@@ -7,7 +7,7 @@
 // without an answer may have been applied). Checked at every send and every status:
 // - R8 and I1: a raise never takes the members, each at the most it may hold, over the zone
 //   bound (the lower of the budget and the 40 kW circuit);
-// - I13: a status that says bounded holds the members within the budget;
+// - I13: a status never counts less than the members may hold;
 // - U12: with CSMS transaction limits held at random (set, expiring, cleared), no TxProfile the
 //   controller sends an EVSE exceeds the held limit, and no station maximum exceeds it while the
 //   EVSE's TxProfile is not confirmed (LC01.FR.030).
@@ -90,7 +90,7 @@ const NODE = {
 };
 
 const ZONE = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   hash: 'e'.repeat(64),
   strategy: 'equal_share',
   root: {
@@ -115,7 +115,7 @@ const ZONE = {
           circuitId: 'c1',
           maxPowerKw: RATING_KW,
           loadPriority: 1,
-          minPowerKw: 0,
+          configuredMinPowerKw: 0,
           rateUnit: 'A',
           supportedRateUnits: ['A', 'W'],
           profileId: 100,
@@ -263,11 +263,11 @@ async function runOnce(seed: number): Promise<void> {
       scheduler,
       logger: memoryLogger().logger,
       reportStatus: (status) => {
-        if (status['bounded'] !== true) return;
+        if (status.counted === null) return;
         const total = IDS.reduce((sum, id) => sum + (mayHold.get(id) ?? RATING_KW), 0);
-        if (total > (status['budgetKw'] as number) + 1e-6) {
+        if (total > status.counted.most.kw + 1e-6) {
           failures.push(
-            `bounded status with ${total.toFixed(3)} kW over ${String(status['budgetKw'])}`,
+            `status counts ${String(status.counted.most.kw)} kW, may hold ${total.toFixed(3)} kW`,
           );
         }
       },

@@ -1,9 +1,10 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { DataEnum, MutabilityEnum } from '@evtivity/ocpp-protocol';
 import { OWN_PASSWORDS_KEY, withPassword } from '../csms-link/own-password.js';
 import { readStoredZone, validZone } from '../load-balancer/stored-zone.js';
+import { ZONE_SCHEMA_VERSION } from '@evtivity/load-rules/load-management-zone';
 
 /** Values the device model reads from the bootstrap file and the build. */
 export interface DeviceModelContext {
@@ -18,6 +19,14 @@ export interface DeviceModelContext {
   model: string;
   firmwareVersion: string;
   serialNumber?: string;
+  /** How the controller is installed, which decides the form of an update. */
+  installKind: 'image' | 'native';
+  /** `<os>-<arch>`, as the release archives are named. */
+  platform: string;
+  /** Where a native install takes its releases from. */
+  releaseBaseUrl: string | undefined;
+  /** The version of the installed package, which holds the updater and the release keys. */
+  packageVersion?: string | undefined;
 }
 
 /** Runtime values the device model reports but does not store. */
@@ -457,7 +466,7 @@ const RAW: RawDef[] = [
     dataType: 'MemberList',
     mutability: 'ReadOnly',
     constant: true,
-    value: () => '1',
+    value: () => String(ZONE_SCHEMA_VERSION),
   },
   // A00.FR.404 in EVtivity mode: the CSO name a profile 3 member certificate must name as its
   // O; empty, no check (plan 2026-12-21-conformance-fixes.md, 2.4). The CSMS sets it.
@@ -469,6 +478,42 @@ const RAW: RawDef[] = [
     value: stored(() => ''),
     validate: (v) =>
       v.length > 64 || !/^[\x20-\x7e]*$/.test(v) ? 'printable ASCII, at most 64 characters' : null,
+  },
+  // How a controller update must be named: the CSMS builds the location from these.
+  {
+    component: 'EVtivityLocalController',
+    variable: 'InstallKind',
+    dataType: 'OptionList',
+    mutability: 'ReadOnly',
+    constant: true,
+    valuesList: 'image,native',
+    value: (ctx) => ctx.installKind,
+  },
+  {
+    component: 'EVtivityLocalController',
+    variable: 'Platform',
+    dataType: 'string',
+    mutability: 'ReadOnly',
+    constant: true,
+    value: (ctx) => ctx.platform,
+  },
+  {
+    component: 'EVtivityLocalController',
+    variable: 'ReleaseBaseUrl',
+    dataType: 'string',
+    mutability: 'ReadOnly',
+    constant: true,
+    // Empty for the image, which is named by its repository.
+    value: (ctx) => ctx.releaseBaseUrl ?? '',
+  },
+  {
+    component: 'EVtivityLocalController',
+    variable: 'PackageVersion',
+    dataType: 'string',
+    mutability: 'ReadOnly',
+    constant: true,
+    // Empty for the image. The updater, the launcher and the release keys are of this version.
+    value: (ctx) => ctx.packageVersion ?? '',
   },
   {
     component: 'EVtivityLocalController',

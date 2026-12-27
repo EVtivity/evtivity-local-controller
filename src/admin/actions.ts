@@ -1,7 +1,13 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { membersAtRating, repeatedLifts, type MemberLimitState } from './limit-alarms.js';
+import {
+  membersAtRating,
+  repeatedLifts,
+  withoutStackLevel,
+  zoneBudgetText,
+  type MemberLimitState,
+} from './limit-alarms.js';
 import { X509Certificate, randomInt } from 'node:crypto';
 import type { UpdateFirmwareRequest } from '@evtivity/ocpp-protocol';
 import { LOAD_MANAGEMENT_PROFILE_ID } from '@evtivity/load-rules/load-management-profiles';
@@ -34,6 +40,26 @@ import {
   LOCAL_ZONE_KEY,
 } from '../zone/effective.js';
 
+/** Set while the guided first setup is open: from the first-run code to Finish, never later. */
+export const SETUP_OPEN_KEY = 'lc:setupOpen';
+
+const LOCKED_TEXT =
+  'The bootstrap file sets the CSMS or the mode. Remove mode, csmsUrl, csmsRootCaFile and security from it and restart the controller to set them here.';
+
+const HOST_WANTED =
+  'enter a DNS name, an IPv4 or an IPv6 address, without wss:// and without a port';
+
+/** Why stations cannot connect under this name, or null. */
+function stationHostProblem(name: string | null): string | null {
+  if (name === null) return HOST_WANTED;
+  return loopbackName(name)
+    ? `no station can reach ${name}: it means "this computer" on every computer. Enter the name or the network address of the controller`
+    : null;
+}
+
+const sentence = (text: string): string =>
+  `${text.slice(0, 1).toUpperCase()}${text.slice(1)}${text.endsWith('.') ? '' : '.'}`;
+
 /** The answer to a layout form opened before the last change (review M3). */
 export const STALE_LAYOUT = 'the layout changed since you opened it; open it again';
 import { readStoredZone } from '../load-balancer/stored-zone.js';
@@ -41,6 +67,29 @@ import type { Logger } from '../lib/logger.js';
 import { parseFunctions } from '../device-model/variables.js';
 import { layoutFunctions, powerSharingLabel, setLayoutFunctions } from '../zone/power-sharing.js';
 import type { LayoutDraft } from './layout-editor.js';
+import { OWN_PASSWORDS_KEY } from '../csms-link/own-password.js';
+import { canonicalHost, inUrl, loopbackName, urlHost } from '../lib/host-names.js';
+import {
+  PUBLIC_CA,
+  testCsms,
+  trustComputerCertificates,
+  type PlainProblem,
+} from '../csms-link/connect.js';
+import {
+  SetupCodeError,
+  redeemSetupCode,
+  type SetupBundle,
+  type SetupCodeProblem,
+} from '../setup/setup-code.js';
+import { OWN_SETUP_KEY, type OwnSetup } from '../setup/settings.js';
+import {
+  STATION_CA_KEY,
+  makeStationCertificate,
+  parseStationCa,
+  type StationCa,
+} from '../setup/station-ca.js';
+import { CSMS_CHANGED_KEY, CSMS_IS_ANOTHER } from './csms-change.js';
+import type { StationCertificateKind } from './start.js';
 import type { AdminActions } from './server.js';
 import { admissionLabel, modeLabel } from './ui.js';
 
@@ -67,27 +116,52 @@ export const OFFLINE_VARIABLES: readonly [string, string][] = [
 
 export interface AdminActionDeps {
   mode: ModeState;
+  /** An image controller takes an image digest as its update, a native one a release archive. */
+  installKind: 'image' | 'native';
   deviceModel: DeviceModel;
   store: Store;
   memberList: MemberList;
   admission: Admission;
   members: MemberConnections;
   balancer: LoadBalancer;
-  /** The CSMS of the bootstrap file, when it sets one. */
-  bootstrapCsmsUrl: string | undefined;
+  /** What a bootstrap file written by hand fixes: the CSMS, the EVtivity mode settings. */
+  locks: { csms: boolean; own: boolean };
+  /** The bootstrap file is one `evtivity-lc setup` wrote: its certificate is only a start. */
+  installed: boolean;
   csmsUrl: string | undefined;
+  /** The CA of the CSMS of this run. */
+  csmsCa: string | undefined;
+  /** Why the controller's own station certificate was not renewed, or null. */
+  renewalProblem: () => string | null;
+  /** The stations that charge now: a restart waits for them. */
+  charging: () => Promise<string[]>;
   csmsStatus: () => CsmsStatus;
   queueDepth: () => number;
   /** The store size against its quota and what was dropped (LC.140). */
   storeStatus: () => string;
+  /** One line per store set aside when an update went back (I8). */
+  storesSetAside?: string[];
   /** The controller's key passphrase: the uploaded server key is stored encrypted under it. */
   keyPassphrase: string | undefined;
+  /** The controller's identity at the CSMS in this run. */
+  identity: string;
+  /** EVtivity mode: whether the CSMS accepted the controller, and why the last attempt failed. */
+  ownState: () => { accepted: boolean; problem: PlainProblem | null };
+  /** The address stations connect to, without their identity. */
+  stationUrl: () => string;
+  /** The port the station server listens on. */
+  stationPort: () => number;
   /** The host the station-facing certificate must name (the `OcppLcUrl` host). */
   certificateHost: () => string;
   /** Serves what the store now holds (the station port re-reads `servedServerPairs`). */
   applyServerTls: () => void;
   /** What the station port serves now (`servedServerPairs`, T1). */
-  servedServerPairs: () => readonly { type: string; subject: string; validTo: string }[];
+  servedServerPairs: () => readonly {
+    type: string;
+    subject: string;
+    validTo: string;
+    selfSigned: boolean;
+  }[];
   /** Profile 3 members (profile 3 plan): the station client CA, the rules and the profiles. */
   stationTrust: StationTrust;
   /** The certificate the controller presents to the CSMS for profile 3 members (D1 (a)). */
@@ -187,6 +261,48 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
     if (next === null) return url ?? 'Not set up';
     return `${url === null ? '' : `${url}, `}${next} after a restart`;
   };
+  /** Why a CSMS address or its CA cannot be used, or null. */
+  const csmsProblem = (url: string, ca: string): string | null => {
+    const parsed = URL.parse(url);
+    if (parsed === null || parsed.protocol !== 'wss:') return 'the CSMS URL must use wss://';
+    if (ca === PUBLIC_CA) return null;
+    try {
+      new X509Certificate(ca);
+      return null;
+    } catch (err) {
+      return `the CSMS root CA does not parse (${err instanceof Error ? err.message : 'invalid'})`;
+    }
+  };
+  /** Stores the name the stations connect to; false when the address does not take it. */
+  const setStationHost = async (name: string): Promise<boolean> => {
+    const url = new URL(d.stationUrl());
+    url.hostname = inUrl(name);
+    if (urlHost(url.toString()) !== name) return false;
+    await d.deviceModel.set([
+      {
+        component: { name: 'LocalController' },
+        variable: { name: 'OcppLcUrl' },
+        attributeValue: url.toString(),
+      },
+    ]);
+    return d.certificateHost() === name;
+  };
+  /** Where the certificate the stations see comes from. */
+  const stationCertificateKind = (): StationCertificateKind => {
+    if (!universal()) return 'csms';
+    const uploaded = parseStoredServerTls(d.deviceModel.internal(SERVER_TLS_KEY));
+    const ca = parseStationCa(d.deviceModel.internal(STATION_CA_KEY));
+    if (uploaded !== null) {
+      const leaf = new X509Certificate(uploaded.cert);
+      return ca !== null && leaf.checkIssued(new X509Certificate(ca.cert)) ? 'own' : 'uploaded';
+    }
+    const [served] = d.servedServerPairs();
+    // One that signs itself is what an installation starts with, and no station trusts it. In a
+    // file written by hand it is somebody's choice.
+    return d.installed && served?.selfSigned !== false ? 'none' : 'uploaded';
+  };
+  /** A setup code was used in this run: its settings apply after the restart. */
+  let newSetup = false;
   const actions: AdminActions = {
     powerSharing,
     mode: () => ({
@@ -206,8 +322,13 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       'Connected stations': d.members.stationIds().sort().join(', ') || 'None',
       'Power sharing': powerSharing().replace(/^./, (c) => c.toUpperCase()),
       'Zone budget (kW)': d.balancer.zoneBudgetKw().toFixed(1),
+      'Zone within its budget':
+        powerSharing() === 'on' ? zoneBudgetText(d.balancer.zoneStatus()) : 'Power sharing is off',
       'Queued messages': String(d.queueDepth()),
       Store: d.storeStatus(),
+      ...((d.storesSetAside ?? []).length > 0
+        ? { 'Stores set aside': (d.storesSetAside ?? []).join('; ') }
+        : {}),
       'Station certificate': stationCertificates(),
       'Profile 3': profile3Status(),
       'Refused certificates': refusedCertificates(),
@@ -220,31 +341,148 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       connected: d.members.stationIds().length,
       budgetKw: d.balancer.zoneBudgetKw(),
       queued: d.queueDepth(),
+      withoutStackLevel: withoutStackLevel(d.memberLimits?.() ?? []),
       certificateWarnings: d
         .servedServerPairs()
-        .flatMap((p) => expiring(`${p.type.toUpperCase()} station certificate`, p.validTo)),
+        .flatMap((p) => expiring(`${p.type.toUpperCase()} station certificate`, p.validTo))
+        .concat(
+          d.renewalProblem() === null
+            ? []
+            : [
+                `The controller could not renew its station certificate (${d.renewalProblem() ?? ''}). It tries again every 6 hours. Create it again on the Certificate page.`,
+              ],
+        ),
     }),
     csms: () => {
-      const saved =
-        d.bootstrapCsmsUrl === undefined ? d.deviceModel.internal(CSMS_URL_KEY) : undefined;
+      const saved = d.locks.csms || !universal() ? undefined : d.deviceModel.internal(CSMS_URL_KEY);
       return {
         url: d.csmsUrl ?? null,
-        next: saved === undefined || saved === d.csmsUrl ? null : saved,
-        fromBootstrap: d.bootstrapCsmsUrl !== undefined,
+        // A new CA for the same address is a change like a new address.
+        next:
+          saved === undefined ||
+          (saved === d.csmsUrl && d.deviceModel.internal(CSMS_CA_KEY) === d.csmsCa)
+            ? null
+            : saved,
+        fromBootstrap: d.locks.csms,
       };
     },
     async setCsms(url, caPem) {
-      if (d.bootstrapCsmsUrl !== undefined) return 'the bootstrap file sets the CSMS';
-      const parsed = URL.parse(url);
-      if (parsed === null || parsed.protocol !== 'wss:') return 'the CSMS URL must use wss://';
-      try {
-        new X509Certificate(caPem);
-      } catch (err) {
-        return `the CSMS root CA does not parse (${err instanceof Error ? err.message : 'invalid'})`;
-      }
+      if (d.locks.csms) return 'the bootstrap file sets the CSMS';
+      const problem = csmsProblem(url, caPem);
+      if (problem !== null) return problem;
       await d.deviceModel.setInternal({ [CSMS_URL_KEY]: url, [CSMS_CA_KEY]: caPem });
       return null;
     },
+    async testCsms(url, ca) {
+      const problem = csmsProblem(url, ca);
+      if (problem !== null) return { text: sentence(problem), detail: '' };
+      if (ca === PUBLIC_CA) trustComputerCertificates();
+      return testCsms(url, ca);
+    },
+    async connectEvtivity(address, code, ca) {
+      const said = (about: SetupCodeProblem, message: string, detail = '') => ({
+        about,
+        message,
+        detail,
+      });
+      if (d.locks.own || d.mode.fixedByBootstrap()) {
+        return said('other', LOCKED_TEXT);
+      }
+      trustComputerCertificates();
+      let bundle: SetupBundle;
+      try {
+        bundle = await redeemSetupCode({ address, code, ...(ca === '' ? {} : { ca }) });
+      } catch (err) {
+        if (err instanceof SetupCodeError) return said(err.about, err.message, err.detail);
+        throw err;
+      }
+      const own: OwnSetup = {
+        identity: bundle.identity,
+        csmsUrl: bundle.csmsUrl,
+        csmsCa: bundle.csmsRootCaPem,
+        password: bundle.password,
+      };
+      // Another CSMS, or another controller there: what belongs to the old one is forgotten and its
+      // messages are held at the next start (`forgetOldCsms`), as after a new CSMS address.
+      const same = !universal() && d.csmsUrl === own.csmsUrl && d.identity === own.identity;
+      // One commit: the new mode never starts without its settings.
+      await d.mode.storeNext('evtivity', {
+        [OWN_SETUP_KEY]: JSON.stringify(own),
+        [OWN_PASSWORDS_KEY]: '',
+        [CSMS_CHANGED_KEY]: same ? '' : CSMS_IS_ANOTHER,
+      });
+      newSetup = true;
+      const port = d.stationPort();
+      const results = await d.deviceModel.set(
+        [
+          ['OcppLcUrl', `wss://${bundle.dnsName}:${String(bundle.stationPort)}/ocpp`] as const,
+          // The port that is open now stays when the CSMS names the same one.
+          ...(bundle.stationPort === port
+            ? []
+            : [['OcppLcTlsPort', String(bundle.stationPort)] as const]),
+        ].map(([name, attributeValue]) => ({
+          component: { name: 'LocalController' },
+          variable: { name },
+          attributeValue,
+        })),
+      );
+      for (const r of results) {
+        if (r.attributeStatus !== 'Accepted' && r.attributeStatus !== 'RebootRequired')
+          d.logger.warn({ variable: r.variable.name, status: r.attributeStatus }, 'not taken');
+      }
+      return null;
+    },
+    ownState: () => d.ownState(),
+    locks: () => ({ ...d.locks, mode: d.mode.fixedByBootstrap() }),
+    stations: () => ({
+      url: d.stationUrl(),
+      host: d.certificateHost(),
+      certificate: stationCertificateKind(),
+    }),
+    async createStationCertificate(host) {
+      const name = canonicalHost(host);
+      const wrong = stationHostProblem(name);
+      if (name === null || wrong !== null) return wrong;
+      if (d.keyPassphrase === undefined)
+        return 'the controller has no key passphrase to store the key under';
+      const make = (ca: StationCa | null) =>
+        makeStationCertificate({
+          ca,
+          host: name,
+          passphrase: d.keyPassphrase ?? '',
+          nowMs: d.now(),
+        });
+      const ca = parseStationCa(d.deviceModel.internal(STATION_CA_KEY));
+      let made: ReturnType<typeof make>;
+      try {
+        made = make(ca);
+      } catch (err) {
+        if (ca === null) throw err;
+        // Its key does not open any more (another key passphrase): only a new CA helps.
+        d.logger.error({ err }, 'the station CA cannot sign; a new one is made');
+        made = make(null);
+      }
+      if (!(await setStationHost(name))) return HOST_WANTED;
+      await d.deviceModel.setInternal({
+        [STATION_CA_KEY]: JSON.stringify(made.ca),
+        [SERVER_TLS_KEY]: JSON.stringify(made.tls),
+      });
+      d.applyServerTls();
+      return null;
+    },
+    stationCa: () => parseStationCa(d.deviceModel.internal(STATION_CA_KEY))?.cert ?? null,
+    guide: () => d.deviceModel.internal(SETUP_OPEN_KEY) === '1',
+    async startGuide() {
+      // A controller that has a CSMS is set up, whoever uses a first-run code (a reset account).
+      const open = universal() && d.csmsUrl === undefined && actions.csms().next === null;
+      if (open) await d.deviceModel.setInternal({ [SETUP_OPEN_KEY]: '1' });
+      return open;
+    },
+    endGuide: () => d.deviceModel.setInternal({ [SETUP_OPEN_KEY]: '' }),
+    restart: () => d.restart('OnIdle'),
+    charging: async () => (await d.charging()).length,
+    restartNeeded: () =>
+      newSetup || d.mode.nextMode() !== d.mode.controllerMode() || actions.csms().next !== null,
     members: () => ({
       admission: d.admission.kind(),
       list: d.memberList.list(),
@@ -348,18 +586,22 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
     async clearBudgetCap() {
       await d.balancer.onBudgetClear({ chargingProfileId: LOAD_MANAGEMENT_PROFILE_ID });
     },
-    async setServerTls(certPem, keyPem, passphrase) {
+    async setServerTls(certPem, keyPem, passphrase, host) {
       if (d.keyPassphrase === undefined)
         return 'the controller has no key passphrase to store the key under';
+      const name = host === undefined ? undefined : canonicalHost(host);
+      const wrong = name === undefined ? null : stationHostProblem(name);
+      if (name === null || wrong !== null) return wrong;
       const result = checkServerTls({
         certPem,
         keyPem,
         ...(passphrase === '' ? {} : { keyPassphrase: passphrase }),
-        host: d.certificateHost(),
+        host: name ?? d.certificateHost(),
         nowMs: d.now(),
         storePassphrase: d.keyPassphrase,
       });
       if (!result.ok) return result.problem;
+      if (name !== undefined && !(await setStationHost(name))) return HOST_WANTED;
       await d.deviceModel.setInternal({ [SERVER_TLS_KEY]: JSON.stringify(result.tls) });
       d.applyServerTls();
       return null;
@@ -488,6 +730,7 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       d.heldChanged();
       return deleted;
     },
+    installKind: () => d.installKind,
     async requestUpdate(location, force) {
       // The forced install carries the controller's own customData (FirmwareUpdate reads it).
       const customData = force

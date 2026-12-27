@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { X509Certificate, createPrivateKey } from 'node:crypto';
@@ -24,6 +24,8 @@ export interface ServedPair extends ServerPair {
   type: string;
   subject: string;
   validTo: string;
+  /** Signed by itself, as the one an installation starts with. */
+  selfSigned: boolean;
 }
 
 function leafOf(chain: string): X509Certificate | null {
@@ -48,7 +50,8 @@ export function pairOf(pair: ServerPair): ServedPair | null {
     });
     const type = key.asymmetricKeyType;
     if (type === undefined || !leaf.checkPrivateKey(key)) return null;
-    return { ...pair, type, subject: leaf.subject, validTo: leaf.validTo };
+    const selfSigned = leaf.subject === leaf.issuer;
+    return { ...pair, type, subject: leaf.subject, validTo: leaf.validTo, selfSigned };
   } catch {
     // fail-closed: a key that does not open is never served.
     return null;

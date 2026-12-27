@@ -1,0 +1,18 @@
+<service>
+  <id>@ID@</id>
+  <name>@NAME@</name>
+  <description>@DESCRIPTION@</description>
+  <executable>%BASE%\..\package\node\node.exe</executable>
+  <arguments>--use-system-ca "%BASE%\..\package\app\dist\native\cli.js" @COMMAND@</arguments>
+  <!-- Every end that nobody asked for starts it again: the command then ends with an error. -->
+  <onfailure action="restart" delay="2 sec"/>
+  <resetfailure>1 hour</resetfailure>
+  <stoptimeout>35 sec</stoptimeout>
+  <startmode>Manual</startmode>
+  <workingdirectory>%ProgramData%\EVtivity\Local Controller\@FOLDER@</workingdirectory>
+  <logpath>%ProgramData%\EVtivity\Local Controller\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>7</keepFiles>
+  </log>
+</service>

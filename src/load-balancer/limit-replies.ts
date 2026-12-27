@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { AppliedAllocation } from '@evtivity/load-rules/load-limit-records';
@@ -38,7 +38,8 @@ export function entryAfterReply(
   const unit: ChargingRateUnit = command.watts === true ? 'W' : 'A';
   const rejected = entry.rejectedUnits ?? [];
   const rejectedUnits =
-    reply === 'accepted' ? rejected.filter((u) => u !== unit) : [...new Set([...rejected, unit])];
+    // The unit refused last stands last: the next try takes the other.
+    [...rejected.filter((u) => u !== unit), ...(reply === 'accepted' ? [] : [unit])];
   const next: AppliedAllocation = { ...entry, limit };
   delete next.rejectedUnits;
   if (rejectedUnits.length > 0) next.rejectedUnits = rejectedUnits;
@@ -46,4 +47,16 @@ export function entryAfterReply(
     next.acceptedUnits = [...new Set([...(entry.acceptedUnits ?? []), unit])];
   }
   return next;
+}
+
+/**
+ * A member's entry after its boot, as the CSMS records it: its limit counts as lost. A station that
+ * prefers W gets it once more, because a boot may bring a firmware that takes it.
+ */
+export function entryAfterBoot(entry: AppliedAllocation, prefersWatts: boolean): AppliedAllocation {
+  const next = { ...entry, limit: limitTransition(entry.limit, { type: 'boot' }) };
+  if (!prefersWatts || entry.rejectedUnits === undefined) return next;
+  const others = entry.rejectedUnits.filter((u) => u !== 'W');
+  delete next.rejectedUnits;
+  return others.length === 0 ? next : { ...next, rejectedUnits: others };
 }

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // The zone cycle with CSMS transaction limits the controller holds (OCA LC01.FR.030, safety spec
@@ -69,7 +69,7 @@ function member(n: number, evses = 1): Record<string, unknown> {
     circuitId: 'c1',
     maxPowerKw: 22 * evses,
     loadPriority: 1,
-    minPowerKw: 0,
+    configuredMinPowerKw: 0,
     rateUnit: 'A',
     supportedRateUnits: ['A', 'W'],
     profileId: 100,
@@ -94,7 +94,7 @@ function member(n: number, evses = 1): Record<string, unknown> {
 
 function zone(firstEvses = 1): Record<string, unknown> {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     hash: 'f'.repeat(64),
     strategy: 'equal_share',
     root: {

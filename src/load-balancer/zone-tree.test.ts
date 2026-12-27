@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -78,5 +78,43 @@ describe('liveZoneTree reading age (review: metering keys)', () => {
   it('counts a session with no reading at the ceiling once the maximum age has passed', () => {
     expect(drawAt(charging(null), READING_MAX_AGE_MS)).toBe(0);
     expect(drawAt(charging(null), READING_MAX_AGE_MS + 1)).toBe(22);
+  });
+});
+
+describe('liveZoneTree minimum of a station with AC and DC', () => {
+  const mixed = {
+    ...STATION,
+    hasDcEvse: true,
+    configuredMinPowerKw: 20,
+    stationEvses: [
+      { evseNumber: 1, unitId: null, kind: 'ac', ratingA: 32, ratingKw: 22 },
+      { evseNumber: 2, unitId: null, kind: 'dc', ratingA: 0, ratingKw: 50 },
+    ],
+  } as unknown as StationPowerInfo;
+  const start = (state: ZoneState, evse: number): void => {
+    state.observeCall(
+      'CS1',
+      'TransactionEvent',
+      {
+        eventType: 'Started',
+        transactionInfo: { transactionId: `T${String(evse)}` },
+        evse: { id: evse },
+      },
+      0,
+    );
+  };
+  const minimum = (station: StationPowerInfo, evses: number[]): number => {
+    const state = new ZoneState();
+    for (const evse of evses) start(state, evse);
+    const root = { ...ROOT, stations: [station] };
+    const [live] = liveZoneTree(root, state, 100, new Set(), 0, () => false);
+    return live?.stations[0]?.minPowerKw ?? Number.NaN;
+  };
+
+  it('follows the running sessions', () => {
+    expect(minimum(mixed, [])).toBe(20);
+    expect(minimum(mixed, [1])).toBe(0);
+    expect(minimum(mixed, [1, 2])).toBe(20);
+    expect(minimum({ ...mixed, hasDcEvse: false }, [])).toBe(0);
   });
 });

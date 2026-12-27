@@ -1,14 +1,28 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { fork, type ChildProcess } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
-import { rmSync } from 'node:fs';
+import Database from 'better-sqlite3-multiple-ciphers';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from 'node:fs';
 import { createLogger } from './lib/logger.js';
-import { createTestPki } from './testing/pki.js';
+import { loadBootstrap } from './lib/bootstrap.js';
+import { loadKeys } from './lib/keys.js';
+import { SCHEMA_VERSION } from './store/schema.js';
+import { createTestPki, type TestPki } from './testing/pki.js';
+import { freePort } from './testing/station.js';
 import { main, packageVersion, run } from './main.js';
 
 const fixture = join(import.meta.dirname, '../test/fixtures/bootstrap/valid-profile2.json');
@@ -178,5 +192,198 @@ describe('main', () => {
       rmSync(pki.dir, { recursive: true, force: true });
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  describe('with a real store', () => {
+    let dir: string;
+    let pki: TestPki;
+    let child: ChildProcess | undefined;
+    const passphrase = 'launcher-passphrase-1';
+
+    async function universalBootstrap(more: object = {}): Promise<string> {
+      dir = await mkdtemp(join(tmpdir(), 'lc-main-'));
+      pki = createTestPki();
+      await writeFile(join(dir, 'passphrase'), `${passphrase}\n`);
+      const path = join(dir, 'bootstrap.json');
+      await writeFile(
+        path,
+        JSON.stringify({
+          identity: 'LC01',
+          stationListen: { host: '127.0.0.1', port: await freePort() },
+          healthPort: await freePort(),
+          admin: { enabled: false },
+          stationTls: {
+            certificateFile: pki.files.lcServerCert,
+            keyFile: pki.encryptedKeyFile(pki.lcServerKey, passphrase, 'srv'),
+          },
+          storeFile: join(dir, 'lc.db'),
+          keys: {
+            provider: 'file',
+            passphraseFile: join(dir, 'passphrase'),
+            storeKeyFile: pki.encryptedKeyFile(pki.lcClientKey, passphrase, 'store'),
+          },
+          ...more,
+        }),
+      );
+      return path;
+    }
+
+    afterEach(async () => {
+      child?.kill('SIGKILL');
+      child = undefined;
+      rmSync(pki.dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    it('exits 65 for a store newer than this version, 1 for any other start error', async () => {
+      const path = await universalBootstrap();
+      const bootstrap = await loadBootstrap(path);
+      const store = new Database(bootstrap.storeFile);
+      store.pragma(`cipher='sqlcipher'`);
+      store.pragma('legacy=4');
+      store.pragma(`key="x'${(await loadKeys(bootstrap)).storeKey.toString('hex')}'"`);
+      store.pragma(`user_version = ${String(SCHEMA_VERSION + 1)}`);
+      store.close();
+      const { lines, logger } = capturingLogger();
+      expect(await main({ LC_BOOTSTRAP_FILE: path }, logger, () => undefined)).toBe(65);
+      expect(JSON.stringify(lines())).toContain('is newer than');
+      await writeFile(join(dir, 'passphrase'), 'another\n');
+      expect(await main({ LC_BOOTSTRAP_FILE: path }, logger, () => undefined)).toBe(1);
+    });
+
+    describe('in a container (no launcher)', () => {
+      const spool = (): string => join(dir, 'updates');
+      async function container(): Promise<{
+        path: string;
+        open: (file?: string) => Database.Database;
+      }> {
+        const path = await universalBootstrap({ updates: { spoolDir: 'updates' } });
+        mkdirSync(spool());
+        const { storeKey } = await loadKeys(await loadBootstrap(path));
+        return {
+          path,
+          open: (file = join(dir, 'lc.db')) => {
+            const db = new Database(file);
+            db.pragma(`cipher='sqlcipher'`);
+            db.pragma('legacy=4');
+            db.pragma(`key="x'${storeKey.toString('hex')}'"`);
+            return db;
+          },
+        };
+      }
+      /** One run of this image, stopped as soon as it is up. */
+      const runs = async (path: string, keepMs?: number, forMs = 0): Promise<number> =>
+        main(
+          { LC_BOOTSTRAP_FILE: path },
+          capturingLogger().logger,
+          (stop) =>
+            setTimeout(() => {
+              stop('test');
+            }, forMs),
+          keepMs,
+        );
+      const schema = (db: Database.Database): unknown =>
+        db.pragma('user_version', { simple: true });
+      const setAside = (): string[] =>
+        readdirSync(dir).filter((n) => n.startsWith('store-set-aside'));
+
+      it('comes back over the store a newer image changed, with the messages that one took', async () => {
+        const { path, open } = await container();
+        expect(await runs(path)).toBe(0);
+        // What the newer image does: the copy first, then the new format, then its messages.
+        const copy = join(dir, `store-snapshot-schema-${String(SCHEMA_VERSION)}`);
+        mkdirSync(copy);
+        const newer = open();
+        newer.pragma('wal_checkpoint(TRUNCATE)');
+        copyFileSync(join(dir, 'lc.db'), join(copy, 'lc.db'));
+        newer.exec(
+          "INSERT INTO offline_queue (station_id, seq, action, payload, enqueued_at) VALUES ('CS01', 1, 'TransactionEvent', '{}', 1)",
+        );
+        newer.pragma(`user_version = ${String(SCHEMA_VERSION + 1)}`);
+        newer.close();
+        expect(await runs(path)).toBe(0);
+        const back = open();
+        expect(schema(back)).toBe(SCHEMA_VERSION);
+        expect(back.prepare('SELECT station_id FROM offline_queue').pluck().all()).toEqual([
+          'CS01',
+        ]);
+        back.close();
+        expect(setAside()).toHaveLength(1);
+        expect(existsSync(copy)).toBe(false);
+        expect(existsSync(join(spool(), 'store-refused.json'))).toBe(false);
+      });
+
+      it('says that it cannot use the store: a downgrade, and a copy that did not fit', async () => {
+        const { path, open } = await container();
+        expect(await runs(path)).toBe(0);
+        const why = (): unknown =>
+          JSON.parse(readFileSync(join(spool(), 'store-refused.json'), 'utf8'));
+        let db = open();
+        db.pragma(`user_version = ${String(SCHEMA_VERSION + 1)}`);
+        db.close();
+        // No copy of a change that is over: the store stays as it is.
+        expect(await runs(path)).toBe(65);
+        expect(why()).toMatchObject({ why: 'schema' });
+        expect(setAside()).toEqual([]);
+
+        db = open();
+        db.pragma(`user_version = ${String(SCHEMA_VERSION - 1)}`);
+        db.close();
+        // A leftover that cannot be removed stands for a disk without room.
+        const work = join(dir, `store-snapshot-schema-${String(SCHEMA_VERSION - 1)}.tmp`);
+        mkdirSync(join(work, 'x'), { recursive: true });
+        chmodSync(work, 0o500);
+        try {
+          expect(await runs(path)).toBe(1);
+          expect(why()).toMatchObject({ why: 'copy' });
+        } finally {
+          chmodSync(work, 0o700);
+        }
+        db = open();
+        expect(schema(db)).toBe(SCHEMA_VERSION - 1);
+        db.close();
+      });
+
+      it('copies the store before a change, and drops the copy once it has run for a while', async () => {
+        const { path, open } = await container();
+        expect(await runs(path)).toBe(0);
+        const db = open();
+        db.pragma(`user_version = ${String(SCHEMA_VERSION - 1)}`);
+        db.close();
+        const copy = join(dir, `store-snapshot-schema-${String(SCHEMA_VERSION - 1)}`);
+        expect(await runs(path)).toBe(0);
+        const kept = open(join(copy, 'lc.db'));
+        expect(schema(kept)).toBe(SCHEMA_VERSION - 1);
+        kept.close();
+        // The same image again copies nothing over it; after its time the copy goes.
+        expect(await runs(path, 20, 300)).toBe(0);
+        expect(existsSync(copy)).toBe(false);
+      });
+    });
+
+    it.each(['a shutdown message', 'a closed channel'])('stops cleanly on %s', async (how) => {
+      const path = await universalBootstrap();
+      const started = fork(join(import.meta.dirname, 'main.ts'), {
+        execArgv: ['--import', 'tsx'],
+        env: { ...process.env, LC_BOOTSTRAP_FILE: path },
+        stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
+      });
+      child = started;
+      let output = '';
+      const exited = new Promise<number | null>((resolve) => started.once('exit', resolve));
+      await new Promise<void>((resolve, reject) => {
+        started.once('exit', () => {
+          reject(new Error(output));
+        });
+        started.stdout?.on('data', (chunk: Buffer) => {
+          output += chunk.toString('utf8');
+          if (output.includes('local controller running')) resolve();
+        });
+      });
+      if (how === 'a closed channel') started.disconnect();
+      else started.send({ type: 'shutdown' });
+      expect(await exited).toBe(0);
+      expect(output).toContain('local controller stopping');
+    });
   });
 });

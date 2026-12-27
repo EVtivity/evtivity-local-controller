@@ -1,10 +1,11 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import {
   LOAD_MANAGEMENT_PROFILE_ID,
   LOAD_MANAGEMENT_STACK_LEVEL,
 } from '@evtivity/load-rules/load-management-profiles';
+import { STACK_LEVEL_UNKNOWN } from '@evtivity/load-rules/load-management-zone';
 import type { MemberCircuit } from './csms-tx-profiles.js';
 import type { LimitConfirmations } from './limit-confirmation.js';
 import type { LimitProfileIds } from './limit-profile-ids.js';
@@ -37,7 +38,7 @@ import { LOCAL_GENERATION_PROFILE_ID } from './takeover.js';
  */
 
 export type RatingReason =
-  | 'level-unknown'
+  | typeof STACK_LEVEL_UNKNOWN
   | 'unconfirmed'
   | 'lifting'
   | 'waiting'
@@ -78,7 +79,7 @@ export type RatingCounting = 'none' | 'reread' | 'lasting';
 
 const REREAD: ReadonlySet<RatingReason> = new Set(['unconfirmed', 'lifting', 'waiting']);
 const LASTING: ReadonlySet<RatingReason> = new Set([
-  'level-unknown',
+  STACK_LEVEL_UNKNOWN,
   'foreign-top',
   'smart-charging-off',
   'network-change',
@@ -128,7 +129,7 @@ export function memberLimitView(
   const confirmation = src.confirmations.viewState(stationId);
   const markers = src.markers.viewActive(stationId);
   const reasons: RatingReason[] = [];
-  if (level === null) reasons.push('level-unknown');
+  if (level === null) reasons.push(STACK_LEVEL_UNKNOWN);
   else if (level === undefined) reasons.push('unconfirmed');
   if (confirmation.foreignTop) reasons.push('foreign-top');
   else if (!confirmation.confirmed && level !== undefined && level !== null) {

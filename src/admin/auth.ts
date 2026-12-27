@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -12,6 +12,9 @@ export const ADMIN_ACCOUNT_KEY = 'lc:adminAccountEnc';
 export const ADMIN_USER = 'admin';
 /** Store key of the last LC_ADMIN_RESET value acted on (one reset per value). */
 export const ADMIN_RESET_KEY = 'lc:adminResetValue';
+/** Store key of the one session the guided setup carries over its restart. */
+export const CARRIED_SESSION_KEY = 'lc:adminSessionOnce';
+export const CARRIED_SESSION_MS = 10 * 60_000;
 export const SESSION_IDLE_MS = 15 * 60_000;
 export const SESSION_ABSOLUTE_MS = 8 * 60 * 60_000;
 export const FIRST_RUN_CODE_TTL_MS = 24 * 60 * 60_000;
@@ -46,6 +49,8 @@ export interface AdminSession {
   csrf: string;
   createdAtMs: number;
   lastSeenAtMs: number;
+  /** Made with the first-run code: the guided setup does not ask for the password again. */
+  firstRun?: true;
 }
 
 export type SignInResult =
@@ -133,7 +138,7 @@ export class AdminAuth {
 
   /** Removes the account: a new first run follows. */
   async reset(): Promise<void> {
-    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '' });
+    await this.#store.setInternal({ [ADMIN_ACCOUNT_KEY]: '', [CARRIED_SESSION_KEY]: '' });
     this.#sessions.clear();
   }
 
@@ -249,16 +254,62 @@ export class AdminAuth {
       return { ok: false, reason: 'invalid' };
     }
     this.#refund(address, reserved);
+    return { ok: true, ...this.#open(user) };
+  }
+
+  #open(account: string): { token: string; session: AdminSession } {
     const token = randomBytes(32).toString('base64url');
     const now = this.#now();
     const session: AdminSession = {
-      account: user,
+      account,
       csrf: randomBytes(32).toString('base64url'),
       createdAtMs: now,
       lastSeenAtMs: now,
     };
     this.#sessions.set(digest(token), session);
-    return { ok: true, token, session };
+    return { token, session };
+  }
+
+  /**
+   * Signs in the person who just used the first-run code and chose the password. Without a guide to
+   * go through (the controller is set up) it is a session like every other.
+   */
+  openFirstRun(guide: boolean): { token: string; session: AdminSession } {
+    const opened = this.#open(ADMIN_USER);
+    if (guide) opened.session.firstRun = true;
+    return opened;
+  }
+
+  /**
+   * Keeps this one session over the restart that ends the guided setup: its hash, for ten minutes,
+   * for one start. Every other restart signs everyone out. From here on it types the password for a
+   * change like every session. A password change, a reset and a sign-out end it too.
+   */
+  async carryOver(token: string | undefined): Promise<void> {
+    const session = this.session(token);
+    if (token === undefined || session?.firstRun !== true) return;
+    delete session.firstRun;
+    await this.#store.setInternal({
+      [CARRIED_SESSION_KEY]: JSON.stringify({ digest: digest(token), session, atMs: this.#now() }),
+    });
+  }
+
+  /** At the start: takes the carried session, once. */
+  async resumeSession(): Promise<void> {
+    const text = this.#store.internal(CARRIED_SESSION_KEY);
+    if (text === undefined || text === '') return;
+    await this.#store.setInternal({ [CARRIED_SESSION_KEY]: '' });
+    const {
+      digest: key,
+      session,
+      atMs,
+    } = JSON.parse(text) as {
+      digest: string;
+      session: AdminSession;
+      atMs: number;
+    };
+    const age = this.#now() - atMs;
+    if (this.hasAccount() && age >= 0 && age < CARRIED_SESSION_MS) this.#sessions.set(key, session);
   }
 
   /** The session of a cookie token, or null when unknown or expired (idle or absolute). */
@@ -279,8 +330,11 @@ export class AdminAuth {
     return session;
   }
 
-  signOut(token: string | undefined): void {
-    if (token !== undefined) this.#sessions.delete(digest(token));
+  async signOut(token: string | undefined): Promise<void> {
+    if (token === undefined) return;
+    this.#sessions.delete(digest(token));
+    if ((this.#store.internal(CARRIED_SESSION_KEY) ?? '') !== '')
+      await this.#store.setInternal({ [CARRIED_SESSION_KEY]: '' });
   }
 
   /** Checks the password of the signed-in account again (a mode switch, a forced action). */
@@ -305,6 +359,7 @@ export class AdminAuth {
     if (problem !== null) return { problem };
     await this.#store.setInternal({
       [ADMIN_ACCOUNT_KEY]: JSON.stringify({ user: ADMIN_USER, hash: await hashPassword(next) }),
+      [CARRIED_SESSION_KEY]: '',
     });
     this.#sessions.clear();
     return 'ok';

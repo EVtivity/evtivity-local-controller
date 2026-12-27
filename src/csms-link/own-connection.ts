@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import {
@@ -16,7 +16,13 @@ import { parseFrame } from '../lib/frames.js';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { HandlerResult, OwnLink } from '../own-handlers/index.js';
-import { connectCsms, failureFields, type CsmsAuth } from './connect.js';
+import {
+  connectCsms,
+  failureFields,
+  plainFailure,
+  type PlainProblem,
+  type CsmsAuth,
+} from './connect.js';
 import { closeSocket, keepalive } from './keepalive.js';
 
 /** Reconnect backoff of the own connection: doubling from 2 s to 5 min, with jitter (plan 10.3). */
@@ -64,6 +70,7 @@ export interface OwnConnectionOptions {
 export class OwnConnection implements OwnLink {
   readonly #o: OwnConnectionOptions;
   readonly #correlator: Correlator;
+  #problem: PlainProblem | null = null;
   #socket: WebSocket | undefined;
   #enabled = false;
   #connecting = false;
@@ -95,6 +102,11 @@ export class OwnConnection implements OwnLink {
     if (this.#socket !== undefined) closeSocket(this.#socket, this.#o.scheduler, 1000, reason);
   }
 
+  /** Why the last attempt did not open; null once one did. */
+  problem(): PlainProblem | null {
+    return this.#problem;
+  }
+
   call(action: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const socket = this.#socket;
     if (socket === undefined) return Promise.reject(new NotConnectedError());
@@ -119,6 +131,7 @@ export class OwnConnection implements OwnLink {
     this.#connecting = false;
     if (result.ok) this.#o.onAuth(true);
     else if (result.reason === 'unauthorized') this.#o.onAuth(false);
+    this.#problem = result.ok ? null : plainFailure(result);
     if (!result.ok) {
       this.#o.logger.warn(failureFields(result), 'own CSMS connection failed');
       this.#scheduleRetry();

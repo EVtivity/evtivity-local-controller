@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { clearCredentials } from '../credentials-cache/index.js';
@@ -10,6 +10,12 @@ import { clearHeldCsmsLimits } from '../zone/csms-tx-profiles.js';
 
 /** The store key of the mode and CSMS address the stored CSMS data came from. */
 export const DATA_CSMS_KEY = 'lc:dataCsmsUrl';
+/** What a setup left for `forgetOldCsms` to do, in the commit that stored its settings. */
+export const CSMS_CHANGED_KEY = 'lc:csmsChanged';
+/** The settings are for another CSMS, or another controller there. */
+export const CSMS_IS_ANOTHER = '1';
+/** A new `setup` of the bootstrap file: another address means another CSMS, in every mode. */
+export const CSMS_COMPARE = 'compare';
 
 /**
  * At the start, before anything reads the store: when the CSMS address is not the one the stored
@@ -19,7 +25,10 @@ export const DATA_CSMS_KEY = 'lc:dataCsmsUrl';
  * The controller's own limits stay. Every step may run again: the address is stored last.
  *
  * It runs when either address was used in Universal mode, a mode switch included. EVtivity mode
- * alone works with one CSMS, so a new address there is that CSMS under another name.
+ * alone works with one CSMS, so a new address in the bootstrap file is that CSMS under another
+ * name. A setup is a decision for a CSMS and leaves CSMS_CHANGED_KEY in its own commit; clearing it
+ * is the last step here, so a power cut anywhere in between only repeats the cleanup. Doing it here,
+ * after the restart, also covers the messages that came between the code and the restart.
  */
 export async function forgetOldCsms(
   store: Store,
@@ -36,12 +45,14 @@ export async function forgetOldCsms(
   const href = url.href.replace(/\/$/, '');
   const current = `${mode} ${href}`;
   const stored = deviceModel.internal(DATA_CSMS_KEY);
-  if (stored === current) return;
+  const mark = deviceModel.internal(CSMS_CHANGED_KEY) ?? '';
+  if (stored === current && mark === '') return;
   const [storedMode, storedHref] = stored?.split(' ') ?? [];
   if (
-    storedHref !== undefined &&
-    storedHref !== href &&
-    (mode === 'universal' || storedMode === 'universal')
+    mark === CSMS_IS_ANOTHER ||
+    (storedHref !== undefined &&
+      storedHref !== href &&
+      (mark === CSMS_COMPARE || mode === 'universal' || storedMode === 'universal'))
   ) {
     const kept = await store.holdAllQueued();
     await store.clearAuthCache();
@@ -53,5 +64,5 @@ export async function forgetOldCsms(
       'new CSMS address: data of the old CSMS cleared, its waiting messages kept as refused messages',
     );
   }
-  await deviceModel.setInternal({ [DATA_CSMS_KEY]: current });
+  await deviceModel.setInternal({ [DATA_CSMS_KEY]: current, [CSMS_CHANGED_KEY]: '' });
 }

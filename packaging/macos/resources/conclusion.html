@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!--style-->
+  </head>
+  <body>
+    <h1>The Local Controller is installed</h1>
+    <div class="box">
+      <p>
+        The browser opens the admin page. It guides you through the setup: the password, your CSMS
+        and the stations.
+      </p>
+      <p>
+        The browser warns about the certificate of the page. That is expected: this Mac made it.
+        Continue to the page.
+      </p>
+      <p>
+        Closed it? Open <a href="https://localhost:9443/">https://localhost:9443/</a>. It asks for
+        the first-run code, which Terminal shows with:
+      </p>
+      <p>
+        <code
+          >sudo cat "/Library/Application Support/EVtivity/Local
+          Controller/data/admin-first-run-code"</code
+        >
+      </p>
+    </div>
+    <p class="muted">
+      A Mac that goes to sleep disconnects the stations: turn on "Prevent automatic sleeping when
+      the display is off" in System Settings &gt; Energy. Remove the controller with
+      <code>sudo evtivity-lc uninstall</code>.
+    </p>
+  </body>
+</html>

@@ -1,0 +1,102 @@
+# Installs the packages on real build hosts, started by hand: macOS and Windows (not released yet;
+# no container runs them) and Linux in containers. Everything is built here with keys made in the
+# run, so nothing of it can be released.
+name: Installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NO_COLOR: '1'
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: packaging/linux/smoke.sh
+
+  macos:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+        mode: [universal, evtivity]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+      - run: node packaging/smoke/prepare.mjs "$RUNNER_TEMP/releases" darwin-arm64
+      - run: packaging/macos/check.sh "$RUNNER_TEMP/releases/pages/v9.0.1/evtivity-lc-9.0.1-arm64.pkg"
+      - name: Install, upgrade, break and remove
+        run: |
+          mkdir "$RUNNER_TEMP/test" && cd "$RUNNER_TEMP/test"
+          tar -xzf ../releases/pages/v9.0.1/evtivity-lc-9.0.1-darwin-arm64.tar.gz
+          cp ../releases/smoke.mjs . && ln -s app/node_modules node_modules
+          sudo ./node/bin/node smoke.mjs "$RUNNER_TEMP/releases" ${{ matrix.mode }}
+
+  windows-build:
+    name: Windows installers
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis > /dev/null
+      - run: npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+      - run: node packaging/smoke/prepare.mjs "$RUNNER_TEMP/releases" win-${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/releases
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    name: ${{ matrix.runner }} ${{ matrix.mode }}
+    needs: windows-build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025, windows-11-arm]
+        mode: [universal, evtivity]
+        include:
+          - arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: releases
+      - name: Install, upgrade, break and remove
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory test | Out-Null
+          Set-Location test
+          & "$env:SystemRoot\System32\tar.exe" -xzf ..\releases\pages\v9.0.1\evtivity-lc-9.0.1-win-${{ matrix.arch }}.tar.gz
+          Copy-Item ..\releases\smoke.mjs .
+          New-Item -ItemType Junction -Path node_modules -Target app\node_modules | Out-Null
+          .\node\node.exe smoke.mjs (Resolve-Path ..\releases) ${{ matrix.mode }}
+          exit $LASTEXITCODE

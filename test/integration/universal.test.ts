@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Universal mode (the design plan): a whole controller in-process
@@ -865,7 +865,7 @@ describe.each(MODES)('$name mode', (mode) => {
       id: string,
       protocol: string,
       profiles: { evse: number; profile: Record<string, unknown> }[] = [],
-      topLevel?: number,
+      topLevel?: number | null,
     ): Promise<{ socket: WebSocket; station: SimStation }> {
       const joined = await station(id, protocol);
       if (!joined.ok) throw new Error(`${id} refused`);
@@ -878,6 +878,31 @@ describe.each(MODES)('$name mode', (mode) => {
         }),
       };
     }
+
+    it('U16: a charger that reports no highest stack level is named on the Status page and gets its limit once', async () => {
+      lc = await startZone(localZone(), undefined, ['CS01', 'CS02'], true);
+      const one = await sim('CS01', 'ocpp2.1', [], null);
+      await sim('CS02', 'ocpp2.1');
+      await waitFor(
+        () => one.station.calls.filter((c) => c.action === 'GetVariables').length >= 2,
+        'the stack level asked for again',
+        60_000,
+      );
+      // 30 s are four cycles: one limit before the first answer, one once the level is unknown.
+      expect(one.station.limitsA().length).toBeLessThanOrEqual(2);
+      // `startZone` gives only the Universal mode controller an admin page.
+      if (mode.name !== 'universal') return;
+      const client = new AdminClient(lc.controller.adminPort ?? 0, pki.caCert);
+      const code = readFileSync(join(lc.dir, 'admin-first-run-code'), 'utf8').trim();
+      const password = 'a-long-admin-password-1';
+      await client.send('POST', '/setup', { code, password });
+      await client.send('POST', '/sign-in', { user: 'admin', password });
+      const { body } = await client.send('GET', '/');
+      expect(body).toContain('CS01: This charger does not report its highest stack level');
+      expect(body).not.toContain('CS02: This charger');
+      // 22 kW against the idle zone's own capacity: the page says how the zone counts.
+      expect(body).toContain('Zone within its budget</th><td>');
+    }, 90_000);
 
     it('R2-H1: a clear by an unknown id with station maximum criteria goes out only after the other member makes room', async () => {
       lc = await startZone(localZone(), undefined, ['CS01', 'CS02']);

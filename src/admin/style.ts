@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 /**
@@ -116,7 +116,7 @@ details[open] > summary{margin-bottom:var(--s4)}
 .confirm-box{padding:var(--s4);border:1px solid var(--danger);border-radius:var(--radius);background:var(--danger-soft)}
 
 /* The space above a block that follows another one in a card */
-.more,.confirm,* + .empty-state,form + .hint,.table-wrap + p,.hint + .note{margin-top:var(--s4)}
+.more,.confirm,* + .empty-state,form + .hint,.table-wrap + p,.hint + .note,.hint + .table-wrap,.hint + p,.choices + p,form + p,p + .card{margin-top:var(--s4)}
 
 /* Tables */
 .table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius)}
@@ -149,6 +149,32 @@ tbody tr:hover > *{background:color-mix(in srgb,var(--subtle) 60%,transparent)}
 .auth h1{font-size:20px;line-height:28px;margin-bottom:var(--s4)}
 .auth .btn{width:100%}
 
+/* Guided setup */
+.setup{max-width:640px}
+.setup .lead{margin:0 0 var(--s5)}
+.setup h1{font-size:22px;line-height:30px;margin-bottom:var(--s2)}
+.steps{display:flex;gap:var(--s2);margin:0 0 var(--s5);padding:0;list-style:none}
+.steps li{flex:1 1 0;padding-top:var(--s2);border-top:3px solid var(--border);color:var(--muted);font-size:13px;font-weight:500}
+.steps .done{border-color:var(--primary)}
+.steps .todo[aria-current]{border-color:var(--primary);color:var(--text);font-weight:600}
+.later{text-align:center}
+.choices{display:grid;gap:var(--s3);margin:0;padding:0;list-style:none}
+.choices a{display:flex;flex-direction:column;gap:var(--s1);padding:var(--s4) var(--s5);border:1px solid var(--control);border-radius:var(--radius);color:var(--text);text-decoration:none}
+.choices a:hover{border-color:var(--primary);background:var(--primary-soft)}
+.copy{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s2);margin:0 0 var(--s4);padding:var(--s2) var(--s2) var(--s2) var(--s4);border:1px solid var(--border);border-radius:var(--radius);background:var(--subtle)}
+.copy p{margin:0;overflow-wrap:anywhere;flex:1 1 14em}
+.waiting{display:flex;align-items:center;gap:var(--s3);margin:var(--s4) 0}
+.spinner{flex:0 0 auto;width:20px;height:20px;border:3px solid var(--border);border-top-color:var(--primary);border-radius:50%;animation:spin 1s linear infinite}
+.file input[type="file"]{min-height:0;padding:var(--s2);font-size:13px}
+.paste summary{cursor:pointer;font-size:13px;color:var(--primary-text)}
+.paste label{display:block;margin:0 0 6px;font-size:13px;color:var(--muted)}
+.paste[open] > summary{margin-bottom:var(--s2)}
+.picks{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);margin:0 0 var(--s4)}
+.technical{overflow-wrap:anywhere;margin:var(--s1) 0 var(--s4)}
+[hidden],form:has(option[value="public"]:checked) .unless-public{display:none!important}
+a.btn{text-decoration:none}
+@keyframes spin{to{transform:rotate(1turn)}}
+@media (prefers-reduced-motion:reduce){.spinner{animation:none}}
 @media (min-width:720px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (min-width:960px){.layout-split{grid-template-columns:300px minmax(0,1fr)}.tree-card{position:sticky;top:var(--s4)}}
 @media (max-width:640px){
@@ -162,5 +188,7 @@ nav,nav ul{flex-wrap:nowrap}
 nav ul{overflow-x:auto;flex:1 1 auto;min-width:0;scrollbar-width:thin}
 nav li{flex:0 0 auto}
 .auth{margin:var(--s4) auto}
+.steps li{font-size:0}
+.steps .todo[aria-current]{font-size:13px;flex-grow:3}
 }
 `;

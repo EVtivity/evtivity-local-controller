@@ -1,5 +1,12 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
+
+import {
+  STACK_LEVEL_UNKNOWN,
+  aboveBudgetKw,
+  zoneWithinBudget,
+  type ZoneStatus,
+} from '@evtivity/load-rules/load-management-zone';
 
 /**
  * The Status page lines of the redesign (the design plan,
@@ -19,7 +26,7 @@ export interface MemberLimitState {
 export const LIFT_ALARM_PER_HOUR = 3;
 
 const REASON_TEXT: Record<string, string> = {
-  'level-unknown': 'no readable top stack level',
+  [STACK_LEVEL_UNKNOWN]: 'does not report its highest stack level',
   'refused-top': 'refuses a profile at its top stack level',
   'foreign-top': 'a CSMS profile at its top stack level overrides the controller',
   'smart-charging-off': 'the CSMS turned smart charging off',
@@ -37,6 +44,30 @@ export function membersAtRating(states: readonly MemberLimitState[]): string {
     .map((s) => `${s.stationId}: ${s.reasons.map((r) => REASON_TEXT[r] ?? r).join(', ')}`);
   return lines.length === 0 ? 'None' : lines.join('; ');
 }
+
+/** Whether the zone stays within its budget in plain words, with the reasons when it does not. */
+export function zoneBudgetText(status: ZoneStatus | null): string {
+  if (status === null) return 'Not known yet';
+  if (zoneWithinBudget(status)) return 'Yes';
+  const { budgetKw, counted } = status;
+  if (counted === null) return 'No: a station has no limit in force';
+  const { most } = counted;
+  const phase = (['L1', 'L2', 'L3'] as const).reduce((a, b) => (most[b] > most[a] ? b : a));
+  const reasons = membersAtRating(
+    status.members.map((m) => ({ ...m, reasons: m.reasons ?? [], liftsLastHour: 0 })),
+  );
+  const why = aboveBudgetKw(most.kw, budgetKw)
+    ? `the stations may draw ${most.kw.toFixed(1)} kW, the budget is ${budgetKw.toFixed(1)} kW`
+    : `the stations may draw ${most[phase].toFixed(1)} kW on ${phase}, the budget there is ${(budgetKw / 3).toFixed(1)} kW`;
+  return `No: ${why}${reasons === 'None' ? '' : ` (${reasons})`}`;
+}
+
+/** The chargers that report no highest stack level: the Status page says what to do about them. */
+export const withoutStackLevel = (states: readonly MemberLimitState[]): string[] =>
+  states
+    .filter((s) => s.reasons.includes(STACK_LEVEL_UNKNOWN))
+    .map((s) => s.stationId)
+    .sort((a, b) => a.localeCompare(b));
 
 /** "None", or the members a CSMS lifted LIFT_ALARM_PER_HOUR times or more in the last hour. */
 export function repeatedLifts(states: readonly MemberLimitState[]): string {

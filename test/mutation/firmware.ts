@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Mutation check of the Phase 6 safety tests (safety spec 10.7: U1 images only from the pinned
@@ -16,9 +16,16 @@ const SHELL = ['bash', 'docker/updater/evtivity-lc-updater.test.sh'];
 
 const MUTATIONS: Mutation[] = [
   {
+    name: 'F25 the end of an old update comes back over a new request (L01.FR.24)',
+    file: 'src/firmware/update.ts',
+    from: '    if (this.#newest !== undefined && this.#newest !== record.requestId) return false;',
+    to: '    if (this.#record()?.requestId !== record.requestId) return false;',
+    tests: UPDATE,
+  },
+  {
     name: 'F3 any location accepted (U1, F5)',
     file: 'src/firmware/update.ts',
-    from: '    if (!this.#locationPattern.test(firmware.location)) {',
+    from: '    if (!this.#o.locationPattern.test(firmware.location)) {',
     to: "    if (firmware.location === '') {",
     tests: UPDATE,
   },
@@ -171,6 +178,66 @@ const MUTATIONS: Mutation[] = [
     to: '  cat "$tmp" > "$spool/status.jsonl"; chmod 0640 "$spool/status.jsonl"',
     tests: [],
     command: SHELL,
+  },
+  {
+    name: 'F26 the clock decides about a new image (U3)',
+    file: UPDATER,
+    from: `    watched=$((watched + poll))
+`,
+    to: `    watched=$(($(now) - started))
+`,
+    tests: [],
+    command: SHELL,
+  },
+  {
+    name: 'F27 an image that cannot use the store is waited for (U3)',
+    file: UPDATER,
+    from: `    if [ -n "$why" ]; then
+`,
+    to: `    if [ "$why" = never ]; then
+`,
+    tests: [],
+    command: SHELL,
+  },
+  {
+    name: 'F28 what an earlier try said ends the next one (U3)',
+    file: UPDATER,
+    from: `  rm -f "$spool/store-refused.json"
+`,
+    to: ``,
+    tests: [],
+    command: SHELL,
+  },
+  {
+    name: 'F29 a container changes the store without a copy',
+    file: 'src/store/core.ts',
+    from: `options.copyBeforeMigration === true && schema > 0`,
+    to: `options.copyBeforeMigration === true && schema < 0`,
+    tests: ['src/main.test.ts'],
+  },
+  {
+    name: 'F30 the image of before does not bring its store back',
+    file: 'src/main.ts',
+    from: `      if (!(await snapshot.restoreMigrationCopy(SCHEMA_VERSION))) throw err;
+`,
+    to: `      throw err;
+`,
+    tests: ['src/main.test.ts'],
+  },
+  {
+    name: 'F31 an old copy comes back weeks later',
+    file: 'src/main.ts',
+    from: `        dropMigrationCopies(dirname(storeFile));
+`,
+    to: ``,
+    tests: ['src/main.test.ts'],
+  },
+  {
+    name: 'F32 the host updater is not told',
+    file: 'src/main.ts',
+    from: `      await refused?.(why).catch(`,
+    to: `      await Promise.resolve().catch(`,
+    tests: ['src/main.test.ts'],
   },
 ];
 // No mutation of the image check in write_image: install and the rollback check the same

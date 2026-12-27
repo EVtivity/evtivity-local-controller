@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -11,6 +11,7 @@ export const SESSION_COOKIE = '__Host-lc-admin';
 /** The admin server serves the page's one stylesheet and the logo mark at these paths. */
 export const STYLESHEET_PATH = '/admin.css';
 export const LOGO_PATH = '/logo.svg';
+export const SCRIPT_PATH = '/admin.js';
 
 export class BodyTooLargeError extends Error {}
 
@@ -40,7 +41,8 @@ export function cookie(req: IncomingMessage, name: string): string | undefined {
  * Security headers of every answer (plan 5.4). `Referrer-Policy: same-origin` sends no referrer to
  * other sites while the browser keeps sending this page's real Origin on its own form posts, which
  * the CSRF origin check needs. `no-referrer` would make Chromium send `Origin: null`, and the check
- * refuses that. Styles come only from the page's own stylesheet (`/admin.css`): no inline style.
+ * refuses that. Styles and the script come only from the page's own files (`/admin.css`,
+ * `/admin.js`): nothing inline runs.
  */
 export function securityHeaders(): Record<string, string> {
   return {

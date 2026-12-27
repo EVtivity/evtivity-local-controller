@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 /** One charging session of a member EVSE, as the LC reads it from the station's messages. */
@@ -13,6 +13,8 @@ export interface ZoneSession {
    * budget (`awaitsBudget`, LCD-76).
    */
   startSeenAtMs?: number;
+  /** A cycle gave it a share since it started (U15): its pauses hold. Written by `gaveShare`. */
+  hadShare?: true;
 }
 
 /** The latest power reading of a member EVSE. */
@@ -149,6 +151,14 @@ export class ZoneState {
     return [...(this.#sessions.get(stationId)?.values() ?? [])];
   }
 
+  /** The cycle gave the session a share (U15). It stays with it, over the 1.6 transactionId too. */
+  gaveShare(stationId: string, transactionId: string): void {
+    const map = this.#sessions.get(stationId);
+    for (const [evse, s] of map ?? []) {
+      if (s.transactionId === transactionId) map?.set(evse, { ...s, hadShare: true });
+    }
+  }
+
   /**
    * The sessions the U2 checks count: every session but a 1.6 start still without its
    * transactionId after PENDING_START_TIMEOUT_MS (I11). The stored status still decides then.
@@ -213,6 +223,7 @@ export class ZoneState {
     };
     const startSeenAtMs = same ? known.startSeenAtMs : session.startSeenAtMs;
     if (startSeenAtMs !== undefined) next.startSeenAtMs = startSeenAtMs;
+    if (same && known.hadShare === true) next.hadShare = true;
     map.set(session.evseNumber, next);
     this.#sessions.set(stationId, map);
     if (known?.transactionId !== session.transactionId) this.#onEvent(stationId, 'session');

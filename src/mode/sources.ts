@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import {
@@ -19,8 +19,8 @@ export interface ModeSources {
   readonly mode: ControllerMode;
   /** The own connection runs: its boot flow, the LC certificate, a CSMS budget. */
   readonly ownConnection: boolean;
-  /** Bootstrap fields the mode cannot start without. */
-  readonly bootstrapNeeds: readonly ('csmsUrl' | 'csmsRootCaFile' | 'security')[];
+  /** Settings the mode cannot start without. */
+  readonly needs: readonly ('csmsUrl' | 'csmsCa' | 'security')[];
   /** The CSMS URL and root CA may come from the admin page's store. */
   readonly csmsFromStore: boolean;
   /** The station-facing certificate may come from the admin page's upload. */
@@ -48,7 +48,7 @@ export interface ModeSources {
 export const universalSources: ModeSources = {
   mode: 'universal',
   ownConnection: false,
-  bootstrapNeeds: [],
+  needs: [],
   csmsFromStore: true,
   serverTlsFromStore: true,
   stationTrustFromStore: true,
@@ -63,7 +63,7 @@ export const universalSources: ModeSources = {
 export const evtivitySources: ModeSources = {
   mode: 'evtivity',
   ownConnection: true,
-  bootstrapNeeds: ['csmsUrl', 'csmsRootCaFile', 'security'],
+  needs: ['csmsUrl', 'csmsCa', 'security'],
   csmsFromStore: false,
   serverTlsFromStore: false,
   stationTrustFromStore: false,

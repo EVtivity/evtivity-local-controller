@@ -1,8 +1,8 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
@@ -121,6 +121,103 @@ describe('store schema and migrations', () => {
     db.pragma(`user_version = ${String(SCHEMA_VERSION + 1)}`);
     expect(() => migrate(db)).toThrow(StoreSchemaError);
     db.close();
+  });
+
+  describe('takes over the waiting messages of a store set aside (I8)', () => {
+    const csmsKey = 'csms';
+    /** A store with messages, made by `change` from a copy of this one. */
+    async function aside(
+      own: string[],
+      change: (core: StoreCore) => Promise<unknown>[],
+      sql: string[] = [],
+    ): Promise<{ core: StoreCore; file: string }> {
+      const first = openCore();
+      const writes: Promise<unknown>[] = [first.setConfig({ [csmsKey]: 'wss://a' })];
+      for (const text of own) writes.push(first.enqueue('CS01', 'TransactionEvent', text));
+      first.flush();
+      await Promise.all(writes);
+      first.close();
+      const file = join(dir, 'aside.db');
+      copyFileSync(path, file);
+      const newer = StoreCore.open({ path: file, key, scheduler });
+      const changes = change(newer);
+      newer.flush();
+      await Promise.all(changes);
+      newer.close();
+      if (sql.length > 0) {
+        const raw = new Database(file);
+        raw.pragma(`cipher='sqlcipher'`);
+        raw.pragma('legacy=4');
+        raw.pragma(`key="x'${key.toString('hex')}'"`);
+        for (const statement of sql) raw.exec(statement);
+        raw.close();
+      }
+      return { core: openCore(), file };
+    }
+    const queue = (core: StoreCore, id = 'CS01'): string[] =>
+      core.peekQueue(id, 100).map((m) => m.payload);
+
+    it('in order, none lost, none twice, from a newer schema too', async () => {
+      const { core, file } = await aside(
+        ['a', 'b'],
+        (s) => [
+          s.enqueue('CS01', 'TransactionEvent', 'c'),
+          s.enqueue('CS02', 'TransactionEvent', 'x'),
+          s.deleteQueued('CS01', 1),
+        ],
+        [
+          'ALTER TABLE offline_queue ADD COLUMN later_column TEXT',
+          `PRAGMA user_version = ${String(SCHEMA_VERSION + 1)}`,
+        ],
+      );
+      const o = { name: 'one', csmsKey, later: false };
+      expect(core.adoptQueue(file, o)).toEqual({ taken: 3, held: false, now: true });
+      // "a" was sent by the newer version: sent twice rather than lost.
+      expect(queue(core)).toEqual(['a', 'b', 'c']);
+      expect(queue(core, 'CS02')).toEqual(['x']);
+      const next = core.enqueue('CS01', 'TransactionEvent', 'd');
+      core.flush();
+      await next;
+      // Once per store, also after a restart that lost the note beside it.
+      expect(core.adoptQueue(file, { ...o, later: true })).toEqual({
+        taken: 3,
+        held: false,
+        now: false,
+      });
+      expect(queue(core)).toEqual(['a', 'b', 'c', 'd']);
+    });
+
+    it('before the messages taken since, when it works only at a later start', async () => {
+      const { core, file } = await aside(['a'], (s) => [
+        s.enqueue('CS01', 'TransactionEvent', 'b'),
+      ]);
+      const own = core.enqueue('CS01', 'TransactionEvent', 'later');
+      core.flush();
+      await own;
+      core.adoptQueue(file, { name: 'one', csmsKey, later: true });
+      expect(queue(core)).toEqual(['a', 'b', 'later']);
+    });
+
+    it('those of another CSMS only as held ones', async () => {
+      const { core, file } = await aside([], (s) => [
+        s.setConfig({ [csmsKey]: 'wss://b' }),
+        s.enqueue('CS01', 'TransactionEvent', 'x'),
+      ]);
+      expect(core.adoptQueue(file, { name: 'one', csmsKey, later: false })).toMatchObject({
+        held: true,
+      });
+      expect(queue(core)).toEqual([]);
+      expect(core.heldSummary()).toMatchObject([{ stationId: 'CS01', count: 1 }]);
+    });
+
+    it('changes nothing when the table is not one it knows', async () => {
+      const { core, file } = await aside(['a'], () => [], ['DROP TABLE offline_queue']);
+      const o = { name: 'one', csmsKey, later: false };
+      expect(() => core.adoptQueue(file, o)).toThrow('offline_queue');
+      expect(queue(core)).toEqual(['a']);
+      // Tried again at the next start.
+      expect(() => core.adoptQueue(file, o)).toThrow('offline_queue');
+    });
   });
 
   it('refuses an in-memory store (the store must survive a restart)', () => {

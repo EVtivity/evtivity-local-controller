@@ -1,0 +1,51 @@
+[Unit]
+Description=EVtivity Local Controller
+Documentation=https://www.evtivity.com/docs/csms/local-controllers
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/evtivity-lc/bootstrap.json
+# Started again however often it ends: the updater takes a version that does not start back, and
+# for that the service must run again on the previous one.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=evtivity-lc
+Group=evtivity-lc
+ExecStart=/opt/evtivity-lc/bin/evtivity-lc run
+LoadCredential=passphrase:/etc/evtivity-lc/credentials/passphrase
+StateDirectory=evtivity-lc
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/evtivity-lc-updates
+WorkingDirectory=/var/lib/evtivity-lc
+# Every end starts it again: a crash, a Reset from the CSMS and a new active version all exit.
+Restart=always
+RestartSec=2
+# The launcher gets the stop signal and stops the controller, which closes its store.
+KillMode=mixed
+TimeoutStopSec=35
+# The updater reads the update folder through the group.
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# For a station port below 1024, such as 443; nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

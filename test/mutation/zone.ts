@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Mutation check of the Phase 5 safety tests (the zone cycle, the budget, the zone status, the
@@ -14,7 +14,10 @@
 import { runMutations, withModes, type Mutation } from './runner.js';
 
 const CYCLE = ['src/load-balancer/index.test.ts', 'test/property/zone-cycle.test.ts'];
-const START = ['src/load-balancer/zone-session-start-pause.test.ts'];
+const START = [
+  'src/load-balancer/pause-protection.test.ts',
+  'src/load-balancer/zone-session-start-pause.test.ts',
+];
 const HELD = ['src/load-balancer/held-tx.test.ts', 'test/property/zone-cycle.test.ts'];
 
 const MUTATIONS: Mutation[] = [
@@ -40,17 +43,17 @@ const MUTATIONS: Mutation[] = [
     tests: ['src/load-balancer/index.test.ts'],
   },
   {
-    name: 'Z5 status always bounded (I13)',
+    name: 'Z5 the status counts a zone with a member without a limit (I13)',
     file: 'src/load-balancer/index.ts',
-    from: "      bounded: stored.kind === 'valid' && countedKw != null && countedKw <= budgetKw + EPSILON_KW,",
-    to: '      bounded: true,',
+    from: 'root === null || most.size < members.length',
+    to: 'root === null',
     tests: CYCLE,
   },
   {
     name: 'Z6 a boot keeps the record (R7)',
     file: 'src/load-balancer/index.ts',
-    from: "carryHeldRecords(expireWaits(read.entries, nowMs), ids).map((e) =>\n      booted.has(e.stationId) ? { ...e, limit: limitTransition(e.limit, { type: 'boot' }) } : e,",
-    to: 'carryHeldRecords(expireWaits(read.entries, nowMs), ids).map((e) =>\n      e,',
+    from: "if (boots.includes(stationId)) atRating.set(stationId, 'boot');",
+    to: 'if (boots.includes(stationId)) continue;',
     tests: ['src/load-balancer/index.test.ts'],
   },
   {
@@ -145,31 +148,129 @@ const MUTATIONS: Mutation[] = [
     tests: ['src/load-balancer/index.test.ts'],
   },
   {
-    name: 'Z20 a new session never waits for its budget (LCD-76)',
+    name: 'Z5a the status counts a member at a limit it may ignore (U16)',
     file: 'src/load-balancer/index.ts',
-    from: '      awaitsBudget(s, budgetAtMs, linkUp, nowMs),',
-    to: '      false,',
+    from: 'ratingKw: atRating.has(s.stationId) ? stationMaximumKw(s) : 0',
+    to: 'ratingKw: 0',
+    tests: ['src/load-balancer/limit-view-cycle.test.ts'],
+  },
+  {
+    name: 'Z5b the limit goes out in every cycle of a takeover (U16)',
+    file: 'src/load-balancer/index.ts',
+    from: "[...pin.holds.values()].includes('lift'))",
+    to: 'pin.holds.size >= 0)',
+    tests: ['src/load-balancer/limit-view-cycle.test.ts'],
+  },
+  {
+    name: 'Z5c the status names no reason (U16)',
+    file: 'src/load-balancer/index.ts',
+    from: 'ratingKw > 0 ? (lastViews.get(stationId)?.reasons ?? []) : []',
+    to: '[]',
+    tests: ['src/load-balancer/limit-view-cycle.test.ts'],
+  },
+  {
+    name: 'Z20 a new session never waits for its budget (LCD-76)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: 'awaitsBudget(session, q.budgetAtMs, q.linkUp, nowMs)',
+    to: 'false',
     tests: START,
   },
   {
     name: 'Z21 no 30 s cap on the wait (LCD-76)',
-    file: 'src/load-balancer/zone-tree.ts',
-    from: '  if (nowMs - seen >= SESSION_BUDGET_WAIT_MS) return false;\n',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '    nowMs - seen < SESSION_BUDGET_WAIT_MS\n',
+    to: '    nowMs >= seen\n',
+    tests: START,
+  },
+  {
+    name: 'Z21b a budget older than a new car pauses a running one (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: 'if (pausesAnew && startedNow.length > 0) {',
+    to: 'if (pausesAnew && startedNow.length < 0) {',
+    tests: START,
+  },
+  {
+    name: 'Z21c a car that had a share stays a just started one (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '    session.hadShare !== true &&\n',
     to: '',
     tests: START,
   },
   {
-    name: 'Z22 a budget after the start does not end the wait (LCD-76)',
+    name: 'Z21d the pause of a car that had a share does not hold (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '            s.hadShare !== true && (s.startSeenAtMs',
+    to: '            (s.startSeenAtMs',
+    tests: START,
+  },
+  {
+    name: 'Z21e the pause of a car without a share holds (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '...(noShare.has(p.sessionId) ? { held: false } : {}),',
+    to: '',
+    tests: START,
+  },
+  {
+    name: 'Z21f a car left out leaves no record for a restart (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: 'leftOut.has(s.id) && noShare.has(s.id)',
+    to: 'leftOut.has(s.id) && !noShare.has(s.id)',
+    tests: START,
+  },
+  {
+    name: 'Z21g a pause record is lost before its session is seen again after a restart (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '(before?.pauses ?? []).filter((p) => unseen.has(p.sessionId))',
+    to: '(before?.pauses ?? []).filter(() => false)',
+    tests: START,
+  },
+  {
+    name: 'Z21h a limit without an answer counts as accepted',
+    file: 'src/load-balancer/index.ts',
+    from: "replies[i] ?? 'timeout', atMs)",
+    to: "'accepted', atMs)",
+    tests: START,
+  },
+  {
+    name: 'Z21i the DC minimum also holds a mixed station that charges AC only',
     file: 'src/load-balancer/zone-tree.ts',
-    from: '  return budgetReceivedAtMs != null && budgetReceivedAtMs <= seen;',
+    from: '      state\n        .sessions(station.stationId)\n        .map(',
+    to: '      state\n        .sessions(station.stationId).slice(0, 0)\n        .map(',
+    tests: ['src/load-balancer/zone-tree.test.ts'],
+  },
+  {
+    name: 'Z21j the 1.6 transactionId drops the share of a session (U15)',
+    file: 'src/zone/state.ts',
+    from: 'map.set(connector, { ...session, transactionId: String(id) });',
+    to: 'map.set(connector, { transactionId: String(id), evseNumber: connector, startedAtMs: session.startedAtMs });',
+    tests: ['src/zone/state.test.ts'],
+  },
+  {
+    name: 'Z21k after a restart a pause ends because the other car has not reported (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '.filter((id) => !unseen.has(id))',
+    to: '.filter(() => true)',
+    tests: START,
+  },
+  {
+    name: 'Z21l a car not seen since the restart is forgotten, its end no longer ends a pause (U15)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: 'rootsOf.get(p.sessionId) ?? p.rootSessionIds',
+    to: 'p.rootSessionIds',
+    tests: START,
+  },
+  {
+    name: 'Z22 a budget after the start does not end the wait (LCD-76)',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '  return budgetReceivedAtMs != null && budgetReceivedAtMs <= (session.startSeenAtMs ?? 0);',
     to: '  return budgetReceivedAtMs != null;',
     tests: START,
   },
   {
     name: 'Z23 waits while the CSMS link is down (LCD-76)',
-    file: 'src/load-balancer/zone-tree.ts',
-    from: '  if (!linkUp || seen === undefined) return false;',
-    to: '  if (seen === undefined) return false;',
+    file: 'src/load-balancer/pause-protection.ts',
+    from: '    linkUp &&\n    session.hadShare',
+    to: '    session.hadShare',
     tests: START,
   },
   {
@@ -196,7 +297,7 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'Z27 a waiting session takes a share (LCD-76)',
     file: 'src/load-balancer/zone-tree.ts',
-    from: '  const live = state.sessions(station.stationId).filter((s) => !waiting(s));',
+    from: '  const live = state.sessions(station.stationId).filter((s) => !waiting(s, station.stationId));',
     to: '  const live = state.sessions(station.stationId);',
     tests: START,
   },
@@ -245,8 +346,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'Z34 a refused unit is not recorded (M1)',
     file: 'src/load-balancer/limit-replies.ts',
-    from: '[...new Set([...rejected, unit])]',
-    to: 'rejected',
+    from: "...(reply === 'accepted' ? [] : [unit])",
+    to: '',
     tests: ['src/load-balancer/index.test.ts'],
   },
   {
@@ -292,10 +393,10 @@ const MUTATIONS: Mutation[] = [
     tests: ['src/load-balancer/index.test.ts'],
   },
   {
-    name: 'Z41 a held zone reports bounded (L3)',
+    name: 'Z41 a held zone counts its members (L3)',
     file: 'src/load-balancer/index.ts',
-    from: "      bounded: stored.kind === 'valid' && countedKw != null",
-    to: '      bounded: countedKw != null',
+    from: 'root === null || most.size < members.length',
+    to: 'root !== null && most.size < members.length',
     tests: ['src/load-balancer/index.test.ts'],
   },
   {
@@ -434,8 +535,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'Z65 UsePriorityCharging does not lift the held limits (L4)',
     file: 'src/zone/csms-tx-profiles.ts',
-    from: '    if (on) this.#priority.add(key);',
-    to: '    if (on && false) this.#priority.add(key);',
+    from: '    if (on) mine.add(transactionId);',
+    to: '    void on;',
     tests: ['src/zone/csms-tx-profiles.test.ts', 'src/zone/tx-guard.test.ts'],
   },
   {
@@ -476,8 +577,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'Z71 an unknown top level counts at the limit (U13, F8)',
     file: 'src/zone/limit-view.ts',
-    from: "  if (level === null) reasons.push('level-unknown');",
-    to: "  if (false) reasons.push('level-unknown');",
+    from: '  if (level === null) reasons.push(STACK_LEVEL_UNKNOWN);',
+    to: '  if (false) reasons.push(STACK_LEVEL_UNKNOWN);',
     tests: ['src/zone/limit-view.test.ts'],
   },
   {
@@ -679,8 +780,8 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'Z100 a member at its rating for a lasting reason is sent its limit every cycle (review M2)',
     file: 'src/load-balancer/index.ts',
-    from: '    const booted = new Set([...boots, ...pins.keys(), ...transient]);',
-    to: '    const booted = new Set([...boots, ...pins.keys(), ...ratingMembers]);',
+    from: "if (reason === undefined || reason === 'lasting') return e;",
+    to: 'if (reason === undefined) return e;',
     tests: ['src/load-balancer/limit-view-cycle.test.ts'],
   },
   {

@@ -1,0 +1,73 @@
+#!/bin/sh
+# After the files. Changes no setting of a controller that is set up, and never restarts it: the
+# updater does that when no station charges.
+set -e
+state='/Library/Application Support/EVtivity/Local Controller'
+lc=/usr/local/evtivity-lc/bin/evtivity-lc
+make() { mkdir -p "$1" && chown "$2" "$1" && chmod "$3" "$1"; }
+make "$state" root:wheel 755
+make "$state/config" root:_evtivitylc 750
+make "$state/data" _evtivitylc:_evtivitylc 750
+make "$state/updater" _evtivitylcupd:_evtivitylc 750
+make "$state/updates" _evtivitylcupd:_evtivitylc 770
+make "$state/firewall" root:_evtivitylc 770
+make /Library/Logs/EVtivity root:wheel 755
+# Both parts of each log exist from the start: the services may write them, not add files here.
+own_log() {
+  for file in "/Library/Logs/EVtivity/$1.log" "/Library/Logs/EVtivity/$1.log.1"; do
+    touch "$file"
+    chown "$2:_evtivitylc" "$file"
+    chmod 640 "$file"
+  done
+}
+own_log local-controller _evtivitylc
+own_log local-controller-updater _evtivitylcupd
+# The new files came beside the old ones, so an installation that stops halfway leaves the old
+# version able to start. Its place is taken in two renames.
+package=/usr/local/evtivity-lc/package
+rm -rf "$package.old"
+[ ! -d "$package" ] || mv "$package" "$package.old"
+mv "$package.new" "$package"
+rm -rf "$package.old"
+"$lc" updater stage-package
+
+load() {
+  launchctl enable "system/$1"
+  # bootout returns before the old job has ended, and bootstrap fails until then.
+  tries=0
+  while launchctl print "system/$1" > /dev/null 2>&1; do
+    tries=$((tries + 1))
+    [ "$tries" -le 40 ] || { echo "the old job $1 did not end" >&2; exit 1; }
+    sleep 1
+  done
+  launchctl bootstrap system "/Library/LaunchDaemons/$1.plist"
+}
+if [ -f "$state/config/bootstrap.json" ]; then
+  # The updater of this package from now on; the controller only when it does not run.
+  for label in com.evtivity.lc.updater com.evtivity.lc.firewall; do
+    launchctl bootout "system/$label" 2> /dev/null || true
+    load "$label"
+  done
+  launchctl print system/com.evtivity.lc > /dev/null 2>&1 || load com.evtivity.lc
+  exit 0
+fi
+
+# A management tool may leave the answers here: { "csms": "...", "code": "..." }.
+request="$state/setup-request.json"
+csms='' code=''
+if [ -f "$request" ]; then
+  csms=$(plutil -extract csms raw -o - "$request" 2> /dev/null) || csms=''
+  code=$(plutil -extract code raw -o - "$request" 2> /dev/null) || code=''
+  rm -f "$request"
+fi
+# The files are in place whatever setup says: it can be run again in Terminal.
+if [ -n "$csms" ]; then "$lc" setup --csms "$csms" --code "$code" || true
+else "$lc" setup || true; fi
+# The person at the Mac goes on in the browser. The part after # never leaves the browser; the page
+# puts the code into its field. Not for "installer" in Terminal or a management tool.
+code_file="$state/data/admin-first-run-code"
+user=$(stat -f %Su /dev/console)
+if [ -z "${COMMAND_LINE_INSTALL:-}" ] && [ -f "$code_file" ] && [ "$user" != root ]; then
+  launchctl asuser "$(id -u "$user")" sudo -u "$user" \
+    open "https://localhost:9443/#code=$(cat "$code_file")" || true
+fi

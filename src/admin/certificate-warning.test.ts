@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -10,6 +10,7 @@ const inDays = (n: number): string => new Date(NOW + n * 86_400_000).toISOString
 /** Only what the certificate lines read. */
 function warnings(pairs: { type: string; validTo: string }[]): string[] {
   const deps = {
+    renewalProblem: () => null,
     servedServerPairs: () => pairs.map((p) => ({ ...p, subject: 'CN=lc' })),
     now: () => NOW,
     csmsStatus: () => ({ state: 'online', problem: null }),

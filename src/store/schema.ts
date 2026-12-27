@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 /**
@@ -9,6 +9,9 @@
  * Schema v1 holds the nine tables of plan Task 2.1 plus three the plan describes elsewhere
  * (LCD-04): `intercepted_profiles` (dropped in v3, LCD-39), `latest_reading`
  * (one row per EVSE, 7.9) and `allocation_log` (diagnostics, 7 days, 7.9).
+ *
+ * A later migration keeps the names and meaning of the columns of `offline_queue` and `config`: a
+ * version that comes back after a failed update reads them in the newer store (`adoptQueue`, I8).
  */
 export interface Migration {
   version: number;

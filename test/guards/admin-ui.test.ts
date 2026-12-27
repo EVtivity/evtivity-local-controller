@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // The admin page builds every UI element from the components of `src/admin/ui.ts`: no other admin
@@ -50,9 +50,14 @@ function emittedClasses(): Set<string> {
     kinds.map((kind) => f.form('/x', 'x', null, { kind })),
     f.confirm('/x', { open: 'x', warning: 'x', check: 'x', submit: 'x' }),
     ui.grid(f.field('x', 'x', { required: true, unit: 'A', hint: 'x', error: 'x' })),
+    f.field('x', 'x', { textarea: true, file: '.pem' }),
+    [ui.nextStep('/', 'x'), ui.unlessPublic('x'), ui.copyable('x'), ui.waiting('/', 'x')],
+    [ui.picks('x', [{ href: '/', text: 'x' }]), ui.technical('x'), ui.withoutCode('x')],
+    ui.choices([{ href: '/', title: 'x', text: 'x', tag: 'x' }]),
   ];
+  const setup = { steps: ['a', 'b', 'c'], at: 1, csrf: 'x' };
   const frame = { path: '/', identity: 'x', mode: 'x', universal: true, csrf: 'x' };
-  const html = `${String(ui.page('x', body, frame, 'x'))}${String(ui.page('x', null, null))}`;
+  const html = `${String(ui.page('x', body, frame, 'x'))}${String(ui.page('x', null, null))}${String(ui.page('x', null, setup, 'x'))}`;
   return new Set([...html.matchAll(/ class="([^"]+)"/g)].flatMap((m) => (m[1] ?? '').split(' ')));
 }
 

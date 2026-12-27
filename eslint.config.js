@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Type-aware lint runs on the TypeScript 6 API: the `typescript` dependency is an alias of
@@ -12,7 +12,7 @@ import tseslint from 'typescript-eslint';
 
 export default defineConfig(
   {
-    ignores: ['node_modules/', 'dist/', 'coverage/'],
+    ignores: ['node_modules/', 'dist/', 'coverage/', 'packaging/out/'],
   },
   eslint.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
@@ -26,6 +26,7 @@ export default defineConfig(
             'vitest.config.ts',
             'vitest.integration.config.ts',
             'vitest.load.config.ts',
+            'packaging/*.mjs',
           ],
         },
         tsconfigRootDir: import.meta.dirname,
@@ -33,7 +34,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['**/*.ts', '**/*.js'],
+    files: ['**/*.ts', '**/*.js', '**/*.mjs'],
     plugins: { headers },
     rules: {
       '@typescript-eslint/no-unused-vars': [
@@ -46,14 +47,34 @@ export default defineConfig(
           source: 'string',
           style: 'line',
           content:
-            'Copyright (c) 2026 EVtivity. All rights reserved.\nSPDX-License-Identifier: BUSL-1.1',
+            'Copyright (c) 2026-2027 EVtivity. All rights reserved.\nSPDX-License-Identifier: BUSL-1.1',
+          trailingNewlines: 2,
+        },
+      ],
+    },
+  },
+  // The content hash of conformance/ fixes the suite version, so its headers take the new year only
+  // with the next suite version: both forms are accepted there until then.
+  {
+    files: ['conformance/**/*.ts'],
+    rules: {
+      'headers/header-format': [
+        'error',
+        {
+          source: 'string',
+          style: 'line',
+          content:
+            'Copyright (c) (years) EVtivity. All rights reserved.\nSPDX-License-Identifier: BUSL-1.1',
+          patterns: { years: { pattern: '2026(-2027)?', defaultValue: '2026-2027' } },
           trailingNewlines: 2,
         },
       ],
     },
   },
   {
-    files: ['**/*.js'],
+    files: ['**/*.js', '**/*.mjs'],
     extends: [tseslint.configs.disableTypeChecked],
+    // Node's own globals.
+    rules: { 'no-undef': 'off' },
   },
 );

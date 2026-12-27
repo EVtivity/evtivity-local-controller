@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.evtivity.lc.firewall</string>
+  <key>ServiceDescription</key><string>EVtivity Local Controller firewall entry</string>
+  <!-- The macOS firewall allows programs, not ports, and each version brings its own. The updater
+       asks here after a switch; the job runs one fixed script and reads nothing from the request. -->
+  <key>ProgramArguments</key>
+  <array><string>/usr/local/evtivity-lc/bin/firewall-sync</string></array>
+  <key>QueueDirectories</key>
+  <array><string>/Library/Application Support/EVtivity/Local Controller/firewall</string></array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>

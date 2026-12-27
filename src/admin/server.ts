@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -9,6 +9,9 @@ import type { CsmsStatus } from '../csms-link/reachability.js';
 import type { Logger } from '../lib/logger.js';
 import type { CaInfo, MemberCertRules } from '../lib/station-trust.js';
 import type { ControllerMode } from '../mode/index.js';
+import { PUBLIC_CA, type PlainProblem } from '../csms-link/connect.js';
+import { stationHosts } from '../lib/host-names.js';
+import type { SetupCodeProblem } from '../setup/setup-code.js';
 import type { AuditRow, HeldSummary } from '../store/core.js';
 import { ADMIN_USER, type AdminAuth, type AdminSession } from './auth.js';
 import {
@@ -20,6 +23,7 @@ import {
 import {
   BodyTooLargeError,
   LOGO_PATH,
+  SCRIPT_PATH,
   SESSION_COOKIE,
   STYLESHEET_PATH,
   cookie,
@@ -29,6 +33,23 @@ import {
   sendHtml,
 } from './http.js';
 import { LOGO_SVG } from './logo.js';
+import { ADMIN_JS } from './script.js';
+import {
+  START,
+  START_EVTIVITY,
+  START_PAGES,
+  connectResult,
+  csmsFields,
+  isStartPage,
+  openItems,
+  ownCertificateFields,
+  setupCaField,
+  startState,
+  startView,
+  type StartPage,
+  type StartResult,
+  type StationCertificateKind,
+} from './start.js';
 import { ADMIN_CSS } from './style.js';
 import {
   Forms,
@@ -42,6 +63,8 @@ import {
   hint,
   link,
   modeLabel,
+  more,
+  nextStep,
   mono,
   note,
   p,
@@ -52,6 +75,7 @@ import {
   type FieldOptions,
   type Html,
   type PageFrame,
+  withoutCode,
 } from './ui.js';
 
 /** What the admin page reads and changes; the controller implements it (plan 5.4). */
@@ -67,12 +91,44 @@ export interface AdminActions {
     queued: number;
     /** Station certificates that expired or expire soon: the stations then cannot connect. */
     certificateWarnings: string[];
+    /** Chargers that report no highest stack level: each counts at its full power. */
+    withoutStackLevel: string[];
   };
   /** "on" or "off": the panel layout in Universal mode, the CSMS in EVtivity mode. */
   powerSharing(): string;
   /** `url` is the CSMS of this run, `next` the saved one that applies after a restart. */
   csms(): { url: string | null; next: string | null; fromBootstrap: boolean };
-  setCsms(url: string, caPem: string): Promise<string | null>;
+  /** `ca`: the CA as PEM, or PUBLIC_CA. */
+  setCsms(url: string, ca: string): Promise<string | null>;
+  /** Whether the CSMS answers with a certificate the CA covers; null when it does. */
+  testCsms(url: string, ca: string): Promise<PlainProblem | null>;
+  /** Takes the EVtivity mode settings for a setup code; they apply after a restart. */
+  connectEvtivity(
+    address: string,
+    code: string,
+    /** The CA of the CSMS web address when no known one signed it; empty for none. */
+    ca: string,
+  ): Promise<{ about: SetupCodeProblem; message: string; detail: string } | null>;
+  ownState(): { accepted: boolean; problem: PlainProblem | null };
+  /** Whether the guided first setup is open. */
+  guide(): boolean;
+  /** Opens it for a controller without a CSMS; false for one that is set up. */
+  startGuide(): Promise<boolean>;
+  endGuide(): Promise<void>;
+  /** What a bootstrap file written by hand fixes. */
+  locks(): { csms: boolean; own: boolean; mode: boolean };
+  /** What stations need: the address, its host, and where the certificate comes from. */
+  stations(): { url: string; host: string; certificate: StationCertificateKind };
+  /** Makes the controller's own certificate for this name, with its CA the first time. */
+  createStationCertificate(host: string): Promise<string | null>;
+  /** The controller's own CA certificate, or null without one. Never its key. */
+  stationCa(): string | null;
+  /** Restarts once no member charges. */
+  restart(): Promise<string>;
+  /** Settings that apply only after a restart: another mode, another CSMS, a used setup code. */
+  restartNeeded(): boolean;
+  /** How many stations charge now. */
+  charging(): Promise<number>;
   members(): { admission: string; list: string[]; open: boolean; profile3: string[] };
   /** `profile3`: the members that sign in only with a client certificate (D2). */
   setMembers(list: string[], open: boolean, profile3?: string[]): Promise<string | null>;
@@ -90,7 +146,13 @@ export interface AdminActions {
   removeLayout(version: number): Promise<string[]>;
   /** Drops a CSMS budget kept from EVtivity mode: the panel capacity bounds the zone (U3). */
   clearBudgetCap(): Promise<void>;
-  setServerTls(certPem: string, keyPem: string, passphrase: string): Promise<string | null>;
+  /** `host`: also the name the stations connect to from now on. */
+  setServerTls(
+    certPem: string,
+    keyPem: string,
+    passphrase: string,
+    host?: string,
+  ): Promise<string | null>;
   /** The RSA slot (A00.FR.421): an RSA pair served beside the first one. */
   setServerTlsRsa(certPem: string, keyPem: string, passphrase: string): Promise<string | null>;
   removeServerTlsRsa(): Promise<string | null>;
@@ -129,6 +191,7 @@ export interface AdminActions {
   /** Deletes the messages of the last export; resolves with how many went. */
   deleteExportedHeld(): Promise<number>;
   /** `problem` says why a request was refused, when its status does not. */
+  installKind(): 'image' | 'native';
   requestUpdate(
     location: string,
     force: boolean,
@@ -202,7 +265,13 @@ const UNIVERSAL_ONLY = new Set([
   '/certificate/rules',
   '/updates',
   '/budget',
+  '/certificate/create',
+  '/certificate/station-ca.pem',
+  '/start/finish',
+  ...START_PAGES.filter((path) => !START_EVTIVITY.has(path)),
 ]);
+/** The restart waits this long, so the answer reaches the browser first. */
+const RESTART_DELAY_MS = 500;
 
 const CSMS_BADGES = {
   online: badge('Online', 'ok'),
@@ -220,8 +289,18 @@ const keyPairFields = (
   key: { label: string; hint: string } = { label: 'Private key', hint: 'PEM.' },
 ): Html =>
   grid(
-    f.field(chain.label, 'cert', { textarea: true, required: true, hint: chain.hint }),
-    f.field(key.label, 'key', { textarea: true, required: true, hint: key.hint }),
+    f.field(chain.label, 'cert', {
+      textarea: true,
+      required: true,
+      file: '.pem,.crt,.cer,.txt',
+      hint: chain.hint,
+    }),
+    f.field(key.label, 'key', {
+      textarea: true,
+      required: true,
+      file: '.pem,.key,.p8,.txt',
+      hint: key.hint,
+    }),
     f.password('Key passphrase', 'passphrase', {
       required: false,
       autocomplete: 'off',
@@ -254,7 +333,7 @@ export const ATTEMPT_WINDOW_MS = 10 * 60_000;
 
 /**
  * The admin page (Universal mode plan 5.4): its own HTTPS listener, server-rendered HTML with no
- * script, a POST with the session's CSRF token and a matching Origin for every change, and an
+ * inline script, a POST with the session's CSRF token and a matching Origin for every change, and an
  * audit row written before every change applies (U8).
  */
 export class AdminServer {
@@ -285,7 +364,14 @@ export class AdminServer {
     );
   }
 
+  /** Ends the guide once nothing is open, however it was set up: it must not come back later. */
+  async #settleGuide(): Promise<void> {
+    const { actions } = this.#o;
+    if (actions.guide() && openItems(actions).length === 0) await actions.endGuide();
+  }
+
   async start(): Promise<number> {
+    await this.#settleGuide();
     await new Promise<void>((resolve, reject) => {
       this.#server.once('error', reject);
       this.#server.listen(this.#o.port, this.#o.host, () => {
@@ -359,6 +445,14 @@ export class AdminServer {
       res.end(ADMIN_CSS);
       return;
     }
+    if (req.method === 'GET' && path === SCRIPT_PATH) {
+      res.writeHead(200, {
+        ...securityHeaders(),
+        'content-type': 'text/javascript; charset=utf-8',
+      });
+      res.end(ADMIN_JS);
+      return;
+    }
     if (req.method === 'POST' && !sameOrigin(req)) {
       sendMessage(res, 403, 'Refused', 'The request came from another site.');
       return;
@@ -402,7 +496,7 @@ export class AdminServer {
     }
     if (path === '/sign-out' && req.method === 'POST') {
       await this.#audit(req, session.account, 'sign_out', '');
-      auth.signOut(token);
+      await auth.signOut(token);
       redirect(res, '/sign-in', {
         'set-cookie': `${SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0`,
       });
@@ -410,18 +504,32 @@ export class AdminServer {
     }
     if (req.method === 'POST') {
       await this.#post(req, res, path, body, session, token);
+      await this.#settleGuide();
       return;
     }
-    await this.#get(res, path, session, universal);
+    await this.#get(req, res, url, session, universal);
   }
 
   async #firstRun(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
     if (req.method === 'POST' && path === '/setup') {
       const body = await readForm(req);
-      const result = await this.#o.auth.setup(body.get('code') ?? '', body.get('password') ?? '');
+      const password = body.get('password') ?? '';
+      const repeat = body.get('repeat');
+      if (repeat !== null && repeat !== password) {
+        // The script says so before the form goes out. The code is not used up.
+        const message = 'The two passwords are not the same.';
+        sendHtml(res, 400, this.#setupPage({ field: 'password', message }));
+        return;
+      }
+      const result = await this.#o.auth.setup(body.get('code') ?? '', password);
       if (result === 'ok') {
         await this.#audit(req, ADMIN_USER, 'setup', 'first-run code used');
-        redirect(res, '/sign-in');
+        // The person goes on with the guided setup, signed in.
+        const guide = await this.#o.actions.startGuide();
+        const { token } = this.#o.auth.openFirstRun(guide);
+        redirect(res, guide ? START : '/', {
+          'set-cookie': sessionCookie(token),
+        });
         return;
       }
       await this.#attempt(req, 'setup_failed', typeof result === 'string' ? result : 'password');
@@ -446,22 +554,27 @@ export class AdminServer {
     return page(
       'Set Up the Local Controller',
       [
-        p(
-          'Enter the first-run code from the file the controller wrote on the gateway (admin-first-run-code next to its store) and choose the admin password.',
+        p('Choose the password of this page. Its account is admin.'),
+        withoutCode(
+          p(
+            'The first-run code is in the file the controller wrote on its computer: admin-first-run-code, next to its store.',
+          ),
         ),
-        REQUIRED_NOTE,
         f.form('/setup', 'Set Up', [
-          f.field('First-run code', 'code', {
-            required: true,
-            autocomplete: 'off',
-            error: at('code'),
-          }),
+          withoutCode(
+            f.field('First-run code', 'code', {
+              required: true,
+              autocomplete: 'off',
+              error: at('code'),
+            }),
+          ),
           f.password('Admin password', 'password', {
             autocomplete: 'new-password',
             minlength: 12,
             hint: 'At least 12 characters.',
             error: at('password'),
           }),
+          f.password('Repeat the password', 'repeat', { autocomplete: 'new-password' }),
         ]),
       ],
       null,
@@ -476,7 +589,7 @@ export class AdminServer {
       if (result.ok) {
         await this.#audit(req, user, 'sign_in', '');
         redirect(res, '/', {
-          'set-cookie': `${SESSION_COOKIE}=${result.token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+          'set-cookie': sessionCookie(result.token),
         });
         return;
       }
@@ -520,11 +633,13 @@ export class AdminServer {
   }
 
   async #get(
+    req: IncomingMessage,
     res: ServerResponse,
-    path: string,
+    url: URL,
     session: AdminSession,
     universal: boolean,
   ): Promise<void> {
+    const path = url.pathname;
     if (path === '/layout.json') {
       res.writeHead(200, {
         ...securityHeaders(),
@@ -534,7 +649,58 @@ export class AdminServer {
       res.end(JSON.stringify(this.#o.actions.layoutDraft(), null, 2));
       return;
     }
+    if (path === '/certificate/station-ca.pem') {
+      const ca = this.#o.actions.stationCa();
+      if (ca === null) {
+        sendMessage(res, 404, 'Not Found', 'The controller has no CA of its own.');
+        return;
+      }
+      res.writeHead(200, {
+        ...securityHeaders(),
+        'content-type': 'application/x-pem-file',
+        'content-disposition': 'attachment; filename="station-ca.pem"',
+      });
+      res.end(ca);
+      return;
+    }
+    if (path === '/start/state') {
+      res.writeHead(200, { ...securityHeaders(), 'content-type': 'application/json' });
+      res.end(JSON.stringify(await startState(this.#o.actions)));
+      return;
+    }
+    if (isStartPage(path)) {
+      const host = url.searchParams.get('host');
+      this.#sendStart(req, res, 200, path, session, host === null ? {} : { values: { host } });
+      return;
+    }
     await this.#show(res, 200, path, session, universal, null);
+  }
+
+  /** Only the session of the first-run code, and only while the guide is open. */
+  #guided(session: AdminSession): boolean {
+    return session.firstRun === true && this.#o.actions.guide();
+  }
+
+  #sendStart(
+    req: IncomingMessage,
+    res: ServerResponse,
+    status: number,
+    path: StartPage,
+    session: AdminSession,
+    result?: StartResult,
+  ): void {
+    const hosts = stationHosts({
+      browser: req.headers.host,
+      container: this.#o.actions.installKind() === 'image',
+    });
+    const view = startView(
+      path,
+      this.#o.actions,
+      { csrf: session.csrf, guided: this.#guided(session) },
+      result,
+      hosts,
+    );
+    sendHtml(res, status, page(view.title, view.body, view.frame, view.lead));
   }
 
   /** Sends one page, with a banner above it (the result of a save) when there is one. */
@@ -575,6 +741,12 @@ export class AdminServer {
           title: 'Status',
           lead: 'How the controller runs now.',
           body: [
+            openItems(actions).length > 0 &&
+              card(
+                'Finish the Setup',
+                openItems(actions).map((o) => p(o.text)),
+                nextStep(openItems(actions)[0]?.href ?? START, 'Continue the Setup'),
+              ),
             tiles([
               {
                 label: 'Mode',
@@ -617,9 +789,15 @@ export class AdminServer {
                 badge: sharing === 'on' ? badge('On', 'ok') : badge('Off', 'off'),
                 value: `${o.budgetKw.toFixed(1)} kW`,
                 hint:
-                  sharing === 'on' || sharing === 'off'
-                    ? 'Zone budget.'
-                    : sharing.replace(/^off \(|\)$/g, ''),
+                  sharing === 'off' && universal
+                    ? [
+                        'The stations draw what they want. Set the breakers of the site on the ',
+                        link('/layout', 'Panel Layout'),
+                        ' page to share the power.',
+                      ]
+                    : sharing === 'on' || sharing === 'off'
+                      ? 'Zone budget.'
+                      : sharing.replace(/^off \(|\)$/g, ''),
               },
             ]),
             o.certificateWarnings.length > 0 &&
@@ -631,6 +809,16 @@ export class AdminServer {
                   universal
                     ? ['Upload a new one on the ', link('/certificate', 'Certificate'), ' page.']
                     : 'The CSMS renews it, or the bootstrap file names a new one.',
+                ),
+              ),
+            o.withoutStackLevel.length > 0 &&
+              card(
+                'Chargers',
+                o.withoutStackLevel.map((id) =>
+                  banner(
+                    'warn',
+                    `${id}: This charger does not report its highest stack level, so it counts at its full power and other cars get less. Turn on smart charging on the charger or update its firmware.`,
+                  ),
                 ),
               ),
             card('Details', table(null, Object.entries(actions.status()))),
@@ -666,22 +854,18 @@ export class AdminServer {
                 ),
               REQUIRED_NOTE,
               f.form('/csms', 'Save', [
-                grid(
-                  f.field('CSMS URL', 'url', {
-                    type: 'url',
-                    required: true,
-                    pattern: 'wss://.+',
-                    value: c.next ?? c.url,
-                    hint: 'Starts with wss://.',
-                  }),
-                  adminPassword(f),
-                ),
-                f.field('CSMS root CA', 'ca', {
-                  textarea: true,
-                  required: true,
-                  hint: 'The PEM certificate of the CA that signed the CSMS certificate.',
+                csmsFields(f, { url: c.next ?? c.url }),
+                f.check('Test the connection first', 'test', {
+                  checked: true,
+                  hint: 'Nothing is saved when the test fails.',
                 }),
+                adminPassword(f),
               ]),
+            ),
+            card(
+              'EVtivity CSMS',
+              note('An EVtivity CSMS sets the controller up with a setup code and runs it.'),
+              p(link('/mode', 'Switch to EVtivity mode')),
             ),
           ],
         };
@@ -829,22 +1013,34 @@ export class AdminServer {
           ],
         };
       }
-      case '/updates':
+      case '/updates': {
+        const native = actions.installKind() === 'native';
         return {
           title: 'Updates',
-          lead: 'Install a new controller image through the host update helper.',
+          lead: native
+            ? 'Install a new controller release. The updater on this host checks its signature.'
+            : 'Install a new controller image through the host update helper.',
           body: card(
             'Request an Update',
             REQUIRED_NOTE,
             f.form('/updates', 'Request Update', [
               grid(
-                f.field('Image', 'location', { required: true, hint: 'repository@sha256:digest' }),
+                native
+                  ? f.field('Release Archive', 'location', {
+                      required: true,
+                      hint: 'https://.../v0.0.0/evtivity-lc-0.0.0-linux-x64.tar.gz',
+                    })
+                  : f.field('Image', 'location', {
+                      required: true,
+                      hint: 'repository@sha256:digest',
+                    }),
                 adminPassword(f),
               ),
               f.check('Install while members charge', 'force'),
             ]),
           ),
         };
+      }
       case '/mode': {
         const m = actions.mode();
         const other: ControllerMode = m.running === 'universal' ? 'evtivity' : 'universal';
@@ -853,6 +1049,31 @@ export class AdminServer {
           title: 'Mode',
           lead: 'Universal mode works with any CSMS. EVtivity mode is run by the EVtivity CSMS.',
           body: [
+            !actions.locks().own &&
+              !m.fixed &&
+              card(
+                m.running === 'universal' ? 'Connect to an EVtivity CSMS' : 'New Setup Code',
+                note(
+                  m.running === 'universal'
+                    ? 'The controller switches to EVtivity mode with the settings of the CSMS. It restarts once no station charges.'
+                    : 'Takes new settings from the CSMS, for example after the controller was registered again. The controller restarts once no station charges.',
+                ),
+                f.form('/mode/evtivity', 'Connect', [
+                  grid(
+                    f.field('CSMS address', 'address', {
+                      required: true,
+                      hint: 'The web address of the CSMS, such as https://csms.example.',
+                    }),
+                    f.field('Setup code', 'code', {
+                      required: true,
+                      autocomplete: 'off',
+                      hint: 'From the controller page of the CSMS. It works once, within 24 hours.',
+                    }),
+                    adminPassword(f, 'Password'),
+                  ),
+                  more('The CSMS has a certificate of a private CA', setupCaField(f)),
+                ]),
+              ),
             card(
               null,
               p('Running: ', badge(modeLabel(m.running), 'ok')),
@@ -955,6 +1176,7 @@ export class AdminServer {
           [
             f.field('CA certificates', 'ca', {
               textarea: true,
+              file: '.pem,.crt,.cer,.txt',
               required: true,
               hint: 'PEM, 1 to 4 CA certificates, at most 64 KiB. Upload the root or issuing CA of the member certificates (stations may send their intermediates, up to 3), and the next one during a CA change. Each must be a CA certificate valid now.',
             }),
@@ -1063,16 +1285,29 @@ export class AdminServer {
         ),
       ),
       card(
+        'Certificate Made by the Controller',
+        note(
+          'The controller makes its own CA and a certificate for the name below, and renews it by itself. Install the CA once on each station.',
+        ),
+        actions.stationCa() !== null &&
+          p(link('/certificate/station-ca.pem', 'Download the CA certificate for the stations')),
+        f.form(
+          '/certificate/create',
+          'Create',
+          grid(
+            f.field('Name the stations connect to', 'host', {
+              required: true,
+              value: actions.stations().host,
+              hint: 'The DNS name or IP address of this controller in your network.',
+            }),
+            adminPassword(f),
+          ),
+        ),
+      ),
+      card(
         'Station-Facing Server Certificate',
         REQUIRED_NOTE,
-        f.form(
-          '/certificate',
-          'Upload',
-          keyPairFields(f, {
-            label: 'Server certificate chain',
-            hint: 'PEM, the leaf certificate first.',
-          }),
-        ),
+        f.form('/certificate', 'Upload', [ownCertificateFields(f), adminPassword(f)]),
       ),
       rsaCard,
       caCard,
@@ -1091,6 +1326,10 @@ export class AdminServer {
   ): Promise<void> {
     const { actions, auth } = this.#o;
     const account = session.account;
+    if (path.startsWith('/start/')) {
+      await this.#startPost(req, res, path, body, session, token);
+      return;
+    }
     const universal = actions.mode().running === 'universal';
     /** The page the form came from, with the result above it. */
     const done = async (problems: string[], back: string, success?: string): Promise<void> => {
@@ -1161,11 +1400,23 @@ export class AdminServer {
     switch (path) {
       case '/csms': {
         const url = value('url');
+        const ca = trustedCa(body);
         await change(
           '/csms',
           'csms_changed',
-          url,
-          () => actions.setCsms(url, value('ca')),
+          `${url}${ca === PUBLIC_CA ? ' (public authority)' : ''}`,
+          async () => {
+            if (body.get('test') === '1') {
+              const problem = await actions.testCsms(url, ca);
+              if (problem !== null)
+                return [
+                  'Not saved: the connection test failed.',
+                  problem.text,
+                  problem.detail,
+                ].filter((line) => line !== '');
+            }
+            return actions.setCsms(url, ca);
+          },
           'Saved. The CSMS applies after the controller restarts.',
         );
         return;
@@ -1250,6 +1501,39 @@ export class AdminServer {
           actions.setServerTls(...keyPair()),
         );
         return;
+      case '/certificate/create':
+        await change(
+          '/certificate',
+          'station_certificate_created',
+          value('host').slice(0, 253),
+          () => actions.createStationCertificate(value('host')),
+        );
+        return;
+      case '/mode/evtivity': {
+        if (!(await auth.confirm(body.get('password') ?? '', address(req)))) {
+          await this.#audit(req, account, 'evtivity_setup_refused', 'password');
+          await done(['the password is wrong'], '/mode');
+          return;
+        }
+        await change(
+          '/mode',
+          'evtivity_setup',
+          value('address').slice(0, 300),
+          async () => {
+            const problem = await actions.connectEvtivity(
+              value('address'),
+              value('code'),
+              value('ca'),
+            );
+            return problem === null
+              ? null
+              : [problem.message, problem.detail].filter((line) => line !== '');
+          },
+          'The CSMS accepted the setup code. The controller restarts once no station charges.',
+        );
+        if (actions.mode().next === 'evtivity') this.#restartSoon(res);
+        return;
+      }
       case '/certificate/client-ca':
         await change('/certificate', 'client_ca_changed', 'uploaded', () =>
           actions.setClientCa(value('ca'), value('version')),
@@ -1356,7 +1640,7 @@ export class AdminServer {
         await this.#audit(req, account, 'password_change', '');
         const result = await auth.changePassword(value('current'), value('next'), address(req));
         if (result === 'ok') {
-          auth.signOut(token);
+          await auth.signOut(token);
           redirect(res, '/sign-in');
           return;
         }
@@ -1376,6 +1660,180 @@ export class AdminServer {
         sendMessage(res, 404, 'Not Found', 'No such page.', this.#frame(path, session));
     }
   }
+
+  /** Restarts once the browser has the answer, and only while no member charges. */
+  #restartSoon(res: ServerResponse): void {
+    const restart = (): void => {
+      setTimeout(() => {
+        this.#o.actions.restart().catch((err: unknown) => {
+          this.#o.logger.error({ err }, 'restart after the setup failed');
+        });
+      }, RESTART_DELAY_MS).unref();
+    };
+    if (res.writableFinished) restart();
+    else res.once('finish', restart);
+  }
+
+  /** The forms of the guided setup: the actions of the pages, with the next step as the answer. */
+  async #startPost(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    body: URLSearchParams,
+    session: AdminSession,
+    token: string | undefined,
+  ): Promise<void> {
+    const { actions, auth } = this.#o;
+    const value = (name: string): string => (body.get(name) ?? '').trim();
+    const again = (to: StartPage, result: StartResult): void => {
+      this.#sendStart(req, res, 400, to, session, result);
+    };
+    const step = path as StartPage;
+    /** What the form shows again. The code, the key and the passphrases never go back. */
+    const values = Object.fromEntries(
+      ['address', 'url', 'trust', 'ca', 'host', 'cert', 'list'].map((k) => [k, value(k)]),
+    );
+    if (path !== '/start/finish' && path !== '/start/stations' && !this.#guided(session)) {
+      if (!(await auth.confirm(body.get('password') ?? '', address(req)))) {
+        await this.#audit(req, session.account, 'setup_step_refused', 'password');
+        again(step, { values, errors: { password: 'The password is wrong.' } });
+        return;
+      }
+    }
+    /** Audit first, then the change (U8), as on the pages. True when it was done. */
+    const change = async (
+      event: string,
+      detail: string,
+      run: () => Promise<string | null>,
+      refused: (problem: string) => StartResult,
+    ): Promise<boolean> => {
+      await this.#audit(req, session.account, event, detail.slice(0, 500));
+      const problem = await run();
+      if (problem === null) return true;
+      await this.#audit(req, session.account, `${event}_refused`, problem.slice(0, 500));
+      again(step, { values, ...refused(problem) });
+      return false;
+    };
+    switch (path) {
+      case '/start/evtivity': {
+        await this.#audit(req, session.account, 'evtivity_setup', value('address').slice(0, 300));
+        const problem = await actions.connectEvtivity(
+          value('address'),
+          value('code'),
+          body.get('ca') ?? '',
+        );
+        if (problem !== null) {
+          await this.#audit(req, session.account, 'evtivity_setup_refused', problem.message);
+          again(step, connectResult(value('address'), body.get('ca') ?? '', problem));
+          return;
+        }
+        await actions.endGuide();
+        await auth.carryOver(token);
+        this.#restartSoon(res);
+        redirect(res, '/start/connecting');
+        return;
+      }
+      case '/start/csms': {
+        const url = value('url');
+        const ca = trustedCa(body);
+        if (body.get('anyway') !== '1') {
+          const failed = await actions.testCsms(url, ca);
+          if (failed !== null) {
+            const about = /root CA does not parse/.test(failed.text)
+              ? 'ca'
+              : /must use wss:/.test(failed.text)
+                ? 'url'
+                : null;
+            again(step, {
+              values,
+              ...(about === null
+                ? { problem: failed.text, detail: failed.detail, testFailed: true }
+                : { errors: { [about]: failed.text } }),
+            });
+            return;
+          }
+        }
+        if (
+          await change(
+            'csms_changed',
+            url,
+            () => actions.setCsms(url, ca),
+            (problem) => ({ problem: sentence(problem) }),
+          )
+        )
+          redirect(res, '/start/certificate');
+        return;
+      }
+      case '/start/certificate/create':
+        if (
+          await change(
+            'station_certificate_created',
+            value('host'),
+            () => actions.createStationCertificate(value('host')),
+            (problem) => ({ errors: { host: sentence(problem) } }),
+          )
+        )
+          redirect(res, '/start/certificate');
+        return;
+      case '/start/certificate/upload':
+        if (
+          await change(
+            'certificate_changed',
+            'changed',
+            () =>
+              actions.setServerTls(
+                body.get('cert') ?? '',
+                body.get('key') ?? '',
+                body.get('passphrase') ?? '',
+                value('host'),
+              ),
+            (problem) => ({ problem: sentence(problem) }),
+          )
+        )
+          redirect(res, '/start/stations');
+        return;
+      case '/start/stations': {
+        const list = value('list')
+          .split(/\s+/)
+          .filter((s) => s !== '');
+        const { open, profile3 } = actions.members();
+        if (
+          await change(
+            'members_changed',
+            `${String(list.length)} listed`,
+            () => actions.setMembers(list, open, profile3),
+            (problem) => ({ errors: { list: sentence(problem) } }),
+          )
+        )
+          redirect(res, '/start/summary');
+        return;
+      }
+      case '/start/finish':
+        await this.#audit(req, session.account, 'setup_finished', '');
+        await actions.endGuide();
+        if (actions.csms().next === null) {
+          redirect(res, '/');
+          return;
+        }
+        await auth.carryOver(token);
+        this.#restartSoon(res);
+        redirect(res, '/start/restarting');
+        return;
+      default:
+        sendMessage(res, 404, 'Not Found', 'No such page.', this.#frame(path, session));
+    }
+  }
+}
+
+const sentence = (text: string): string =>
+  `${text.slice(0, 1).toUpperCase()}${text.slice(1)}${text.endsWith('.') ? '' : '.'}`;
+
+const sessionCookie = (token: string): string =>
+  `${SESSION_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`;
+
+/** The CA a CSMS form names: the pasted or chosen one, or the public authorities. */
+function trustedCa(body: URLSearchParams): string {
+  return body.get('trust') === 'public' ? PUBLIC_CA : (body.get('ca') ?? '');
 }
 
 /** Answers with a page that only says what happened. */

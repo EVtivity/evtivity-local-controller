@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -31,7 +31,7 @@ const station = (id: string, stationId = `CS-${id}`) => ({
   circuitId: 'c',
   maxPowerKw: 22,
   loadPriority: 1,
-  minPowerKw: 0,
+  configuredMinPowerKw: 0,
   rateUnit: 'A',
   profileId: 100,
   limitMethod: 'station_max',
@@ -39,7 +39,7 @@ const station = (id: string, stationId = `CS-${id}`) => ({
 });
 
 const config = (root: unknown) => ({
-  schemaVersion: 1,
+  schemaVersion: 2,
   hash: 'c'.repeat(64),
   strategy: 'equal_share',
   root,
@@ -58,7 +58,7 @@ describe('zone configuration (plan 7.6)', () => {
     const circuit = (stations: unknown[]) => node({ type: 'circuit', id: 'c', stations });
     for (const bad of [
       null,
-      { ...config(node({})), schemaVersion: 2 },
+      { ...config(node({})), schemaVersion: 1 },
       { ...config(node({})), hash: 'short' },
       { ...config(node({})), strategy: 'departure_aware' },
       config(circuit([])),

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Property test of the member command guard, memberLimitView and the zone cycle (redesign plan,
@@ -27,6 +27,7 @@ import {
   LOAD_MANAGEMENT_PROFILE_ID,
   profileLimitKw,
 } from '@evtivity/load-rules/load-management-profiles';
+import type { ZoneStatus } from '@evtivity/load-rules/load-management-zone';
 import { createLoadBalancer } from '../../src/load-balancer/index.js';
 import { ManualScheduler } from '../../src/lib/scheduler.js';
 import { memoryLogger } from '../../src/testing/fakes.js';
@@ -107,7 +108,7 @@ const NODE = {
 };
 
 const ZONE = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   hash: 'e'.repeat(64),
   strategy: 'equal_share',
   root: {
@@ -132,7 +133,7 @@ const ZONE = {
           circuitId: 'c1',
           maxPowerKw: RATING_KW,
           loadPriority: 1,
-          minPowerKw: 0,
+          configuredMinPowerKw: 0,
           rateUnit: 'A',
           supportedRateUnits: ['A', 'W'],
           profileId: 100,
@@ -432,7 +433,7 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
   /** The members' lanes, as the controller wires them (per-member lane). */
   const lanes = new MemberLanes();
   /** The last zone status the cycle reported (the counted value of each member). */
-  let lastStatus: Record<string, unknown> | undefined;
+  let lastStatus: ZoneStatus | undefined;
   /** W1: per member, the lifts since its last send and the re-send times. */
   const liftedSinceSend = new Set<string>();
   /** The last station maximum sent to each member, kW. */
@@ -484,8 +485,7 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
         nowMs,
       );
       return {
-        rating: view.counting === 'reread',
-        countOnly: view.counting === 'lasting',
+        counting: view.counting,
         capKw: view.capKw,
         stackLevel: view.plan.stackLevel,
         stationMaxId: view.plan.stationMaxId,
@@ -715,10 +715,7 @@ async function runOnce(seed: number, zoneCase: ZoneCase = { body: ZONE }): Promi
    * counted limit, its rating while the view counts it there).
    */
   const checkCounted = (step: number): void => {
-    const members = (lastStatus?.['members'] ?? []) as {
-      stationId: string;
-      countedKw: number | null;
-    }[];
+    const members = lastStatus?.members ?? [];
     for (const id of IDS) {
       if ([...policy.values()].some((p) => p !== 'Accepted')) return;
       const view = viewOf(id);

@@ -1,9 +1,10 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve, dirname } from 'node:path';
 import { z } from 'zod';
+import { DEFAULT_RELEASE_BASE_URL, releaseBaseUrlProblem } from '../firmware/native-location.js';
 import { fileProblem } from './file-problem.js';
 
 /** OCPP identifierString, 1 to 128 characters: the CSMS `extractStationId` rule. */
@@ -69,6 +70,37 @@ const adminListen = z.strictObject({
   firstRunCodeFile: z.string().min(1).optional(),
 });
 
+const imageUpdates = z.strictObject({
+  kind: z.literal('image'),
+  spoolDir: z.string().min(1),
+  imageRepository: z
+    .string()
+    .regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)+$/, 'must be an image repository')
+    .default('ghcr.io/evtivity/evtivity-local-controller'),
+});
+
+/** A package on the host: the native updater takes signed releases below this address. */
+const nativeUpdates = z.strictObject({
+  kind: z.literal('native'),
+  spoolDir: z.string().min(1),
+  releaseBaseUrl: z
+    .string()
+    .superRefine((value, ctx) => {
+      const problem = releaseBaseUrlProblem(value);
+      if (problem !== null) ctx.addIssue({ code: 'custom', message: problem });
+    })
+    .default(DEFAULT_RELEASE_BASE_URL),
+});
+
+/** A file without `kind` names an image: it is from before the native packages. */
+const updatesSchema = z.preprocess(
+  (value) =>
+    typeof value === 'object' && value !== null && !('kind' in value)
+      ? { kind: 'image', ...value }
+      : value,
+  z.discriminatedUnion('kind', [imageUpdates, nativeUpdates]),
+);
+
 export const bootstrapSchema = z
   .strictObject({
     identity: z.string().regex(IDENTITY, 'must be 1 to 128 OCPP identifierString characters'),
@@ -77,6 +109,14 @@ export const bootstrapSchema = z
      * stored by the admin page decides (Universal mode on a new store).
      */
     mode: z.enum(['universal', 'evtivity']).optional(),
+    /**
+     * Written by `evtivity-lc setup`: the values of this file are defaults the admin page can
+     * change, and a new `id` decides once over what the page stored. A file written by hand has no
+     * `setup`, and the page shows what it sets as fixed.
+     */
+    setup: z
+      .strictObject({ id: z.string().min(1), mode: z.enum(['universal', 'evtivity']) })
+      .optional(),
     /** The CSMS. EVtivity mode needs it here; Universal mode may take it from the admin page. */
     csmsUrl: wssUrl.optional(),
     csmsRootCaFile: z.string().min(1).optional(),
@@ -121,17 +161,11 @@ export const bootstrapSchema = z
     firmwareDir: z.string().min(1).optional(),
     /**
      * The LC's own updates (plan Task 6.2, F2): the spool folder shared with the host updater and
-     * the image repository updates must name (F5). Without it every UpdateFirmware is Rejected.
+     * what an update must name: a digest of the image repository (F5, the default kind, so files
+     * from before the native packages keep their meaning) or a release below the base URL. Without
+     * it every UpdateFirmware is Rejected.
      */
-    updates: z
-      .strictObject({
-        spoolDir: z.string().min(1),
-        imageRepository: z
-          .string()
-          .regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)+$/, 'must be an image repository')
-          .default('ghcr.io/evtivity/evtivity-local-controller'),
-      })
-      .optional(),
+    updates: updatesSchema.optional(),
   })
   .superRefine((value, ctx) => {
     if (value.mode === 'evtivity') {

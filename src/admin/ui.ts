@@ -1,7 +1,7 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { LOGO_PATH, STYLESHEET_PATH } from './http.js';
+import { LOGO_PATH, SCRIPT_PATH, STYLESHEET_PATH } from './http.js';
 
 /**
  * Every UI element of the admin page. A page builds its body from these components and holds no
@@ -88,14 +88,36 @@ export interface PageFrame {
 const logo = (size: number): Html =>
   markup`<img${attrs({ src: LOGO_PATH, alt: '', width: size, height: size })}>`;
 
+/** The guided setup around its page: the steps, which one this is, and the way out. */
+export interface SetupFrame {
+  steps: readonly string[];
+  /** The index of this step. */
+  at: number;
+  csrf: string;
+  /** The last page: nothing is left to continue. */
+  end?: boolean;
+}
+
 /**
- * One admin page: server-rendered HTML, no script, the same-origin stylesheet and logo only.
- * Without a frame (first run, sign-in, refusals) it is a centered card under the logo.
+ * One admin page: server-rendered HTML, the same-origin stylesheet, script and logo only. Without
+ * a frame (first run, sign-in, refusals) and in the guided setup it is centered under the logo.
  */
-export function page(title: string, body: Content, frame: PageFrame | null, lead?: string): Html {
-  const head = markup`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title} - EVtivity Local Controller</title><link rel="icon" type="image/svg+xml" href="${LOGO_PATH}"><link rel="stylesheet" href="${STYLESHEET_PATH}"></head>`;
+export function page(
+  title: string,
+  body: Content,
+  frame: PageFrame | SetupFrame | null,
+  lead?: string,
+): Html {
+  const head = markup`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title} - EVtivity Local Controller</title><link rel="icon" type="image/svg+xml" href="${LOGO_PATH}"><link rel="stylesheet" href="${STYLESHEET_PATH}"><script src="${SCRIPT_PATH}" defer></script></head>`;
   if (frame === null) {
     return markup`${head}<body><main class="auth"><div class="auth-brand">${logo(64)}<span class="wordmark">EVtivity</span><span class="note">Local Controller</span></div><section class="card"><h1>${title}</h1>${body}</section></main></body></html>`;
+  }
+  if ('steps' in frame) {
+    const steps = frame.steps.map(
+      (s, i) =>
+        markup`<li${attrs({ 'aria-current': i === frame.at && 'step' })} class="${i < frame.at ? 'done' : 'todo'}">${s}</li>`,
+    );
+    return markup`${head}<body><main class="setup"><div class="auth-brand">${logo(48)}<span class="wordmark">EVtivity</span><span class="note">Local Controller</span></div><ol class="steps">${steps}</ol><section class="card"><h1>${title}</h1>${lead !== undefined && markup`<p class="lead">${lead}</p>`}${body}</section>${frame.end !== true && markup`<p class="later"><a href="/">Continue later</a></p>`}</main></body></html>`;
   }
   const links = NAV.filter((n) => frame.universal || !n.universal).map(
     (n) =>
@@ -112,6 +134,46 @@ export const note = (...content: Content[]): Html => markup`<p class="note">${co
 export const hint = (...content: Content[]): Html => markup`<p class="hint">${content}</p>`;
 /** A technical value: an address or a certificate subject. */
 export const mono = (value: string): Html => markup`<p class="mono">${value}</p>`;
+/** The next step of the guided setup, as a button. */
+export const nextStep = (href: string, text: string): Html =>
+  markup`<div class="actions"><a class="btn primary" href="${href}">${text}</a></div>`;
+
+/** Values to choose from instead of typing one: each a link that opens the page with it. */
+export const picks = (label: string, items: readonly { href: string; text: string }[]): Html =>
+  markup`<div class="picks"><span class="hint">${label}</span>${items.map((i) => markup`<a class="btn secondary" href="${i.href}">${i.text}</a>`)}</div>`;
+
+/** The technical words of a problem, small, for whoever helps. */
+export const technical = (text: string): Html => markup`<p class="hint technical">${text}</p>`;
+
+/** What the page does not need once the code came with its address; the script hides it. */
+export const withoutCode = (...content: Content[]): Html =>
+  markup`<div data-without-code>${content}</div>`;
+
+/** Fields only shown while the select before them does not say `public`: the browser decides. */
+export const unlessPublic = (...content: Content[]): Html =>
+  markup`<div class="unless-public">${content}</div>`;
+
+/** A decision between a few ways to go on: each a link with one sentence. */
+export const choices = (
+  items: readonly { href: string; title: string; text: string; tag?: string }[],
+): Html =>
+  markup`<ul class="choices">${items.map(
+    (c) =>
+      markup`<li><a href="${c.href}"><strong>${c.title}${c.tag !== undefined && [' ', badge(c.tag, 'plain')]}</strong><span class="note">${c.text}</span></a></li>`,
+  )}</ul>`;
+
+let copies = 0;
+/** A value other people need, with a button that copies it. */
+export function copyable(value: string): Html {
+  copies = (copies + 1) % 1_000_000;
+  const id = `copy${String(copies)}`;
+  return markup`<div class="copy"><p class="mono" id="${id}">${value}</p><button type="button" class="btn secondary" data-copy="${id}" hidden>Copy</button></div>`;
+}
+
+/** Waits for the controller and then goes on to `next`; without the script the link does. */
+export const waiting = (next: string, text: string): Html =>
+  markup`<div class="waiting" data-wait="${next}" role="status"><span class="spinner"></span>${p(text)}</div><p class="note" id="wait-for"></p><p class="note" id="wait-slow" hidden>No answer yet. When the controller has a new certificate, the browser warns once more, as at the start. ${link(next, 'Open the page')} and continue.</p><p class="field-error" id="wait-problem"></p><p class="hint technical" id="wait-detail"></p><p class="hint">${link(next, 'Check now')}</p>`;
+
 export const link = (href: string, text: string): Html => markup`<a href="${href}">${text}</a>`;
 
 /** The note a form with required fields carries. */
@@ -234,6 +296,9 @@ export interface FieldOptions {
   /** A select of these [value, label] options in place of an input. */
   options?: readonly (readonly [string, string])[];
   textarea?: boolean;
+  /** A text field a chosen file can fill: the file types to offer. */
+  file?: string;
+  placeholder?: string;
 }
 
 /** A field's hint and error, and the ids its control names them by. */
@@ -294,7 +359,7 @@ export class Forms {
     const { by, notes } = described(id, o);
     const value = typeof o.value === 'string' || typeof o.value === 'number' ? String(o.value) : '';
     const common = markup` id="${id}" name="${name}"${attrs({
-      required: o.required,
+      required: o.required === true && o.file === undefined,
       'aria-describedby': by,
       'aria-invalid': (o.error ?? '') !== '' && 'true',
       autocomplete: o.autocomplete,
@@ -318,11 +383,18 @@ export class Forms {
         max: o.max,
         minlength: o.minlength,
         pattern: o.pattern,
+        placeholder: o.placeholder,
         inputmode: number && 'decimal',
       })} value="${value}">`;
     }
     const unit = o.unit !== undefined && markup` <span class="unit">(${o.unit})</span>`;
     const req = o.required === true && markup` <span class="req" aria-hidden="true">*</span>`;
+    if (o.file !== undefined) {
+      // The script puts the chosen file into the text field, which is what the form sends. Without
+      // the script only the text field is there. The server checks that it is not empty: a browser
+      // cannot point at an empty field that is folded away.
+      return markup`<div class="field"><label for="${id}-file">${label}${unit}${req}</label><div class="file" hidden><input type="file" id="${id}-file" data-into="${id}" accept="${o.file}"></div><details class="paste" open><summary>Paste as text instead</summary><label for="${id}">${label} as text</label>${control}</details>${notes}</div>`;
+    }
     return markup`<div class="field"><label for="${id}">${label}${unit}${req}</label>${control}${notes}</div>`;
   }
 

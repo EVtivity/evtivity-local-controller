@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { ActionRegistry } from '@evtivity/ocpp-protocol';
@@ -89,7 +89,7 @@ describe('the LC device model reports (plan 7.5)', () => {
   it('U4: ZoneConfigHash names the hash of a readable configuration only', async () => {
     const hash = 'c'.repeat(64);
     const zone = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       hash,
       strategy: 'equal_share',
       root: {
@@ -117,7 +117,7 @@ describe('the LC device model reports (plan 7.5)', () => {
     expect(get('EVtivityLocalController', 'ZoneConfigHash')).toBe(hash);
     for (const unreadable of [
       '{"schemaVersion":1,',
-      JSON.stringify({ ...zone, schemaVersion: 2 }),
+      JSON.stringify({ ...zone, schemaVersion: 1 }),
     ]) {
       await model.setInternal({ 'lc:zoneConfig': unreadable, 'lc:zoneConfigHash': hash });
       expect(get('EVtivityLocalController', 'ZoneConfigHash')).toBe('');
@@ -451,5 +451,32 @@ describe('EVtivityLocalController.StationCertificateOrganization (A00.FR.404, O3
       ).toBe('Rejected');
     }
     expect(get('EVtivityLocalController', 'StationCertificateOrganization')).toBe('EVtivity Test');
+  });
+});
+
+describe('how the controller is installed', () => {
+  it.each([
+    [{}, 'image', '', ''],
+    [
+      {
+        installKind: 'native',
+        releaseBaseUrl: 'https://mirror.example/lc',
+        packageVersion: '0.1.57',
+      } as const,
+      'native',
+      'https://mirror.example/lc',
+      '0.1.57',
+    ],
+  ])('how it is installed is reported read-only', async (ctx, kind, base, version) => {
+    model = await DeviceModel.load({ ...CONTEXT, ...ctx }, { queueDepth: () => 0 }, store);
+    expect(get('EVtivityLocalController', 'InstallKind')).toBe(kind);
+    expect(get('EVtivityLocalController', 'Platform')).toBe('linux-x64');
+    expect(get('EVtivityLocalController', 'ReleaseBaseUrl')).toBe(base);
+    expect(get('EVtivityLocalController', 'PackageVersion')).toBe(version);
+    for (const name of ['InstallKind', 'Platform', 'ReleaseBaseUrl', 'PackageVersion']) {
+      expect((await set('EVtivityLocalController', name, 'native'))[0]?.attributeStatus).toBe(
+        'Rejected',
+      );
+    }
   });
 });

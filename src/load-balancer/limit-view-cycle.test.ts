@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // The zone cycle reads each member's count and cap through memberLimitView (redesign plan
@@ -6,11 +6,16 @@
 // the others, and a CSMS station cap lowers what the member is allocated and sent.
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { profileLimitKw } from '@evtivity/load-rules/load-management-profiles';
+import {
+  LOAD_MANAGEMENT_PROFILE_ID,
+  profileLimitKw,
+} from '@evtivity/load-rules/load-management-profiles';
 import { EPSILON_KW } from '@evtivity/load-rules/load-management-model';
 import { ManualScheduler } from '../lib/scheduler.js';
 import { memoryLogger } from '../testing/fakes.js';
 import { ZoneState } from '../zone/state.js';
+import type { ZoneStatus } from '@evtivity/load-rules/load-management-zone';
+import type { RatingCounting } from '../zone/limit-view.js';
 import { createLoadBalancer, type LoadBalancer } from './index.js';
 import { MemberLanes } from '../zone/member-lanes.js';
 
@@ -65,7 +70,7 @@ function member(n: number, evses = 1): Record<string, unknown> {
     circuitId: 'c1',
     maxPowerKw: 22 * evses,
     loadPriority: 1,
-    minPowerKw: 0,
+    configuredMinPowerKw: 0,
     rateUnit: 'A',
     supportedRateUnits: ['A', 'W'],
     profileId: 100,
@@ -90,7 +95,7 @@ function member(n: number, evses = 1): Record<string, unknown> {
 
 function zone(firstEvses = 1): Record<string, unknown> {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     hash: 'f'.repeat(64),
     strategy: 'equal_share',
     root: {
@@ -125,13 +130,13 @@ let calls: { stationId: string; action: string; payload: Record<string, unknown>
 let views: Map<
   string,
   {
-    rating: boolean;
+    counting: RatingCounting;
     capKw: number | null;
     stackLevel?: number;
     stationMaxId?: number;
     /** W1 per view read, in order (the last one repeats). */
     hold?: boolean[];
-    countOnly?: boolean;
+    reasons?: readonly string[];
   }
 >;
 let answer: (stationId: string) => string;
@@ -139,6 +144,8 @@ let sharing: boolean;
 let clearAnswer: string;
 let clearGate: Promise<void> | undefined;
 let lanes: MemberLanes;
+let statuses: ZoneStatus[];
+let log: ReturnType<typeof memoryLogger>;
 
 const RATE = { rateUnit: 'A' as const, voltageV: 230, phases: 3 };
 
@@ -182,19 +189,21 @@ function build(): LoadBalancer {
     lanes,
     protocolOf: () => 'ocpp2.1',
     scheduler,
-    logger: memoryLogger().logger,
-    reportStatus: () => undefined,
+    logger: log.logger,
+    reportStatus: (status) => {
+      statuses.push(status);
+    },
     limitView: (stationId) => {
-      const v = views.get(stationId) ?? { rating: false, capKw: null };
+      const v = views.get(stationId) ?? { counting: 'none', capKw: null };
       const holdSends =
         v.hold === undefined ? false : v.hold.length > 1 ? v.hold.shift() : v.hold[0];
       return {
-        rating: v.rating,
+        counting: v.counting,
         capKw: v.capKw,
         stackLevel: v.stackLevel ?? 1,
         stationMaxId: v.stationMaxId ?? 100,
         holdSends: holdSends === true,
-        countOnly: v.countOnly === true,
+        ...(v.reasons === undefined ? {} : { reasons: v.reasons }),
       };
     },
   });
@@ -248,6 +257,8 @@ beforeEach(async () => {
   state = new ZoneState();
   scheduler = new ManualScheduler(1_000_000);
   calls = [];
+  statuses = [];
+  log = memoryLogger();
   views = new Map();
   answer = () => 'Accepted';
   sharing = true;
@@ -267,19 +278,19 @@ beforeEach(async () => {
 describe('the zone cycle through memberLimitView (redesign Task 7, U13, U14)', () => {
   it('U13 (b): a member the view counts at its rating takes its rating from the others', async () => {
     expect(stationKw('CS2')).toBeCloseTo(11, 1);
-    views.set('CS1', { rating: true, capKw: null });
+    views.set('CS1', { counting: 'reread', capKw: null });
     await run(10_000);
     await run(10_000);
     // CS1 counts at 22 kW of the 33 kW circuit: the others share what is left.
     expect(stationKw('CS2') + stationKw('CS3')).toBeLessThanOrEqual(11 + EPSILON_KW * 2);
-    views.set('CS1', { rating: false, capKw: null });
+    views.set('CS1', { counting: 'none', capKw: null });
     await run(10_000);
     await run(10_000);
     expect(stationKw('CS2')).toBeCloseTo(11, 1);
   });
 
   it('U14: a CSMS station cap bounds what the member is sent and frees the rest for the others', async () => {
-    views.set('CS1', { rating: false, capKw: 4 });
+    views.set('CS1', { counting: 'none', capKw: 4 });
     await run(10_000);
     await run(10_000);
     expect(stationKw('CS1')).toBeLessThanOrEqual(4 + EPSILON_KW);
@@ -287,28 +298,28 @@ describe('the zone cycle through memberLimitView (redesign Task 7, U13, U14)', (
   });
 
   it('U13: the station maximum goes out at the top level under the planned id, and again when either changes', async () => {
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 4 });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 4 });
     await run(10_000);
     expect(lastMax('CS1')).toMatchObject({ stackLevel: 4, id: 100 });
     const sent = calls.length;
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 6 });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 6 });
     await run(10_000);
     // Same kW, new level: sent again at once (no refresh wait).
     expect(calls.length).toBeGreaterThan(sent);
     expect(lastMax('CS1')).toMatchObject({ stackLevel: 6 });
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 6, stationMaxId: 1_500_000_000 });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 6, stationMaxId: 1_500_000_000 });
     await run(10_000);
     expect(lastMax('CS1')).toMatchObject({ stackLevel: 6, id: 1_500_000_000 });
   });
 
   it('U11: the limit counts as the controller own only at the current level and id', async () => {
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 4 });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 4 });
     await run(10_000);
     const own = { id: 100, purpose: 'ChargingStationMaxProfile', stackLevel: 4, evse: 0 };
     expect(lb.ownsLimitProfile('CS1', own, 0)).toBe(true);
     expect(lb.ownsLimitProfile('CS1', { ...own, stackLevel: 1 }, 0)).toBe(false);
     expect(lb.limitAcceptedSince('CS1', 0)).toBe(true);
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 5 });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 5 });
     // Before the new level is accepted, neither holds.
     answer = (id) => (id === 'CS1' ? 'Rejected' : 'Accepted');
     await run(10_000);
@@ -317,7 +328,7 @@ describe('the zone cycle through memberLimitView (redesign Task 7, U13, U14)', (
   });
 
   it('F5: a refused station maximum at the top level is reported for the view', async () => {
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 4 });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 4 });
     answer = (id) => (id === 'CS1' ? 'Rejected' : 'Accepted');
     await run(10_000);
     expect(lb.refusedAtTop('CS1')).toBe(true);
@@ -412,7 +423,7 @@ describe('the zone cycle through memberLimitView (redesign Task 7, U13, U14)', (
     let open: () => void = () => undefined;
     const slow = lanes.run('CS1', () => new Promise<void>((r) => (open = r)));
     await new Promise((r) => setImmediate(r));
-    views.set('CS2', { rating: false, capKw: 4 });
+    views.set('CS2', { counting: 'none', capKw: 4 });
     await run(10_000);
     // CS2's lowered limit goes out although CS1's lane is busy.
     expect(stationKw('CS2')).toBeLessThanOrEqual(4 + EPSILON_KW);
@@ -440,7 +451,7 @@ describe('the zone cycle through memberLimitView (redesign Task 7, U13, U14)', (
   it('W1: a member in its wait when the cycle reads its view gets no station maximum', async () => {
     const before = maxSends('CS1');
     // In the wait at the cycle's view read, out of it by the send (only the cycle check holds it).
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 3, hold: [true, false] });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 3, hold: [true, false] });
     await run(10_000);
     expect(maxSends('CS1')).toBe(before);
   });
@@ -448,28 +459,140 @@ describe('the zone cycle through memberLimitView (redesign Task 7, U13, U14)', (
   it('W1, lane liveness: a member whose wait began after the cycle read its view gets nothing at send time', async () => {
     const before = maxSends('CS1');
     // Out of the wait at the view read, in it by the send (only the send-time check holds it).
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 3, hold: [false, true] });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 3, hold: [false, true] });
     await run(10_000);
     expect(maxSends('CS1')).toBe(before);
   });
 
   it('review M1: a lowered station maximum goes out during the W1 wait', async () => {
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 3 });
+    views.set('CS1', { counting: 'none', capKw: null, stackLevel: 3 });
     await run(10_000);
     const before = maxSends('CS1');
     // In the wait, and the CSMS cap lowers what CS1 may get.
-    views.set('CS1', { rating: false, capKw: 2, stackLevel: 3, hold: [true] });
+    views.set('CS1', { counting: 'none', capKw: 2, stackLevel: 3, hold: [true] });
     await run(10_000);
     expect(maxSends('CS1')).toBe(before + 1);
     expect(stationKw('CS1')).toBeLessThanOrEqual(2 + EPSILON_KW);
   });
 
   it('review M2: a member at its rating for a lasting reason counts at its rating without a station maximum every cycle', async () => {
-    views.set('CS1', { rating: false, capKw: null, stackLevel: 1, countOnly: true });
+    views.set('CS1', { counting: 'lasting', capKw: null, stackLevel: 1 });
     const before = maxSends('CS1');
     for (let i = 0; i < 6; i++) await run(10_000);
     // Counted at its 22 kW rating: the others share what is left of the 33 kW circuit.
     expect(stationKw('CS2') + stationKw('CS3')).toBeLessThanOrEqual(11 + 2 * EPSILON_KW);
     expect(maxSends('CS1') - before).toBeLessThanOrEqual(1);
+  });
+
+  it('a member at its rating for a lasting reason gets power again after its 0 kW while idle', async () => {
+    views.set('CS1', { counting: 'lasting', capKw: null, stackLevel: 1 });
+    state.observeCall(
+      'CS1',
+      'TransactionEvent',
+      { eventType: 'Ended', transactionInfo: { transactionId: 'T1' } },
+      scheduler.now(),
+    );
+    for (let i = 0; i < 3; i++) await run(10_000);
+    expect(stationKw('CS1')).toBe(0);
+    start('CS1', 'T-NEW');
+    for (let i = 0; i < 3; i++) await run(10_000);
+    expect(stationKw('CS1')).toBeGreaterThan(4);
+    // It counted at its rating all the time: the others keep what the 33 kW circuit leaves.
+    expect(stationKw('CS2') + stationKw('CS3')).toBeLessThanOrEqual(11 + 2 * EPSILON_KW);
+  });
+
+  describe('the zone status never looks safer than the zone is (I13)', () => {
+    const levelUnknown = {
+      counting: 'lasting' as const,
+      capKw: null,
+      reasons: ['level-unknown'],
+    };
+    const budget = (kw: number): Record<string, unknown> => ({
+      evseId: 0,
+      chargingProfile: {
+        id: LOAD_MANAGEMENT_PROFILE_ID,
+        stackLevel: 1,
+        chargingProfilePurpose: 'ChargingStationMaxProfile',
+        chargingProfileKind: 'Absolute',
+        chargingSchedule: [
+          {
+            id: 1,
+            chargingRateUnit: 'W',
+            chargingSchedulePeriod: [{ startPeriod: 0, limit: kw * 1000 }],
+          },
+        ],
+      },
+    });
+    const cs1 = (): unknown => statuses.at(-1)?.members.find((m) => m.stationId === 'CS1');
+
+    it('counts a charger that reports no stack level at its 22 kW, not at a limit it may ignore', async () => {
+      views.set('CS1', levelUnknown);
+      expect(await lb.onBudget(budget(10))).toBe('Accepted');
+      await run(10_000);
+      await run(10_000);
+      // The three limits together fit the 10 kW; CS1 may draw 22 kW whatever it was sent.
+      const sentKw = IDS.reduce((sum, id) => sum + stationKw(id), 0);
+      expect(sentKw).toBeLessThanOrEqual(10 + 3 * EPSILON_KW);
+      const status = statuses.at(-1);
+      expect(status).toMatchObject({ schemaVersion: 2, budgetKw: 10 });
+      expect(status?.counted?.most.kw).toBeGreaterThanOrEqual(22);
+      expect(status?.counted?.least).toMatchObject({ kw: 22 });
+      expect(cs1()).toMatchObject({ countedKw: 22, reasons: ['level-unknown'] });
+      // The controller's own page reads the same status, and the log says it once.
+      expect(lb.zoneStatus()).toBe(status);
+      const above = () => log.lines().filter((l) => String(l['msg']).startsWith('zone above'));
+      expect(above()).toHaveLength(1);
+      await run(10_000);
+      expect(above()).toHaveLength(1);
+    });
+
+    it('is within its budget with such a charger once the budget carries its rating', async () => {
+      views.set('CS1', levelUnknown);
+      await lb.onBudget(budget(33));
+      for (let i = 0; i < 3; i++) await run(10_000);
+      const status = statuses.at(-1);
+      expect(cs1()).toMatchObject({ countedKw: 22 });
+      expect(status?.counted?.most.kw).toBeLessThanOrEqual(33 + EPSILON_KW);
+    });
+
+    it('counts a member at its rating too while its limit is read back', async () => {
+      await lb.onBudget(budget(10));
+      await run(10_000);
+      await run(10_000);
+      expect(statuses.at(-1)?.counted?.most.kw).toBeLessThanOrEqual(10 + EPSILON_KW);
+      const token = lb.pin('CS1');
+      await run(10_000);
+      expect(statuses.at(-1)?.counted?.most.kw).toBeGreaterThanOrEqual(22);
+      expect(cs1()).toMatchObject({ countedKw: 22 });
+      lb.unpin('CS1', token);
+      await run(10_000);
+      await run(10_000);
+      expect(statuses.at(-1)?.counted?.most.kw).toBeLessThanOrEqual(10 + EPSILON_KW);
+    });
+  });
+
+  it('a charger that reports no stack level gets its limit once, not in every cycle of its takeover', async () => {
+    views.set('CS1', { counting: 'lasting', capKw: null, stackLevel: 1 });
+    // The takeover asks again every 30 s and holds the member pinned meanwhile.
+    lb.pin('CS1');
+    await run(10_000);
+    const before = maxSends('CS1');
+    for (let i = 0; i < 12; i++) await run(10_000);
+    expect(maxSends('CS1') - before).toBe(0);
+    // A boot may have dropped it, and another value is another limit.
+    state.observeCall('CS1', 'BootNotification', {}, scheduler.now());
+    await run(10_000);
+    expect(maxSends('CS1') - before).toBe(1);
+    views.set('CS1', { counting: 'lasting', capKw: 5, stackLevel: 1 });
+    await run(10_000);
+    expect(maxSends('CS1') - before).toBe(2);
+    // It answered at last: the limit goes out at the level it reported.
+    views.set('CS1', { counting: 'reread', capKw: 5, stackLevel: 8 });
+    await run(10_000);
+    expect(maxSends('CS1') - before).toBe(3);
+    // Again after the refresh period, as at every station.
+    views.set('CS1', { counting: 'lasting', capKw: 5, stackLevel: 8 });
+    await run(6 * 60_000);
+    expect(maxSends('CS1') - before).toBeGreaterThanOrEqual(4);
   });
 });

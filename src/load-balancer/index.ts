@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { randomUUID } from 'node:crypto';
@@ -11,14 +11,23 @@ import {
   type LimitSendCommand,
 } from '@evtivity/load-rules/load-limit-sends';
 import { expireWaits } from '@evtivity/load-rules/load-limit-reservations';
-import { mightEnforceKw } from '@evtivity/load-rules/load-limit-might';
+import { mightEnforceKw, stationMaximumKw } from '@evtivity/load-rules/load-limit-might';
 import type { AppliedAllocation } from '@evtivity/load-rules/load-limit-records';
 import {
   limitInBackoff,
   limitTransition,
   UNKNOWN_LIMIT,
 } from '@evtivity/load-rules/load-limit-state';
-import { cutsBeforeRaises, stationProfileWatts } from '@evtivity/load-rules/load-management-rules';
+import {
+  cutsBeforeRaises,
+  stationProfileWatts,
+  zoneLoad,
+} from '@evtivity/load-rules/load-management-rules';
+import {
+  ZONE_SCHEMA_VERSION,
+  zoneWithinBudget,
+  type ZoneStatus,
+} from '@evtivity/load-rules/load-management-zone';
 import {
   buildLoadManagementProfile,
   LOAD_MANAGEMENT_PROFILE_ID,
@@ -31,19 +40,21 @@ import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { CutOffLimits, CutOffLimitState } from '../ocpp16/index.js';
 import { configStations, parseZoneConfig, type ZoneConfig } from '../zone/config.js';
 import { sendStationLimit, type CallMember, type LimitReply } from '../zone/limit-sender.js';
+import type { RatingCounting } from '../zone/limit-view.js';
 import type { ZoneState } from '../zone/state.js';
 import { ZoneBudget, type BudgetStore } from './zone-budget.js';
 import { lowestBudgetKw, parseBudgetSchedule, type BudgetRate } from './budget-schedule.js';
 import { ZoneRecords, type ZoneRecordStore } from './zone-records.js';
 import { readStoredZone, validZone, type StoredZone } from './stored-zone.js';
-import { entryAfterReply } from './limit-replies.js';
+import { entryAfterBoot, entryAfterReply } from './limit-replies.js';
 import { HOLD_FALLBACK_PROFILE_ID, carryHeldRecords, holdRate } from './zone-hold.js';
 import { roomForRating } from './clear-room.js';
 import { LOCAL_GENERATION_PROFILE_ID } from '../zone/takeover.js';
 import { PendingClears } from '../zone/pending-clears.js';
 import { MemberLanes } from '../zone/member-lanes.js';
 import { LIMIT_PURPOSES, type StationProfile } from '../zone/clear-effect.js';
-import { awaitsBudget, liveZoneTree, rootKw } from './zone-tree.js';
+import { PauseProtection } from './pause-protection.js';
+import { liveZoneTree, rootKw } from './zone-tree.js';
 import { OwnTxLimits, circuitOf, type TxPlan } from '../zone/own-tx-limits.js';
 import type { MemberCircuit, MemberSession } from '../zone/csms-tx-profiles.js';
 import type { HierarchyNode, StationPowerInfo } from '@evtivity/load-rules/load-management-model';
@@ -72,6 +83,8 @@ export interface LoadBalancer {
    * kW (invariant I1); 0 without a zone configuration. The only reader of the budget record.
    */
   zoneBudgetKw(): number;
+  /** The last zone status (U16); null before one. */
+  zoneStatus(): ZoneStatus | null;
   /** DataTransfer `ZoneConfig` on the own connection (plan 7.6). */
   onZoneConfig(data: unknown): Promise<'Accepted' | 'Rejected'>;
   /**
@@ -163,7 +176,7 @@ export interface LoadBalancerOptions {
   /** The zone configuration changed (stored or reloaded): newly limited members are taken over. */
   onConfigChange?: () => void;
   /** Sends the zone status to the CSMS (DataTransfer `ZoneStatus`); fail-open. */
-  reportStatus(status: Record<string, unknown>): void;
+  reportStatus(status: ZoneStatus): void;
   /**
    * The held CSMS transaction limits per charging EVSE of a member, kW (U12,
    * `CsmsTxProfiles.evseCaps`). Absent: no held limits.
@@ -204,7 +217,12 @@ export interface LoadBalancerOptions {
 
 /** What the zone cycle takes from `memberLimitView` for one member. */
 export interface LimitViewVerdict {
-  rating: boolean;
+  /**
+   * How it counts at its rating: `reread`, its limit goes out again; `lasting`, it counts through the
+   * shared rules' foreign-profile flag and its records keep their backoff and refresh rules, so its
+   * limit does not go out every cycle (review M2).
+   */
+  counting: RatingCounting;
   capKw: number | null;
   /** The member's top stack level (1 when unknown, F8): the controller's limit goes out there. */
   stackLevel: number;
@@ -212,11 +230,8 @@ export interface LimitViewVerdict {
   stationMaxId: number;
   /** W1: the controller waits before it sends the member its station maximum again. */
   holdSends?: boolean;
-  /**
-   * The member counts at its rating for a lasting reason (review M2): counted through the shared
-   * rules' foreign-profile flag, its sends kept to the records' backoff and refresh rules.
-   */
-  countOnly?: boolean;
+  /** Why it counts at its rating (`memberLimitView`), for the zone status. */
+  reasons?: readonly string[];
   /** The ids of the controller's Tx profiles on the member (the ledger's, LC01.FR.020). */
   txId?: (evse: number) => number;
   txDefaultId?: number;
@@ -247,6 +262,10 @@ function sessionsOf(state: ZoneState, stationId: string): MemberSession[] {
     startSeen: s.startSeenAtMs !== undefined,
   }));
 }
+
+/** The name of a session in the rules and the records. */
+const sessionId = (stationId: string, session: { transactionId: string }): string =>
+  `${stationId}:${session.transactionId}`;
 
 /** The tree with the listed members counted at their rating by the shared rules (review M2). */
 function withForeignProfile(
@@ -290,6 +309,21 @@ interface StationCommand extends LimitSendCommand {
   /** A U4 hold (0 kW): always goes out, never held by W1. */
   hold?: true;
 }
+
+/**
+ * Who holds a member at its rating, by token, and the first cycle whose accepted limit ends it. A
+ * `lift` may take the controller's limit away; a `read` (the takeover, `pin`) takes nothing.
+ */
+interface MemberPin {
+  holds: Map<string, 'lift' | 'read'>;
+  acceptFromCycle?: number;
+}
+
+/**
+ * Why the cycle counts a member at its rating. All but `lasting`: the limit it holds is in doubt,
+ * so its record starts anew and its limit goes out again.
+ */
+type AtRating = 'boot' | 'pin' | 'reread' | 'lasting';
 
 export const MODULE = 'load-balancer';
 export const TASK = '5.2';
@@ -336,7 +370,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
    * Members counted at their rating while a CSMS clear of their limit waits or runs (U5): the
    * requests that hold the pin, and the first cycle whose accepted limit ends it.
    */
-  const pins = new Map<string, { holds: Set<string>; acceptFromCycle?: number }>();
+  const pins = new Map<string, MemberPin>();
   const roomWaiters = new Map<
     string,
     {
@@ -346,8 +380,9 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       timer?: TimerHandle;
     }
   >();
-  /** Members the last cycle counted at their rating by `limitView` (U13). */
-  let ratingMembers = new Set<string>();
+  let lastStatus: ZoneStatus | null = null;
+  /** The members the last cycle counted at their rating. */
+  let atRating = new Map<string, AtRating>();
   /** The last cycle's view of each member (its planned level and id). */
   let lastViews = new Map<string, LimitViewVerdict>();
   /** Where each member last accepted the controller's station maximum: level and id (U13). */
@@ -358,6 +393,8 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   let viewInputs = new Map<string, { circuit: MemberCircuit; stationMaxDefaultId: number }>();
   /** The last station maximum sent to each member, kW (whatever its answer): what lowers it. */
   const lastSentKw = new Map<string, number>();
+  /** Whom a pause protects (U15). */
+  const protection = new PauseProtection();
   /**
    * W1 holds only a re-send at the same or a higher value (review M1): a lowered limit and a
    * U4 hold always go out.
@@ -379,6 +416,11 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
   let cyclesStarted = 0;
   /** The records of the last finished cycle, for the guard's profile ids. */
   let lastEntries: readonly AppliedAllocation[] = [];
+  const pinWith = (stationId: string, token: string, hold: 'lift' | 'read'): void => {
+    const pin = pins.get(stationId) ?? { holds: new Map<string, 'lift' | 'read'>() };
+    pin.holds.set(token, hold);
+    pins.set(stationId, pin);
+  };
   const release = (stationId: string, token: string): void => {
     const pin = pins.get(stationId);
     if (pin === undefined) return;
@@ -398,10 +440,12 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     // come back or is held by a takeover counts at its rating in every other room check. Waiters
     // are answered one at a time, each one let out joining that set, so two lifts never share
     // the same room.
-    const lifting = new Set<string>(ratingMembers);
+    const lifting = new Set(
+      [...lastViews].filter(([, v]) => v.counting !== 'none').map(([stationId]) => stationId),
+    );
     for (const [stationId, pin] of pins) {
       const active =
-        pin.acceptFromCycle !== undefined || [...pin.holds].some((t) => !roomWaiters.has(t));
+        pin.acceptFromCycle !== undefined || [...pin.holds.keys()].some((t) => !roomWaiters.has(t));
       if (active) lifting.add(stationId);
     }
     for (;;) {
@@ -416,9 +460,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
         roomWaiters.delete(token);
         waiter.timer?.cancel();
         // The head is pinned already; it stays pinned while its send runs.
-        const pin = pins.get(waiter.stationId) ?? { holds: new Set<string>() };
-        pin.holds.add(token);
-        pins.set(waiter.stationId, pin);
+        pinWith(waiter.stationId, token, 'lift');
         lifting.add(waiter.stationId);
         waiter.resolve(token);
         pinHead();
@@ -451,10 +493,8 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     const head = roomWaiters.entries().next().value;
     if (head === undefined) return;
     const [token, waiter] = head;
-    const pin = pins.get(waiter.stationId) ?? { holds: new Set<string>() };
-    if (pin.holds.has(token)) return;
-    pin.holds.add(token);
-    pins.set(waiter.stationId, pin);
+    if (pins.get(waiter.stationId)?.holds.has(token) === true) return;
+    pinWith(waiter.stationId, token, 'lift');
     soon();
   };
 
@@ -689,37 +729,62 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     return replies;
   };
 
-  /** The zone status (I13): bounded only when every member counts at a bound within the budget. */
-  const statusOf = (
+  /**
+   * The zone status (I13, U16) after a cycle: `root` is the tree it divided, null while the zone
+   * is held (U4): the members and their circuits are not known, so nothing counts them.
+   */
+  const reportZone = (
     entries: readonly AppliedAllocation[],
+    root: HierarchyNode | null,
     nowMs: number,
-  ): Record<string, unknown> => {
+  ): void => {
     const byId = new Map(entries.map((e) => [e.stationDbId, e]));
-    const zone = validZone(stored);
-    // Held (U4): the configuration is unknown, so the members are the stations the hold limits.
-    const members =
-      zone == null
-        ? entries.map((e) => ({ id: e.stationDbId, stationId: e.stationId }))
-        : configStations(zone.root);
-    const list = members.map((m) => {
-      const entry = byId.get(m.id);
-      const kw = entry == null ? null : mightEnforceKw(entry, { nowMs });
-      return { stationId: m.stationId, state: entry?.limit.state ?? 'unknown', countedKw: kw };
+    const most = new Map<string, number>();
+    const least = new Map<string, number>();
+    const stations =
+      root === null
+        ? entries.map((e) => ({ id: e.stationDbId, stationId: e.stationId, ratingKw: 0 }))
+        : configStations(root).map((s) => ({
+            id: s.id,
+            stationId: s.stationId,
+            ratingKw: atRating.has(s.stationId) ? stationMaximumKw(s) : 0,
+          }));
+    const members = stations.map(({ id, stationId, ratingKw }) => {
+      const entry = byId.get(id);
+      const mightKw = entry == null ? null : mightEnforceKw(entry, { nowMs });
+      // U16: a member the cycle counts at its rating may draw that, whatever limit it accepted.
+      const countedKw = mightKw === null ? null : Math.max(mightKw, ratingKw);
+      const reasons = ratingKw > 0 ? (lastViews.get(stationId)?.reasons ?? []) : [];
+      if (countedKw !== null) {
+        most.set(id, countedKw);
+        if (reasons.length > 0) least.set(id, countedKw);
+      }
+      return {
+        stationId,
+        state: entry?.limit.state ?? 'unknown',
+        countedKw,
+        ...(reasons.length > 0 ? { reasons } : {}),
+      };
     });
-    const budgetKw = zoneKw();
-    const countedKw = list.reduce<number | null>(
-      (sum, m) => (sum == null || m.countedKw == null ? null : sum + m.countedKw),
-      0,
-    );
-    return {
-      schemaVersion: 1,
-      configHash: zone?.hash ?? null,
-      budgetKw,
-      // U4: a held zone is never bounded; a member it has no record of may be missing.
-      bounded: stored.kind === 'valid' && countedKw != null && countedKw <= budgetKw + EPSILON_KW,
-      countedKw,
-      members: list,
+    const before = lastStatus;
+    lastStatus = {
+      schemaVersion: ZONE_SCHEMA_VERSION,
+      configHash: validZone(stored)?.hash ?? null,
+      budgetKw: zoneKw(),
+      counted:
+        root === null || most.size < members.length
+          ? null
+          : { most: zoneLoad(root, most), least: zoneLoad(root, least) },
+      members,
     };
+    if (!zoneWithinBudget(lastStatus)) {
+      if (before === null || zoneWithinBudget(before)) {
+        o.logger.warn(lastStatus, 'zone above its budget: its stations may draw more');
+      }
+    } else if (before !== null && !zoneWithinBudget(before)) {
+      o.logger.info(lastStatus, 'zone within its budget again');
+    }
+    o.reportStatus(lastStatus);
   };
 
   const cycle = async (nowMs: number): Promise<void> => {
@@ -737,7 +802,6 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
         { circuit: circuitOf(s), stationMaxDefaultId: s.profileId },
       ]),
     );
-    // U13: a member memberLimitView counts at its rating is counted like a pinned one.
     const views = new Map(
       configStations(zone.root).map((s) => [
         s.stationId,
@@ -746,7 +810,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
           { circuit: circuitOf(s), stationMaxDefaultId: s.profileId },
           nowMs,
         ) ?? {
-          rating: false,
+          counting: 'none' as const,
           capKw: null,
           stackLevel: LOAD_MANAGEMENT_STACK_LEVEL,
           stationMaxId: s.profileId,
@@ -754,38 +818,37 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       ]),
     );
     lastViews = views;
-    // Review M2: a member at its rating for a transient reason (its limit is being re-read) is
-    // counted like a pinned one; for a lasting reason (a foreign profile at the top level, smart
-    // charging off, no readable level, a network change) it counts at its rating through the
-    // shared rules' foreign-profile flag only: its records keep their backoff and refresh rules,
-    // so it is not sent its station maximum every cycle.
-    const transient = new Set([...views].filter(([, v]) => v.rating).map(([id]) => id));
-    const lasting = new Set([...views].filter(([, v]) => v.countOnly === true).map(([id]) => id));
-    ratingMembers = new Set([...transient, ...lasting]);
-    const booted = new Set([...boots, ...pins.keys(), ...transient]);
+    // The takeover keeps a member pinned while it asks for its stack level again and again. One
+    // that counts at its rating for that lasting reason needs no new limit for it.
+    const inDoubt = (stationId: string, pin: MemberPin | undefined): boolean =>
+      pin !== undefined &&
+      (views.get(stationId)?.counting !== 'lasting' ||
+        pin.acceptFromCycle !== undefined ||
+        [...pin.holds.values()].includes('lift'));
+    atRating = new Map();
+    for (const [stationId, { counting }] of views) {
+      if (boots.includes(stationId)) atRating.set(stationId, 'boot');
+      else if (inDoubt(stationId, pins.get(stationId))) atRating.set(stationId, 'pin');
+      else if (counting !== 'none') atRating.set(stationId, counting);
+    }
     // R7: a reboot may have dropped every profile; the record counts at the rating again.
     const ids = new Map(configStations(zone.root).map((s) => [s.stationId, s.id]));
-    const previous = carryHeldRecords(expireWaits(read.entries, nowMs), ids).map((e) =>
-      booted.has(e.stationId) ? { ...e, limit: limitTransition(e.limit, { type: 'boot' }) } : e,
+    const prefersWatts = new Set(
+      configStations(zone.root).flatMap((s) => (s.rateUnit === 'W' ? [s.stationId] : [])),
     );
+    const previous = carryHeldRecords(expireWaits(read.entries, nowMs), ids).map((e) => {
+      const reason = atRating.get(e.stationId);
+      if (reason === undefined || reason === 'lasting') return e;
+      return entryAfterBoot(e, reason === 'boot' && prefersWatts.has(e.stationId));
+    });
     const reserveIds = new Set(
       [...reserve.keys()].flatMap((stationId) => {
         const id = ids.get(stationId);
         return id == null ? [] : [id];
       }),
     );
-    // LCD-76: a session that started after the stored budget waits (up to 30 s) for the CSMS
-    // budget that knows it, so the 0 budget of an idle zone does not pause it for the R3 hold.
-    const budgetAtMs = budget.receivedAtMs();
-    const linkUp = o.linkUp();
     // A reboot may have dropped the controller's own TxProfiles too.
     for (const id of boots) ownTx.invalidate(id);
-    const live = withForeignProfile(
-      liveZoneTree(zone.root, o.state, zoneKw(), reserveIds, nowMs, (s) =>
-        awaitsBudget(s, budgetAtMs, linkUp, nowMs),
-      ),
-      lasting,
-    );
     // U12: a member with held CSMS transaction limits counts at no more than they allow.
     const heldCaps = new Map<string, { caps: Map<number, number>; sessions: MemberSession[] }>();
     const demand = new Map<string, number>();
@@ -810,7 +873,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     // what the zone reserves for it.
     const sendCaps = new Map(demand);
     for (const station of configStations(zone.root)) {
-      if (booted.has(station.stationId)) demand.delete(station.id);
+      if (atRating.has(station.stationId)) demand.delete(station.id);
     }
     // The same for a member that refused its last limit: until the next try it gets no lower one
     // and may draw what it held before, so the power a cap frees is not there yet.
@@ -820,14 +883,39 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       const mightKw = mightEnforceKw(entry, { nowMs });
       if (mightKw == null || mightKw > cap + EPSILON_KW) demand.delete(entry.stationDbId);
     }
-    const tree = demand.size > 0 ? withDemandLimits(live, demand) : live;
-    const allocation = await allocateZone({
-      strategy: zone.strategy,
-      hierarchy: tree,
+    const sessionsIn = configStations(zone.root).flatMap((station) =>
+      o.state.sessions(station.stationId).map((session) => ({
+        id: sessionId(station.stationId, session),
+        stationId: station.stationId,
+        stationDbId: station.id,
+        session,
+      })),
+    );
+    const { result, recordsOf, served } = await protection.decide({
       previous,
-      storedLimits: new Map(),
+      sessions: sessionsIn,
+      budgetAtMs: budget.receivedAtMs(),
+      linkUp: o.linkUp(),
       nowMs,
+      ask: async (records, leftOut) => {
+        const live = withForeignProfile(
+          liveZoneTree(zone.root, o.state, zoneKw(), reserveIds, nowMs, (s, stationId) =>
+            leftOut.has(sessionId(stationId, s)),
+          ),
+          new Set([...views].filter(([, v]) => v.counting === 'lasting').map(([id]) => id)),
+        );
+        const tree = demand.size > 0 ? withDemandLimits(live, demand) : live;
+        const allocation = await allocateZone({
+          strategy: zone.strategy,
+          hierarchy: tree,
+          previous: records,
+          storedLimits: new Map(),
+          nowMs,
+        });
+        return { tree, allocation };
+      },
     });
+    const { tree, allocation } = result;
     const prevById = new Map(previous.map((e) => [e.stationDbId, e]));
     const entryOf = (
       stationDbId: string,
@@ -836,7 +924,6 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       reserved: boolean,
     ): AppliedAllocation => {
       const prev = prevById.get(stationDbId);
-      const pauses = allocation.pauses?.get(stationDbId);
       return {
         stationId,
         stationDbId,
@@ -845,7 +932,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
         limit: prev?.limit ?? UNKNOWN_LIMIT,
         ...(prev?.rejectedUnits != null ? { rejectedUnits: prev.rejectedUnits } : {}),
         ...(prev?.acceptedUnits != null ? { acceptedUnits: prev.acceptedUnits } : {}),
-        ...(pauses != null && pauses.length > 0 ? { pauses } : {}),
+        ...recordsOf(stationDbId),
       };
     };
     const managed = new Map(allocation.managed.map((s) => [s.id, s]));
@@ -862,7 +949,6 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       tree,
       new Map(previous.map((e) => [e.stationDbId, e.rejectedUnits ?? []])),
     );
-    const retryIds = new Set(allocation.retries.map((r) => r.stationDbId));
     const now = new Date(nowMs);
     const commands: StationCommand[] = [];
     for (const a of [...allocation.allocations, ...allocation.retries]) {
@@ -912,7 +998,6 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
         target: 'station',
         ...(rate?.profileId != null ? { profileId: rate.profileId } : {}),
         ...(rate?.rateUnit === 'A' ? {} : { watts: true }),
-        ...(retryIds.has(a.stationDbId) ? { retry: true as const } : {}),
         ...(previousKw != null ? { previousKw } : {}),
         payload: atStackLevel(
           buildLoadManagementProfile(watts, now, rate),
@@ -921,8 +1006,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       });
     }
     const order = cutsBeforeRaises(commands, (c) => c.kw);
-    const lowered = [...order.cuts, ...order.raises.filter((c) => c.retry === true)];
-    const raised = order.raises.filter((c) => c.retry !== true);
+    const { cuts: lowered, raises: raised } = order;
     const pending = new Set<string>();
     // I3: the lowered limits are recorded before any goes out; a stale or failed write sends nothing.
     let entries = entriesForCuts(applied, previous, lowered, new Set(), nowMs);
@@ -963,6 +1047,13 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       }
     }
     if (!raisesSent) for (const c of raised) pending.add(c.stationDbId);
+    // U15: a session the rules allocated has its share once its member was sent more than 0.
+    const sentAbove0 = new Set(
+      entries.filter((e) => (e.limit.sentKw ?? 0) > EPSILON_KW).map((e) => e.stationDbId),
+    );
+    for (const { stationId, session } of served(sentAbove0)) {
+      o.state.gaveShare(stationId, session.transactionId);
+    }
     afterCycle(
       entries,
       loweredReplies.some((reply) => reply !== 'accepted'),
@@ -976,7 +1067,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       const record = id == null ? undefined : byId.get(id)?.limit;
       reserve.set(stationId, id != null && record?.state === 'accepted' && !pending.has(id));
     }
-    o.reportStatus(statusOf(entries, o.scheduler.now()));
+    reportZone(entries, tree[0] ?? null, o.scheduler.now());
     // U12: each charging EVSE with a held CSMS limit gets the controller's TxProfile at the lower
     // of that limit and the member's allocation, after the station maximums went out.
     // The member's station limit after this cycle: what it was sent, else its allocation.
@@ -1098,7 +1189,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       );
     }
     afterCycle(entries, true, o.scheduler.now(), cycleNumber);
-    o.reportStatus(statusOf(entries, o.scheduler.now()));
+    reportZone(entries, null, o.scheduler.now());
   };
 
   const readStored = (): void => {
@@ -1152,6 +1243,7 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
       soon();
       o.onConfigChange?.();
     },
+    zoneStatus: () => lastStatus,
     zoneBudgetKw: zoneKw,
     async onZoneConfig(data) {
       const parsed = parseZoneConfig(data);
@@ -1209,15 +1301,11 @@ export function createLoadBalancer(o: LoadBalancerOptions): LoadBalancer {
     },
     pin(stationId) {
       const token = randomUUID();
-      const pin = pins.get(stationId) ?? { holds: new Set<string>() };
-      pin.holds.add(token);
-      pins.set(stationId, pin);
+      pinWith(stationId, token, 'read');
       soon();
       return token;
     },
-    unpin(stationId, token) {
-      clearDone(stationId, token);
-    },
+    unpin: clearDone,
     limitsMember(stationId) {
       if (!o.active() || stored.kind === 'none') return false;
       if (stored.kind === 'unreadable') return true;

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -44,7 +44,6 @@ function member(id: string, stationId: string): Record<string, unknown> {
     circuitId: 'cir',
     maxPowerKw: 13.32,
     loadPriority: 5,
-    minPowerKw: 0,
     configuredMinPowerKw: 0,
     hasDcEvse: false,
     hasAcEvse: true,
@@ -95,7 +94,7 @@ function beachParkingZone(): Record<string, unknown> {
     phaseConnections: null,
   };
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     hash: 'b'.repeat(64),
     strategy: 'equal_share',
     root: {
@@ -139,15 +138,30 @@ function budget(amps: number): Record<string, unknown> {
 
 const ZONE_KW = 11.52;
 
+/** What a restart of the controller finds: its store and configuration, the clock, the stations. */
+interface StoredZone {
+  store: MemoryZoneStore;
+  scheduler: ManualScheduler;
+  held: Map<string, number>;
+  config: () => string | undefined;
+}
+
 /** The controller cycle on the Beach Parking zone, with a controlled clock (no sleeps). */
-async function zone(link: { up: boolean } = { up: true }) {
-  const store = new MemoryZoneStore();
+async function zone(
+  link: { up: boolean } = { up: true },
+  opts: { priority932?: number; before?: StoredZone } = {},
+) {
+  /** A restart: a new process with the stored records, budget, configuration and stations. */
+  const { before } = opts;
+  const store = before?.store ?? new MemoryZoneStore();
   const state = new ZoneState();
-  const scheduler = new ManualScheduler(1_000_000);
+  const scheduler = before?.scheduler ?? new ManualScheduler(1_000_000);
   const sent: { stationId: string; kw: number }[] = [];
   /** The latest limit each member accepted, kW. */
-  const held = new Map<string, number>();
-  let config: string | undefined;
+  const held = before?.held ?? new Map<string, number>();
+  /** Members whose station maximums are lost on the way: not applied, not answered. */
+  const lost = new Set<string>();
+  let config = before?.config();
   const lb = createLoadBalancer({
     store,
     state,
@@ -172,6 +186,7 @@ async function zone(link: { up: boolean } = { up: true }) {
       const profile = payload['chargingProfile'];
       const kw = profileLimitKw(profile, { rateUnit: 'A', voltageV: 120, phases: 3 });
       sent.push({ stationId, kw: kw ?? Number.NaN });
+      if (lost.has(stationId)) return Promise.reject(new Error('no answer'));
       held.set(stationId, kw ?? Number.NaN);
       return Promise.resolve({ status: 'Accepted' });
     },
@@ -196,13 +211,19 @@ async function zone(link: { up: boolean } = { up: true }) {
     const total = [...held.values()].reduce((a, b) => a + b, 0);
     expect(total).toBeLessThanOrEqual(lb.zoneBudgetKw() + 1e-6);
   };
-  const start = (stationId: string, tx: string, evse = 1, eventType = 'Started'): void => {
+  const start = (
+    stationId: string,
+    tx: string,
+    evse = 1,
+    eventType = 'Started',
+    behindMs = 0,
+  ): void => {
     state.observeCall(
       stationId,
       'TransactionEvent',
       {
         eventType,
-        timestamp: new Date(scheduler.now()).toISOString(),
+        timestamp: new Date(scheduler.now() - behindMs).toISOString(),
         transactionInfo: { transactionId: tx, chargingState: 'EVConnected' },
         evse: { id: evse, connectorId: 1 },
         numberOfPhasesUsed: 1,
@@ -210,13 +231,14 @@ async function zone(link: { up: boolean } = { up: true }) {
       scheduler.now(),
     );
   };
-  /** Whether the stored record of a member holds a pause decision (R3). */
+  /** Whether the stored record of a member holds a pause for 15 minutes (R3, U15). */
   const onHold = (stationDbId: string): boolean => {
     const entries = JSON.parse(store.records.value ?? '[]') as {
       stationDbId: string;
-      pauses?: unknown[];
+      pauses?: { held?: boolean }[];
     }[];
-    return (entries.find((e) => e.stationDbId === stationDbId)?.pauses?.length ?? 0) > 0;
+    const entry = entries.find((e) => e.stationDbId === stationDbId);
+    return entry?.pauses?.some((p) => p.held !== false) ?? false;
   };
   /** The limits sent to a member above 0 since the last reset of `sent`. */
   const raised = (stationId: string): number[] =>
@@ -225,9 +247,249 @@ async function zone(link: { up: boolean } = { up: true }) {
   await lb.init();
   state.connected('CS-0932');
   state.connected('CS-0937');
-  expect(await lb.onZoneConfig(beachParkingZone())).toBe('Accepted');
-  return { lb, state, scheduler, sent, held, run, start, onHold, raised };
+  if (before === undefined) {
+    const zoneConfig = JSON.stringify(beachParkingZone()).replace(
+      /"loadPriority":5/,
+      `"loadPriority":${String(opts.priority932 ?? 5)}`,
+    );
+    expect(await lb.onZoneConfig(JSON.parse(zoneConfig))).toBe('Accepted');
+  }
+  return {
+    lb,
+    state,
+    scheduler,
+    sent,
+    held,
+    run,
+    start,
+    onHold,
+    raised,
+    store,
+    lost,
+    config: () => config,
+  };
 }
+
+type Zone = Awaited<ReturnType<typeof zone>>;
+
+/** The sessions the rules paused, by the stored records (not those only left out). */
+function sessionsAtZero(z: Zone): string[] {
+  const entries = JSON.parse(z.store.records.value ?? '[]') as {
+    pauses?: { sessionId: string }[];
+  }[];
+  return entries.flatMap((e) => (e.pauses ?? []).map((p) => p.sessionId));
+}
+
+/** A car charging on CS-0937 for a minute with a budget that carries one car. */
+async function oneCharging(priority932 = 5): Promise<{ z: Zone; kw: number }> {
+  const z = await zone({ up: true }, { priority932 });
+  await z.lb.onBudget(budget(0));
+  await z.run();
+  z.start('CS-0937', 'tx-7');
+  await z.run(1_000);
+  await z.lb.onBudget(budget(7));
+  await z.run(1_000);
+  await z.run(60_000);
+  const kw = z.held.get('CS-0937') ?? 0;
+  expect(kw).toBeGreaterThan(0);
+  return { z, kw };
+}
+
+describe('whom a pause protects (U15)', () => {
+  it('a car that had its first share is paused once by a swinging budget, not on and off', async () => {
+    const z = await zone();
+    await z.lb.onBudget(budget(0));
+    await z.run();
+    z.sent.length = 0;
+    z.start('CS-0932', 'tx-1');
+    for (let i = 0; i < 28; i++) {
+      await z.lb.onBudget(budget(i % 2 === 0 ? 32 : 0));
+      await z.run(1_000);
+    }
+    expect(z.sent.map((s) => s.kw > 0)).toEqual([true, false]);
+    expect(z.onHold('sta_932')).toBe(true);
+    // The 15 minutes over, it charges again.
+    await z.lb.onBudget(budget(32));
+    await z.run(15 * 60_000);
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['by its priority', 9, 0],
+    ['by a station clock an hour behind', 5, 3_600_000],
+  ])(
+    'a budget that crosses the start of a car ranked above the running one %s pauses neither',
+    async (_how, priority932, behindMs) => {
+      const { z, kw } = await oneCharging(priority932);
+      z.start('CS-0932', 'tx-1', 1, 'Started', behindMs);
+      await z.run(250);
+      await z.lb.onBudget(budget(7));
+      await z.run();
+      expect(z.held.get('CS-0937')).toBe(kw);
+      expect(sessionsAtZero(z)).toEqual([]);
+      // A lower budget still lowers the running car in the same cycle.
+      await z.lb.onBudget(budget(6.5));
+      await z.run();
+      expect(z.held.get('CS-0937')).toBeLessThan(kw);
+      await z.lb.onBudget(budget(32));
+      await z.run();
+      await z.run(10_000);
+      expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+      expect(z.held.get('CS-0937')).toBeGreaterThan(0);
+    },
+  );
+
+  it('a new car ranked below the running one leaves it charging and starts with its budget', async () => {
+    const { z, kw } = await oneCharging(1);
+    z.start('CS-0932', 'tx-1');
+    await z.run(250);
+    await z.lb.onBudget(budget(7));
+    await z.run();
+    await z.run(40_000);
+    expect(z.held.get('CS-0937')).toBe(kw);
+    expect(z.held.get('CS-0932')).toBe(0);
+    await z.lb.onBudget(budget(32));
+    await z.run();
+    await z.run(10_000);
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+
+  it('a car whose CSMS link drops in its first 30 s starts with the budget of the new link', async () => {
+    const link = { up: true };
+    const z = await zone(link);
+    await z.lb.onBudget(budget(0));
+    await z.run();
+    z.start('CS-0932', 'tx-1');
+    await z.run(5_000);
+    link.up = false;
+    await z.run(1_000);
+    expect(sessionsAtZero(z)).toEqual(['CS-0932:tx-1']);
+    await z.run(35_000);
+    expect(z.held.get('CS-0932')).toBe(0);
+    link.up = true;
+    await z.lb.onBudget(budget(32));
+    await z.run();
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['while it is left out', 5_000],
+    ['once it is paused', 31_000],
+  ])('a restart of the controller %s keeps that the car had no share', async (_when, waitedMs) => {
+    const link = { up: true };
+    const first = await zone(link);
+    await first.lb.onBudget(budget(0));
+    await first.run();
+    first.start('CS-0932', 'tx-1');
+    await first.run(waitedMs);
+    const z = await zone(link, { before: first });
+    // The station reports its transaction only a while after the restart.
+    await z.run(10_000);
+    await z.run(10_000);
+    z.start('CS-0932', 'tx-1', 1, 'Updated');
+    await z.run(1_000);
+    expect(z.held.get('CS-0932')).toBe(0);
+    expect(z.onHold('sta_932')).toBe(false);
+    await z.lb.onBudget(budget(32));
+    await z.run();
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+
+  it('a restart of the controller keeps the hold of a car that had charged', async () => {
+    const first = await zone();
+    await first.lb.onBudget(budget(0));
+    await first.run();
+    first.start('CS-0932', 'tx-1');
+    await first.run(1_000);
+    await first.lb.onBudget(budget(32));
+    await first.run();
+    expect(first.held.get('CS-0932')).toBeGreaterThan(0);
+    await first.lb.onBudget(budget(0));
+    await first.run();
+    expect(first.onHold('sta_932')).toBe(true);
+    const z = await zone({ up: true }, { before: first });
+    // Two cycles before the station reports its transaction again.
+    await z.run(10_000);
+    await z.run(10_000);
+    z.start('CS-0932', 'tx-1', 1, 'Updated');
+    await z.lb.onBudget(budget(32));
+    await z.run(1_000);
+    expect(z.held.get('CS-0932')).toBe(0);
+    await z.run(15 * 60_000);
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['the paused car', ['CS-0932', 'CS-0937']],
+    ['the charging car', ['CS-0937', 'CS-0932']],
+  ] as const)(
+    'a restart keeps the hold when %s reports first, until the other one really ended',
+    async (_who, order) => {
+      const tx = { 'CS-0932': 'tx-1', 'CS-0937': 'tx-7' };
+      const first = await zone();
+      await first.lb.onBudget(budget(0));
+      await first.run();
+      first.start('CS-0937', tx['CS-0937']);
+      await first.run(100);
+      first.start('CS-0932', tx['CS-0932']);
+      await first.run(100);
+      await first.lb.onBudget(budget(32));
+      await first.run(60_000);
+      await first.lb.onBudget(budget(7));
+      await first.run(1_000);
+      expect(first.onHold('sta_932')).toBe(true);
+      const z = await zone({ up: true }, { before: first });
+      await z.run(1_000);
+      z.start(order[0], tx[order[0]], 1, 'Updated');
+      // The other car reports a minute later.
+      for (let i = 0; i < 6; i++) await z.run(10_000);
+      z.start(order[1], tx[order[1]], 1, 'Updated');
+      await z.run(1_000);
+      await z.run(10_000);
+      expect(z.onHold('sta_932')).toBe(true);
+      expect(z.held.get('CS-0932')).toBe(0);
+      expect(z.held.get('CS-0937')).toBeGreaterThan(0);
+      // The charging car leaves: the pause ends at once, as always (R3).
+      z.state.observeCall(
+        'CS-0937',
+        'TransactionEvent',
+        { eventType: 'Ended', transactionInfo: { transactionId: tx['CS-0937'] } },
+        z.scheduler.now(),
+      );
+      await z.run(1_000);
+      await z.run(10_000);
+      expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+    },
+  );
+
+  it('nobody is raised while a 0 kW without an answer may leave the running car charging', async () => {
+    const { z, kw } = await oneCharging(9);
+    z.start('CS-0932', 'tx-1');
+    z.scheduler.advance(250);
+    z.lost.add('CS-0937');
+    z.sent.length = 0;
+    await z.lb.onBudget(budget(0));
+    for (let i = 0; i < 3; i++) {
+      z.scheduler.advance(1_000);
+      z.lb.trigger();
+      z.scheduler.advance(0);
+      await z.lb.idle();
+      // The station still holds its old limit: counted at it, the other gets nothing.
+      expect(z.held.get('CS-0937')).toBe(kw);
+      expect(z.held.get('CS-0932')).toBe(0);
+    }
+    // Room for one car only, and CS-0937 may still take it.
+    await z.lb.onBudget(budget(7));
+    z.scheduler.advance(0);
+    await z.lb.idle();
+    expect(z.raised('CS-0932')).toEqual([]);
+    z.lost.clear();
+    await z.lb.onBudget(budget(32));
+    await z.run();
+    for (let i = 0; i < 12; i++) await z.run(10_000);
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+});
 
 describe('a member session that starts while the idle zone budget is 0', () => {
   it('charges once the CSMS raises the budget for it', async () => {
@@ -263,6 +525,50 @@ describe('a member session that starts while the idle zone budget is 0', () => {
     expect(Math.max(...raised)).toBeLessThanOrEqual(ZONE_KW + 1e-6);
   });
 
+  it('is not paused by a budget the CSMS sent before it knew the session', async () => {
+    const z = await zone();
+    await z.lb.onBudget(budget(0));
+    await z.run();
+    z.sent.length = 0;
+    // The budget of the idle zone goes out again and crosses the start of the car.
+    z.start('CS-0932', 'tx-1');
+    z.scheduler.advance(250);
+    await z.lb.onBudget(budget(0));
+    await z.run();
+    await z.run(5_000);
+    expect(z.onHold('sta_932')).toBe(false);
+    expect(z.raised('CS-0932')).toEqual([]);
+    // The one that knows it: charging at once, not after the 15 minutes of the pause (R3).
+    await z.lb.onBudget(budget(32));
+    await z.run();
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+
+  it('is not paused by a budget with room for the running car only, for 30 s', async () => {
+    const z = await zone();
+    await z.lb.onBudget(budget(0));
+    await z.run();
+    z.start('CS-0937', 'tx-7');
+    await z.run(1_000);
+    // 7 A on each phase: one car at the 6 A floor of R1 on its phase.
+    await z.lb.onBudget(budget(7));
+    await z.run(1_000);
+    const before = z.held.get('CS-0937') ?? 0;
+    expect(before).toBeGreaterThan(0);
+    z.start('CS-0932', 'tx-1');
+    z.scheduler.advance(250);
+    // A lower budget cuts at once also while a car waits.
+    await z.lb.onBudget(budget(6.5));
+    await z.run();
+    expect(z.held.get('CS-0937')).toBeLessThan(before);
+    expect(z.held.get('CS-0937')).toBeGreaterThan(0);
+    expect(z.onHold('sta_932')).toBe(false);
+    await z.lb.onBudget(budget(32));
+    await z.run();
+    await z.run(10_000);
+    expect(z.held.get('CS-0932')).toBeGreaterThan(0);
+  });
+
   it('decides with the budget it has once 30 s passed without a new one (cap)', async () => {
     const z = await zone();
     await z.lb.onBudget(budget(0));
@@ -272,16 +578,16 @@ describe('a member session that starts while the idle zone budget is 0', () => {
     await z.run(10_000);
     await z.run(19_999);
     expect(z.onHold('sta_932')).toBe(false);
-    // 30 s after the controller saw the start: decided with the 0 budget, the R3 pause.
+    // 30 s after the controller saw the start: decided with the 0 budget. The car never had a
+    // share, so its pause does not hold (U15): the budget with room starts it, whenever it comes.
     await z.run(1);
-    expect(z.onHold('sta_932')).toBe(true);
+    expect(z.onHold('sta_932')).toBe(false);
     expect(z.held.get('CS-0932')).toBe(0);
-    // The normal R3 hold applies from here: a later budget does not lift it at once.
-    z.sent.length = 0;
+    await z.run(60_000);
+    expect(z.held.get('CS-0932')).toBe(0);
     await z.lb.onBudget(budget(32));
     await z.run();
-    await z.run(10_000);
-    expect(z.raised('CS-0932')).toEqual([]);
+    expect(z.held.get('CS-0932')).toBeCloseTo(ZONE_KW, 1);
   });
 
   it('at the cap, a budget stored before the start is used as it is', async () => {
@@ -356,7 +662,9 @@ describe('a member session that starts while the idle zone budget is 0', () => {
     link.up = false;
     z.start('CS-0932', 'tx-1');
     await z.run();
-    expect(z.onHold('sta_932')).toBe(true);
+    expect(sessionsAtZero(z)).toEqual(['CS-0932:tx-1']);
+    expect(z.held.get('CS-0932')).toBe(0);
+    expect(z.onHold('sta_932')).toBe(false);
   });
 
   it('decides at once for a session first seen mid-way (after a controller restart)', async () => {

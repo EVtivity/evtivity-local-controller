@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { IncomingMessage } from 'node:http';
@@ -13,6 +13,8 @@ export interface TestStationOptions {
   protocols?: string[];
   cert?: { cert: string; key: string };
   path?: string;
+  /** The name of the controller the certificate must carry; localhost when unset. */
+  servername?: string;
   /** Override the Basic user (normally the station id). */
   username?: string;
   /** Extra upgrade request headers. */
@@ -41,7 +43,14 @@ export function connectStation(o: TestStationOptions): Promise<TestStationResult
     const socket = new WebSocket(
       `wss://localhost:${String(o.port)}${o.path ?? '/ocpp'}/${encodeURIComponent(o.id)}`,
       o.protocols ?? ['ocpp2.1'],
-      { ca: o.ca, headers, perMessageDeflate: true, ...(o.cert ?? {}), ...(o.tls ?? {}) },
+      {
+        ca: o.ca,
+        headers,
+        perMessageDeflate: true,
+        ...(o.servername === undefined ? {} : { servername: o.servername }),
+        ...(o.cert ?? {}),
+        ...(o.tls ?? {}),
+      },
     );
     const frames: string[] = [];
     socket.on('message', (data, isBinary) => {

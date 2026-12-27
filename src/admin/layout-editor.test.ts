@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -109,6 +109,25 @@ describe('panel layout editor (plan 5.2, Task 5)', () => {
     d = applyLayoutEdit(d, 'node/remove', f({ id: 'p2' }));
     expect(JSON.stringify(d)).not.toContain('O1');
     expect(JSON.stringify(d)).not.toContain('"A1"');
+  });
+
+  it('keeps a minimum power only for a station with a DC EVSE', () => {
+    const save = (evses: string): string => {
+      const d = applyLayoutEdit(
+        build(),
+        'station',
+        f({
+          stationId: 'M1',
+          circuitId: 'c1',
+          maxPowerKw: '50',
+          minPowerKw: '5',
+          evses,
+        }),
+      );
+      return JSON.stringify(d);
+    };
+    expect(save('1:ac:32, 2:dc:80')).toContain('"stationId":"M1","maxPowerKw":50,"minPowerKw":5');
+    expect(save('1:ac:32')).toContain('"stationId":"M1","maxPowerKw":50,"minPowerKw":0');
   });
 
   it('refuses bad edits with a message', () => {

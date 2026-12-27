@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { StoreCore } from './core.js';
@@ -25,6 +25,7 @@ export const STORE_METHODS = [
   'enqueue',
   'peekQueue',
   'peekHeld',
+  'adoptQueue',
   'markAttempt',
   'holdQueued',
   'holdAllQueued',

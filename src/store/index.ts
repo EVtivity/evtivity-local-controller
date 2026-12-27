@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { Worker } from 'node:worker_threads';
@@ -42,6 +42,7 @@ export interface StoreOptions {
   key: Uint8Array;
   fullWindowMs?: number;
   normalWindowMs?: number;
+  copyBeforeMigration?: boolean;
   /** Called once when the worker dies; the LC stops (fail loud, P9). */
   onFatal?: (error: Error) => void;
 }
@@ -76,6 +77,7 @@ export function openStore(options: StoreOptions): Promise<Store> {
       key: options.key,
       fullWindowMs: options.fullWindowMs,
       normalWindowMs: options.normalWindowMs,
+      copyBeforeMigration: options.copyBeforeMigration,
     },
   });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();

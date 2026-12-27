@@ -48,9 +48,11 @@ VOLUME ["/data"]
 # The station TLS port (OcppLcTlsPort). The health endpoint listens on loopback only.
 EXPOSE 8443
 USER node
-# GET /healthz on loopback: own BootNotification Accepted and the station port listening (F6).
+# GET /healthz on loopback: `running`, the controller works by itself (its store is open, the station
+# port and the admin page listen). Not the CSMS: an outage of the CSMS is no fault of this image, and
+# the host updater would take a good image back for it (safety spec I3).
 # It assumes the default healthPort 8081; a bootstrap with another port needs a matching
 # --health-cmd.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:8081/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+  CMD ["node", "-e", "fetch('http://127.0.0.1:8081/healthz').then((r) => r.json()).then((s) => process.exit(s.running ? 0 : 1), () => process.exit(1))"]
 CMD ["node", "dist/main.js"]

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { describe, expect, it } from 'vitest';
@@ -26,15 +26,18 @@ describe('controller mode (Universal mode plan 4.1, Task 1)', () => {
     expect(store.values.get(MODE_KEY)).toBe('universal');
   });
 
-  it('D6: an existing store with an EVtivity member list or zone configuration becomes EVtivity mode', async () => {
-    for (const key of ['lc:memberList', 'lc:zoneConfig'] as const) {
+  it('a file that fixed Universal mode and leaves the mode out later changes nothing', async () => {
+    // The example file of the container named the mode once; its copies may lose the line.
+    for (const before of ['universal', undefined] as const) {
       const store = new MemoryModeStore();
-      store.values.set(key, '[]');
-      const mode = await ModeState.load(store, undefined);
-      expect(mode.controllerMode()).toBe('evtivity');
-      expect(mode.source()).toBe('upgrade');
-      expect(store.values.get(MODE_KEY)).toBe('evtivity');
+      // Universal mode keeps a member list too.
+      store.values.set('lc:memberList', '["CS1"]');
+      if (before !== undefined) await ModeState.load(store, before);
+      expect((await ModeState.load(store, undefined)).controllerMode()).toBe('universal');
     }
+    const evtivity = new MemoryModeStore();
+    await ModeState.load(evtivity, 'evtivity');
+    expect((await ModeState.load(evtivity, undefined)).controllerMode()).toBe('evtivity');
   });
 
   it('D6: a bootstrap with the own connection credentials on a new store is an EVtivity install', async () => {
@@ -58,8 +61,8 @@ describe('controller mode (Universal mode plan 4.1, Task 1)', () => {
     expect(mode.controllerMode()).toBe('evtivity');
     expect(mode.fixedByBootstrap()).toBe(true);
     await expect(mode.storeNext('universal')).rejects.toThrow(/bootstrap/);
-    expect(store.values.get(MODE_KEY)).toBe('universal');
-    expect(store.writes).toBe(0);
+    expect(store.values.get(MODE_KEY)).toBe('evtivity');
+    expect(store.writes).toBe(1);
   });
 
   it('a stored switch applies from the next start only', async () => {

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 import { randomBytes } from 'node:crypto';
@@ -34,6 +34,14 @@ export async function startTestController(o: {
   mode?: 'universal' | 'evtivity' | null;
   /** Turns the admin page on, on loopback with a free port. */
   admin?: boolean;
+  /** The admin page port; a free one when unset. */
+  adminPort?: number;
+  /** A bootstrap file as `evtivity-lc setup` writes it, without the controller's own credentials. */
+  setup?: { id: string; mode: 'universal' | 'evtivity' };
+  /** The address stations use; the listener's when unset. */
+  publicUrl?: string;
+  /** The station-side pair; the one of the test CA when unset. */
+  stationTls?: { cert: string; key: string };
   /** Extra internal store values written before the controller starts (a seeded store). */
   seed?: Record<string, string>;
   members?: string[];
@@ -60,24 +68,43 @@ export async function startTestController(o: {
 }): Promise<TestController> {
   const dir = o.reuse?.dir ?? mkdtempSync(join(tmpdir(), 'lc-ctl-'));
   const port = o.stationPort ?? (await freePort());
-  const mode = o.mode === undefined ? 'evtivity' : o.mode;
+  const mode = o.mode === undefined ? (o.setup === undefined ? 'evtivity' : null) : o.mode;
   const bootstrap: Bootstrap = {
     identity: 'LC01',
     ...(mode === null ? {} : { mode }),
     ...(o.csmsUrl === undefined ? {} : { csmsUrl: o.csmsUrl, csmsRootCaFile: o.pki.files.caCert }),
-    security:
-      (o.profile ?? 2) === 2
-        ? { profile: 2, password: o.password ?? 'lc-commissioning-password' }
-        : {
-            profile: 3,
-            clientCertificateFile: o.pki.files.lcClientCert,
-            clientKeyFile: o.pki.files.lcClientKey,
+    ...(o.setup === undefined
+      ? {}
+      : {
+          setup: o.setup,
+          updates: {
+            kind: 'native' as const,
+            spoolDir: dir,
+            releaseBaseUrl: 'https://releases.example/lc',
           },
+        }),
+    ...(o.setup !== undefined
+      ? {}
+      : {
+          security:
+            (o.profile ?? 2) === 2
+              ? { profile: 2 as const, password: o.password ?? 'lc-commissioning-password' }
+              : {
+                  profile: 3 as const,
+                  clientCertificateFile: o.pki.files.lcClientCert,
+                  clientKeyFile: o.pki.files.lcClientKey,
+                },
+        }),
     admin:
       o.admin === true
-        ? { enabled: true, host: '127.0.0.1', port: 0 }
+        ? { enabled: true, host: '127.0.0.1', port: o.adminPort ?? 0 }
         : { enabled: false, host: '127.0.0.1', port: 9443 },
-    stationListen: { host: '127.0.0.1', port, path: '/ocpp' },
+    stationListen: {
+      host: '127.0.0.1',
+      port,
+      path: '/ocpp',
+      ...(o.publicUrl === undefined ? {} : { publicUrl: o.publicUrl }),
+    },
     stationTls: { certificateFile: o.pki.files.lcServerCert, keyFile: o.pki.files.lcServerKey },
     storeFile: join(dir, 'lc.db'),
     healthPort: o.healthPort ?? 0,
@@ -85,6 +112,7 @@ export async function startTestController(o: {
       ? {}
       : {
           updates: {
+            kind: 'image',
             spoolDir: o.updatesDir,
             imageRepository: 'ghcr.io/evtivity/evtivity-local-controller',
           },
@@ -115,6 +143,7 @@ export async function startTestController(o: {
       stationTls: {
         cert: o.rsaBootstrap === true ? o.pki.lcServerRsaCert : o.pki.lcServerCert,
         key: o.rsaBootstrap === true ? o.pki.lcServerRsaKey : o.pki.lcServerKey,
+        ...o.stationTls,
         ...(o.profile3FromAdmin === true ? {} : { clientCa: o.pki.caCert }),
         ...(o.admin === true ? { passphrase: 'test-key-passphrase' } : {}),
       },

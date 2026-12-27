@@ -1,4 +1,4 @@
-// Copyright (c) 2026 EVtivity. All rights reserved.
+// Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
 // Mutation checks of the conformance suite against the image: every
@@ -101,7 +101,7 @@ export const CONFORMANCE_MUTATIONS: ConformanceMutation[] = [
   {
     name: 'C6 an update from any image repository accepted (LC.017)',
     file: 'src/firmware/update.ts',
-    from: '    if (!this.#locationPattern.test(firmware.location)) {',
+    from: '    if (!this.#o.locationPattern.test(firmware.location)) {',
     to: "    if (firmware.location === '') {",
     requirements: ['LC.017'],
     cases: ['TC_LC_A_06'],
