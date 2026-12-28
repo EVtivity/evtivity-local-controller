@@ -1,6 +1,7 @@
 // Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { readdir } from 'node:fs/promises';
 import { get } from 'node:http';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -9,11 +10,13 @@ import { platformId } from '../firmware/native-location.js';
 import { HEALTH_HOST } from '../lib/health.js';
 import { createLogger } from '../lib/logger.js';
 import { setAsideStores, setAsideText } from '../offline-queue/set-aside.js';
+import { errorCode } from './fs-safe.js';
 import { readHostSettings } from './host-settings.js';
 import { launch, payloadVersion } from './launcher.js';
 import { takeLock } from './lock.js';
 import { watchLog } from './log-limit.js';
 import { loadReleaseKeys } from './manifest.js';
+import { parentGone } from './parent-gone.js';
 import { nativePaths } from './paths.js';
 import { runCommand, serviceControl } from './service-control.js';
 import { SetupError, setup } from './setup.js';
@@ -43,7 +46,7 @@ Options of setup:
 
 const paths = nativePaths();
 
-/** Resolves when the service manager stops this process. */
+/** Resolves when the service manager stops this process, or on Windows when its program is gone. */
 function stopSignal(): Promise<void> {
   return new Promise((resolve) => {
     for (const signal of ['SIGTERM', 'SIGINT'] as const) {
@@ -51,6 +54,7 @@ function stopSignal(): Promise<void> {
         resolve();
       });
     }
+    if (process.platform === 'win32') void parentGone().then(resolve);
   });
 }
 
@@ -159,6 +163,13 @@ async function runSetup(args: string[]): Promise<number> {
 }
 
 async function status(): Promise<number> {
+  // Without the rights every line below would say that nothing is set up.
+  await readdir(paths.config).catch((err: unknown) => {
+    if (!['EACCES', 'EPERM'].includes(errorCode(err) ?? '')) return;
+    throw new SetupError(
+      `The status needs administrator rights. ${process.platform === 'win32' ? 'Run it in a command prompt opened as administrator.' : 'Run it with sudo.'}`,
+    );
+  });
   const [active, state, stage] = [
     await readActive(paths),
     await readState(paths),

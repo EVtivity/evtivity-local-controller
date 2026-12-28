@@ -1,9 +1,10 @@
-# Installs the packages on real build hosts, started by hand: macOS and Windows (not released yet;
-# no container runs them) and Linux in containers. Everything is built here with keys made in the
-# run, so nothing of it can be released.
+# Installs the packages on real build hosts: macOS and Windows, which no container runs, and Linux
+# in containers. Every release with packages waits for it (release.yml), and it can be started by
+# hand. Everything is built here with keys made in the run, so nothing of it can be released.
 name: Installers
 
 on:
+  workflow_call:
   workflow_dispatch:
 
 permissions:

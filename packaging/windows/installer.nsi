@@ -284,10 +284,16 @@ Section Uninstall
   Delete "$SMPROGRAMS\EVtivity\${PRODUCT}.url"
   RMDir "$SMPROGRAMS\EVtivity"
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
+  ; The service program made these for the Windows event log.
+  DeleteRegKey HKLM "SYSTEM\CurrentControlSet\Services\EventLog\Application\EvtivityLc"
+  DeleteRegKey HKLM "SYSTEM\CurrentControlSet\Services\EventLog\Application\EvtivityLcUpdater"
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/PURGE" $1
   ${IfNot} ${Errors}
     RMDir /r "$State"
+    ; The folder above, when nothing else of EVtivity is in it.
+    ReadEnvStr $0 ProgramData
+    RMDir "$0\EVtivity"
   ${EndIf}
 SectionEnd

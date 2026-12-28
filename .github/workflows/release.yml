@@ -203,9 +203,20 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for $IMAGE:$VERSION"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-  # The Linux packages (packaging/). Off until the signing keys exist: vars.NATIVE_PACKAGES.
-  packages-smoke:
-    name: Packages ${{ matrix.arch }}
+  # The packages for Linux, Windows and macOS (packaging/), of every release, prereleases included.
+  # Off until the signing keys exist: vars.NATIVE_PACKAGES.
+  installers:
+    name: Installers
+    needs: [prepare, test]
+    if: vars.NATIVE_PACKAGES == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/installers.yml
+
+  # Built apart from the signing keys. Neither installer is signed by itself: the signed list of
+  # checksums names them.
+  desktop-packages:
+    name: Package ${{ matrix.name }}
     needs: [prepare, test]
     if: vars.NATIVE_PACKAGES == 'true'
     runs-on: ${{ matrix.runner }}
@@ -214,17 +225,40 @@ jobs:
     strategy:
       matrix:
         include:
-          - arch: x64
+          - name: windows
             runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+            platforms: win-x64 win-arm64
+          - name: macos
+            runner: macos-15
+            platforms: darwin-arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: packaging/linux/smoke.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+      - run: node packaging/build-payload.mjs ${{ matrix.platforms }}
+      - if: matrix.name == 'windows'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq nsis > /dev/null
+          packaging/windows/build.sh x64 arm64
+      - if: matrix.name == 'macos'
+        run: |
+          packaging/macos/build.sh
+          packaging/macos/check.sh packaging/out/*.pkg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.name }}
+          path: |
+            packaging/out/*.tar.gz
+            packaging/out/*.exe
+            packaging/out/*.pkg
+          if-no-files-found: error
+          retention-days: 1
 
   packages:
     name: Sign the packages
-    needs: [prepare, packages-smoke]
+    needs: [prepare, installers, desktop-packages]
     if: vars.NATIVE_PACKAGES == 'true'
     runs-on: ubuntu-latest
     # Holds the signing keys; a maintainer approves each run.
@@ -239,12 +273,16 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
       - run: packaging/linux/install-nfpm.sh
       - run: node packaging/build-payload.mjs linux-x64 linux-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
       # Each key is known only to the step that signs with it.
       - name: Sign the release list
         env:
           RELEASE_MANIFEST_KEY: ${{ secrets.RELEASE_MANIFEST_KEY }}
         run: |
-          mkdir "$RUNNER_TEMP/release"
           mv packaging/out/*.tar.gz "$RUNNER_TEMP/release/"
           node packaging/sign-release.mjs manifest "$RUNNER_TEMP/release"
       - name: Build and sign the packages and checksums

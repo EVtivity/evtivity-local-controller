@@ -125,6 +125,7 @@ describe('the bootstrap file and what the admin page stored', () => {
 
 describe('the name the stations connect to', () => {
   const interfaces = {
+    'vEthernet (WSL)': [{ family: 'IPv4', address: '172.30.80.1', internal: false }],
     en0: [
       { family: 'IPv4', address: '192.168.1.5', internal: false },
       { family: 'IPv6', address: 'fe80::1', internal: false },
@@ -132,15 +133,17 @@ describe('the name the stations connect to', () => {
     ],
     lo0: [{ family: 'IPv4', address: '127.0.0.1', internal: true }],
   } as unknown as NonNullable<Parameters<typeof stationHosts>[0]['interfaces']>;
-  const at = (browser: string | undefined, container = false) =>
-    stationHosts({ browser, container, name: 'Gateway', interfaces });
+  const at = (browser: string | undefined, container = false, name = 'Gateway') =>
+    stationHosts({ browser, container, name, interfaces });
 
   it('offers what others can reach, first the name the browser used', () => {
-    expect(at('gw.lan:9443')).toEqual(['gw.lan', 'gateway', '192.168.1.5']);
-    expect(at('localhost:9443')).toEqual(['gateway', '192.168.1.5']);
+    expect(at('gw.lan:9443')).toEqual(['gw.lan', 'gateway', '192.168.1.5', '172.30.80.1']);
+    expect(at('localhost:9443')).toEqual(['gateway', '192.168.1.5', '172.30.80.1']);
     // The inside of a container is known to nobody else.
     expect(at('192.168.1.9:9443', true)).toEqual(['192.168.1.9']);
     expect(at(undefined, true)).toEqual([]);
+    // Windows allows an underscore in a computer name; the setup would refuse it.
+    expect(at('gate_1:9443', false, 'GATE_1')).toEqual(['192.168.1.5', '172.30.80.1']);
   });
 
   it('G3 takes a DNS name, an IPv4 or an IPv6 address, in one form, and nothing else', () => {

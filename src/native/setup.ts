@@ -9,6 +9,7 @@ import { basename, dirname, join } from 'node:path';
 import type { z } from 'zod';
 import { releaseBaseUrlProblem } from '../firmware/native-location.js';
 import type { bootstrapSchema } from '../lib/bootstrap.js';
+import { canonicalHost } from '../lib/host-names.js';
 import { createSelfSigned } from '../lib/self-signed.js';
 import { SetupCodeError, redeemSetupCode, setupUrl } from '../setup/setup-code.js';
 import { errorCode, readJson, writeAtomic } from './fs-safe.js';
@@ -66,16 +67,18 @@ export interface SetupDeps {
   openPorts?: () => Promise<void>;
   /** macOS: whether the computer sleeps on its own (`pmset`). */
   sleeps?: () => Promise<boolean>;
+  /** Test double: the name of this computer. */
+  computer?: string;
   /** Where units an administrator wrote are, which go before those of a package. */
   localUnits?: string;
 }
 
 const STATION_PORT = 8443;
 const ADMIN_PORT = 9443;
-function hostDnsName(platform: string): string {
-  const name = hostname()
-    .toLowerCase()
-    .replace(/[^a-z0-9.-]/g, '-');
+/** A computer name DNS does not know (`GATE_1` on Windows) stays out: nobody reaches a changed one. */
+function hostDnsName(platform: string, computer: string): string {
+  const name = canonicalHost(computer);
+  if (name === null) return 'localhost';
   // macOS announces its name on the local network under .local.
   return platform === 'darwin' && !name.includes('.') ? `${name}.local` : name;
 }
@@ -189,7 +192,7 @@ export async function setup(o: SetupOptions, d: SetupDeps): Promise<void> {
         });
   if (bundle !== null) print('The CSMS accepted the setup code.');
 
-  const dnsName = bundle?.dnsName ?? o.dnsName ?? hostDnsName(d.platform);
+  const dnsName = bundle?.dnsName ?? o.dnsName ?? hostDnsName(d.platform, d.computer ?? hostname());
   const identity =
     bundle?.identity ??
     o.identity ??

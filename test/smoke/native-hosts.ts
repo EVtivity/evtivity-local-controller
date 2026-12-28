@@ -5,7 +5,7 @@
 // manager, the service manager and another user's view of the files.
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativePaths, type NativePaths } from '../../src/native/paths.js';
@@ -181,8 +181,17 @@ function windows(): Host {
   const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
   const state = join(paths.config, '..');
   // Uninstall runs a copy of itself and returns: _?= keeps it in place, so its end can be awaited.
-  const uninstall = (...args: string[]): Promise<string> =>
-    sh(join(paths.root, 'uninstall.exe'), '/S', ...args, `_?=${paths.root}`);
+  // That option takes no quotes around the folder, which Node.js would add for its spaces.
+  const uninstall = async (options = ''): Promise<void> => {
+    const program = join(paths.root, 'uninstall.exe');
+    const code = await powershell(
+      `(Start-Process '${program}' -ArgumentList '/S ${options} _?=${paths.root}' -Wait -PassThru).ExitCode`,
+    );
+    if (code !== '0') throw new Error(`uninstall.exe ended with ${code}`);
+    // In place it cannot delete itself. The second line fails when it left anything else.
+    rmSync(program);
+    rmdirSync(paths.root);
+  };
   return {
     paths,
     program: paths.root,

@@ -35,9 +35,13 @@ export const loopbackName = (name: string): boolean =>
 /** A name without a dot is known only where somebody set it up. */
 export const shortName = (name: string): boolean => !/[.:]/.test(name);
 
+/** Networks of virtual machines and containers. Last, not left out: one can be bridged to the site. */
+const VIRTUAL = /^(vEthernet|docker|br-|virbr)/;
+
 /**
  * What stations may reach this controller under, best first: the name the browser used, then the
- * name and the IPv4 addresses of this computer. A container knows only its own inner ones.
+ * name and the IPv4 addresses of this computer. A container knows only its own inner ones. A name
+ * the setup would refuse is left out.
  */
 export function stationHosts(o: {
   /** The Host header of the page. */
@@ -51,12 +55,15 @@ export function stationHosts(o: {
     ? []
     : [
         (o.name ?? hostname()).toLowerCase(),
-        ...Object.values(o.interfaces ?? networkInterfaces())
-          .flatMap((list) => list ?? [])
+        ...Object.entries(o.interfaces ?? networkInterfaces())
+          .sort(([a], [b]) => Number(VIRTUAL.test(a)) - Number(VIRTUAL.test(b)))
+          .flatMap(([, list]) => list ?? [])
           .filter((a) => a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.'))
           .map((a) => a.address),
       ];
   const browser = o.browser === undefined ? null : urlHost(`https://${o.browser}`);
   const all = [...(browser === null ? [] : [browser]), ...own];
-  return [...new Set(all)].filter((name) => name !== '' && !loopbackName(name)).slice(0, 6);
+  return [...new Set(all)]
+    .filter((name) => canonicalHost(name) !== null && !loopbackName(name))
+    .slice(0, 6);
 }

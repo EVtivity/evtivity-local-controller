@@ -118,6 +118,17 @@ describe('evtivity-lc setup', () => {
     }
   });
 
+  it('takes the name of the computer only when others can reach it', async () => {
+    for (const [computer, host] of [
+      ['Gate-1', 'gate-1'],
+      ['GATE_1', 'localhost'],
+    ] as const) {
+      await run({ reconfigure: true }, { platform: 'win32', computer });
+      const { stationListen } = await loadBootstrap(paths.bootstrap);
+      expect(stationListen.publicUrl).toBe(`wss://${host}:8443/ocpp`);
+    }
+  });
+
   it('on Linux only root reads the passphrase, and systemd hands it over', async () => {
     const linux = nativePaths('linux', {});
     expect(linux.passphraseForService).toBe('/run/credentials/evtivity-lc.service/passphrase');
