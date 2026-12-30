@@ -198,10 +198,24 @@ function macos(): Host {
     pid: async () =>
       /^\s*pid = (\d+)$/m.exec((await tryRun('/bin/launchctl', 'print', label)).text)?.[1] ?? '0',
     restart: () => sh('/bin/launchctl', 'kickstart', '-k', label),
-    updater: (action) =>
-      action === 'stop'
-        ? sh('/bin/launchctl', 'bootout', `system/${updater}`)
-        : sh('/bin/launchctl', 'bootstrap', 'system', `/Library/LaunchDaemons/${updater}.plist`),
+    updater: async (action) => {
+      if (action === 'start') {
+        return sh(
+          '/bin/launchctl',
+          'bootstrap',
+          'system',
+          `/Library/LaunchDaemons/${updater}.plist`,
+        );
+      }
+      await sh('/bin/launchctl', 'bootout', `system/${updater}`);
+      // bootout returns before the job has ended, and bootstrap fails until then.
+      const until = Date.now() + 40_000;
+      while ((await tryRun('/bin/launchctl', 'print', `system/${updater}`)).code === 0) {
+        if (Date.now() > until) throw new Error(`the job ${updater} did not end`);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return '';
+    },
     crash: () => sh('/usr/bin/pkill', '-KILL', '-f', 'app/dist/main.js'),
     serviceName: () =>
       sh(
