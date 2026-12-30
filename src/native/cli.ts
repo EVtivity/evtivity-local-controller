@@ -4,7 +4,7 @@
 import { get } from 'node:http';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseArgs } from 'node:util';
+import { inspect, parseArgs } from 'node:util';
 import { platformId } from '../firmware/native-location.js';
 import { HEALTH_HOST } from '../lib/health.js';
 import { createLogger } from '../lib/logger.js';
@@ -52,6 +52,9 @@ Options of setup:
   --releases-from <url> take updates from this mirror of the release page
   --universal           Universal mode, said explicitly
   --reconfigure         replace the settings of a controller that is set up
+
+A script gives the setup code in the environment variable LC_SETUP_CODE instead: every user of this
+host can read the options of a program.
 
 Option of reset-password:
   --yes                 do not ask before the restart
@@ -122,7 +125,17 @@ function portOf(text: string): number {
 /** What setup says, kept in a file too: for the Windows installer. */
 let setupLog: SetupLog | undefined;
 
+/** The setup code, which no output holds. */
+let setupCode = '';
+const withoutCode = (text: string): string =>
+  setupCode === '' ? text : text.replaceAll(setupCode, '***');
+
 async function runSetup(args: string[]): Promise<number> {
+  // First: the log names a wrong option too.
+  if (args.includes('--log')) setupLog = openSetupLog(paths.root);
+  const given = process.env['LC_SETUP_CODE'];
+  // Not for the programs setup starts.
+  delete process.env['LC_SETUP_CODE'];
   const { values } = parseArgs({
     args,
     options: {
@@ -139,11 +152,12 @@ async function runSetup(args: string[]): Promise<number> {
       log: { type: 'boolean' },
     },
   });
-  if (values.log === true) setupLog = openSetupLog(paths.root);
+  let code = values.code ?? given;
+  setupCode = code?.trim() ?? '';
   const stationPort =
     values['station-port'] === undefined ? undefined : portOf(values['station-port']);
-  if (values.csms === undefined && values.code !== undefined) {
-    throw new SetupError('--code needs the address of the CSMS: --csms https://...');
+  if (values.csms === undefined && code !== undefined) {
+    throw new SetupError('A setup code needs the address of the CSMS: --csms https://...');
   }
   if (values.csms !== undefined && values.universal === true) {
     throw new SetupError('Give either --csms or --universal.');
@@ -151,12 +165,15 @@ async function runSetup(args: string[]): Promise<number> {
   if (process.getuid !== undefined && process.getuid() !== 0 && !process.env['LC_NATIVE_PREFIX']) {
     throw new SetupError('Setup needs administrator rights. Run it with sudo.');
   }
-  let code = values.code;
   if (values.csms !== undefined && code === undefined) {
-    if (!process.stdin.isTTY) throw new SetupError('Give the setup code with --code.');
+    // With a log an installer runs this, and nobody answers.
+    if (!process.stdin.isTTY || setupLog !== undefined) {
+      throw new SetupError('Give the setup code with --code or in LC_SETUP_CODE.');
+    }
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
     code = await terminal.question('Setup code: ');
     terminal.close();
+    setupCode = code.trim();
   }
   await setup(
     {
@@ -173,8 +190,8 @@ async function runSetup(args: string[]): Promise<number> {
       platform: process.platform,
       service: serviceControl(),
       print: (line) => {
-        console.log(line);
-        setupLog?.line(line);
+        console.log(withoutCode(line));
+        setupLog?.line(withoutCode(line));
       },
       waitHealthy,
       running: async () => {
@@ -360,10 +377,15 @@ async function main(args: string[]): Promise<number> {
 try {
   process.exit(await main(process.argv.slice(2)));
 } catch (err) {
-  const known =
-    err instanceof SetupError ||
-    (err as { code?: string }).code?.startsWith('ERR_PARSE_ARGS') === true;
-  console.error(known ? (err as Error).message : err);
-  setupLog?.line(known ? (err as Error).message : String(err));
+  const code = (err as { code?: string }).code;
+  const known = err instanceof SetupError || code?.startsWith('ERR_PARSE_ARGS') === true;
+  const { message } = err as Error;
+  console.error(withoutCode(known ? message : inspect(err)));
+  setupLog?.line(
+    // It names a word that belongs to no option, which may be the setup code.
+    code === 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL'
+      ? 'A value has no option before it.'
+      : withoutCode(known ? message : String(err)),
+  );
   process.exit(1);
 }

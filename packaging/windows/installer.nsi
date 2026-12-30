@@ -3,6 +3,7 @@
 ;
 ; Silent: evtivity-lc-<version>-setup-<arch>.exe /S [/CSMS=<address> /CODE=<setup code>]
 ;   [/PORT=<port of the stations>] [/NOSETUP]
+;   The environment variable LC_SETUP_CODE takes the place of /CODE.
 ; A controller that is set up keeps its settings; the options are for a first installation.
 ; Exit codes: 0 done; 1 not for this computer, or cancelled; 2 the installation failed; 3 installed,
 ; but the setup did not finish. With 2 and 3 setup.log in the installation folder says why.
@@ -101,25 +102,34 @@ FunctionEnd
   File "/oname=${ID}.exe" "${WINSW}"
 !macroend
 
-; Makes the service once, under its own account without a password.
+; The account of a service, its own one without a password. Without it the service has every right.
+!macro Account ID
+  !insertmacro Run '"$SYSDIR\sc.exe" config ${ID} obj= "NT SERVICE\${ID}"'
+!macroend
+
+; Makes the service once. It gets its account every time: an installation that was interrupted before
+; that leaves a service with every right.
 !macro Service ID
   !insertmacro Run '"$SYSDIR\sc.exe" query ${ID}'
-  ${If} $Result != 0
+  StrCpy $1 $Result
+  ${If} $1 != 0
     !insertmacro Run '"$INSTDIR\service\${ID}.exe" install'
-    !insertmacro Run '"$SYSDIR\sc.exe" config ${ID} obj= "NT SERVICE\${ID}"'
-    ${If} $Result == 0
-      !insertmacro Run '"$SYSDIR\sc.exe" failureflag ${ID} 1'
-    ${EndIf}
-    ${If} $Result != 0
-      ; The next installation makes it anew, not one half made that runs with every right.
+  ${EndIf}
+  !insertmacro Account ${ID}
+  ${If} $Result == 0
+    !insertmacro Run '"$SYSDIR\sc.exe" failureflag ${ID} 1'
+  ${EndIf}
+  ${If} $Result != 0
+    ; The next installation makes a new one anew. One that was there may run, and stays.
+    ${If} $1 != 0
       !insertmacro Run '"$SYSDIR\sc.exe" delete ${ID}'
-      StrCpy $Finish "The service ${ID} could not be made."
-      FileOpen $0 "$INSTDIR\setup.log" a
-      FileSeek $0 0 END
-      FileWrite $0 "$Finish$\r$\n"
-      FileClose $0
-      Call Fail
     ${EndIf}
+    StrCpy $Finish "The service ${ID} could not be made, or not get its account."
+    FileOpen $0 "$INSTDIR\setup.log" a
+    FileSeek $0 0 END
+    FileWrite $0 "$Finish$\r$\n"
+    FileClose $0
+    Call Fail
   ${EndIf}
 !macroend
 
@@ -207,7 +217,10 @@ Function Fail
   StrCpy $Finish "The installation stopped. The reason is in the file $INSTDIR\setup.log."
   Call SayFinish
   ${If} $Updater == 0
-    !insertmacro Run '"$SYSDIR\net.exe" start EvtivityLcUpdater'
+    !insertmacro Account EvtivityLcUpdater
+    ${If} $Result == 0
+      !insertmacro Run '"$SYSDIR\net.exe" start EvtivityLcUpdater'
+    ${EndIf}
   ${EndIf}
   SetErrorLevel 2
   Abort
@@ -298,7 +311,13 @@ Section Install
     StrCpy $0 '$0 --station-port "$Port"'
   ${EndIf}
   ${If} $Mode == evtivity
-    !insertmacro Run '${CLI} setup $0 --csms "$Csms" --code "$Code"'
+    ; In the environment: other users can read the arguments of a program.
+    ${If} $Code != ""
+      StrCpy $1 $Code
+      System::Call 'kernel32::SetEnvironmentVariable(t "LC_SETUP_CODE", t r1)'
+    ${EndIf}
+    !insertmacro Run '${CLI} setup $0 --csms "$Csms"'
+    System::Call 'kernel32::SetEnvironmentVariable(t "LC_SETUP_CODE", p 0)'
     ${If} $Result == 0
       StrCpy $Finish "The controller has its settings from the CSMS and connects to it. The controller page of the CSMS shows it online."
       Return

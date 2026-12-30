@@ -999,7 +999,17 @@ try {
   );
   const settled = await configuration();
   let running = await host.pid();
-  await install('9.0.2');
+  if (host.everyRight !== null) {
+    const own = await host.accounts();
+    const wanted = ['NT SERVICE\\EvtivityLc', 'NT SERVICE\\EvtivityLcUpdater'];
+    check(isDeepStrictEqual(own, wanted), 'each service has its own account', own);
+    await host.everyRight();
+    const every = await host.accounts();
+    check(isDeepStrictEqual(every, ['LocalSystem', 'LocalSystem']), 'both have every right', every);
+    await install('9.0.2');
+    const again = await host.accounts();
+    check(isDeepStrictEqual(again, wanted), 'an installation gives them their account back', again);
+  } else await install('9.0.2');
   if (linux) {
     const script = join(releases, 'pages', 'v9.0.2', 'install.sh');
     const output = await sh('sh', script, '--from', base, '--version', '9.0.2');

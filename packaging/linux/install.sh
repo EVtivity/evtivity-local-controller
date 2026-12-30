@@ -5,7 +5,8 @@
 #   ... | sudo sh -s -- --csms <address> --code <setup code>      for an EVtivity CSMS
 #
 # Options: --version <x.y.z> (default: the latest release), --from <address> (a mirror; needs
-# --version), --no-setup (install only). Every other option goes to "evtivity-lc setup".
+# --version), --no-setup (install only). Every other option goes to "evtivity-lc setup". A script
+# gives the setup code in the environment variable LC_SETUP_CODE instead of --code.
 #
 # The package is installed only when the signed list of checksums names it.
 set -eu
@@ -42,7 +43,7 @@ fetch() {
 
 # In a function called on the last line: a download cut in the middle runs nothing.
 main() {
-  version='' from='' setup=yes csms=no
+  version='' from='' setup=yes csms=no code=''
   # The setup options stay in "$@": read each word once, keep those that are not ours.
   count=$#
   while [ "$count" -gt 0 ]; do
@@ -50,12 +51,17 @@ main() {
     shift
     count=$((count - 1))
     case "$word" in
-      --version | --from)
+      --version | --from | --code)
         [ "$count" -gt 0 ] || fail "$word needs a value."
-        if [ "$word" = --version ]; then version=${1#v}; else from=${1%/}; fi
+        case "$word" in
+          --version) version=${1#v} ;;
+          --from) from=${1%/} ;;
+          *) code=$1 ;;
+        esac
         shift
         count=$((count - 1))
         ;;
+      --code=*) code=${word#--code=} ;;
       --no-setup) setup=no ;;
       *)
         [ "$word" != --csms ] || csms=yes
@@ -129,6 +135,8 @@ main() {
   elif [ "$setup" = yes ]; then
     # A mirror serves the updates too.
     [ -z "$from" ] || set -- --releases-from "$from" "$@"
+    # In the environment: every user can read the arguments of a program.
+    [ -z "$code" ] || export LC_SETUP_CODE="$code"
     evtivity-lc setup "$@"
   fi
 }

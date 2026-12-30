@@ -65,8 +65,13 @@ fi
 # The files are in place whatever setup says: it can be run again in Terminal.
 set --
 [ -z "$port" ] || set -- --station-port "$port"
-[ -z "$csms" ] || set -- "$@" --csms "$csms" --code "$code"
+if [ -n "$csms" ]; then
+  set -- "$@" --csms "$csms"
+  # In the environment: every user can read the arguments of a program.
+  export LC_SETUP_CODE="$code"
+fi
 "$lc" setup "$@" || true
+unset LC_SETUP_CODE
 # The person at the Mac goes on in the browser. The part after # never leaves the browser; the page
 # puts the code into its field. Not for "installer" in Terminal or a management tool.
 code_file="$state/data/admin-first-run-code"

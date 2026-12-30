@@ -120,6 +120,10 @@ export interface Host {
   /** Ends the controller process as a crash does. */
   crash(): Promise<unknown>;
   serviceName(): Promise<string>;
+  /** Windows: gives both services every right, as an interrupted installation leaves them. */
+  everyRight: (() => Promise<unknown>) | null;
+  /** Windows: the accounts of both services. */
+  accounts(): Promise<string[]>;
   /** Whether a user without rights reads the file. */
   readableByOthers(file: string): Promise<boolean>;
   /** Makes the system trust a CA, as an administrator adds a company CA. */
@@ -171,6 +175,8 @@ function linux(): Host {
       return Promise.resolve();
     },
     serviceName: () => show('Description'),
+    everyRight: null,
+    accounts: () => Promise.resolve([]),
     readableByOthers: async (file) =>
       (await tryRun('su', 'nobody', '-s', '/bin/sh', '-c', `cat '${file}'`)).code === 0,
     trust: (pem) => {
@@ -260,6 +266,8 @@ function macos(): Host {
         'raw',
         '/Library/LaunchDaemons/com.evtivity.lc.plist',
       ),
+    everyRight: null,
+    accounts: () => Promise.resolve([]),
     readableByOthers: async (file) =>
       (await tryRun('/usr/bin/sudo', '-u', 'nobody', 'cat', file)).code === 0,
     trust: (pem) => {
@@ -283,6 +291,7 @@ function macos(): Host {
   };
 }
 
+const SERVICES = ['EvtivityLc', 'EvtivityLcUpdater'];
 function windows(): Host {
   const paths = nativePaths();
   const system32 = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32');
@@ -370,6 +379,16 @@ function windows(): Host {
         "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object CommandLine -like '*app\\dist\\main.js*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
       ),
     serviceName: () => powershell('(Get-Service EvtivityLc).DisplayName'),
+    everyRight: async () => {
+      for (const id of SERVICES) await sh(sc, 'config', id, 'obj=', 'LocalSystem');
+    },
+    accounts: () =>
+      Promise.all(
+        SERVICES.map(
+          async (id) =>
+            /SERVICE_START_NAME\s*:\s*(.+?)\s*$/m.exec(await sh(sc, 'qc', id))?.[1] ?? '',
+        ),
+      ),
     readableByOthers: async (file) =>
       (await asUser(`[void][IO.File]::ReadAllBytes('${file}')`)).includes('DONE'),
     planted: async (tryInstall, step) => {

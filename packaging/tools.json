@@ -17,12 +17,12 @@
     }
   },
   "nsis": {
-    "version": "3.11",
-    "package": "3.11-1",
-    "snapshot": "20250402T083453Z",
+    "version": "3.13",
+    "package": "3.13-1",
+    "snapshot": "20261112T143323Z",
     "sha256": {
-      "amd64.deb": "e6eb6ffb70f0df09e95dedb2d2cf55ad3c2679f7c2ae357d0c00cc4c83178690",
-      "common_all.deb": "103a3284c1a5356efa0aba90fdfc391c3cde8e7df8726377cef0f98471584047"
+      "amd64.deb": "12a93aea3d2ee7f54c6c6449cc0b72ed7fbf7de8f53b639974a0a983175c5f06",
+      "common_all.deb": "5d66cf54a09214dd7874a038a94af42894066d1fb136d662619528b0c7ed1c8c"
     }
   },
   "winsw": {

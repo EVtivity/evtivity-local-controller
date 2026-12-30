@@ -261,7 +261,7 @@ jobs:
     needs: [prepare, installers, desktop-packages]
     if: vars.NATIVE_PACKAGES == 'true'
     runs-on: ubuntu-latest
-    # Holds the signing keys; a maintainer approves each run.
+    # Holds the signing keys. It takes only runs of a v* tag; nobody approves a run.
     environment: release-signing
     permissions:
       contents: read

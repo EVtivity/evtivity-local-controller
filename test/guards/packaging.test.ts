@@ -106,27 +106,33 @@ describe('the macOS installation', () => {
 describe('the answers a management tool leaves for the macOS package', () => {
   const answersOf = (): string => part(script('postinstall'), 'request=', 'make() {');
   it.each([
-    [{}, 'setup'],
-    [{ port: 9000 }, 'setup --station-port 9000'],
+    [{}, 'setup', 'none'],
+    [{ port: 9000 }, 'setup --station-port 9000', 'none'],
     [
       { csms: 'https://csms.example/api/', code: 'AB-CD' },
-      'setup --csms https://csms.example/api/ --code AB-CD',
+      'setup --csms https://csms.example/api/',
+      'AB-CD',
     ],
     [
       { csms: 'https://c', code: 'AB', port: 9000 },
-      'setup --station-port 9000 --csms https://c --code AB',
+      'setup --station-port 9000 --csms https://c',
+      'AB',
     ],
-  ])('%j', (answers, wanted) => {
+  ])('%j', (answers, wanted, code) => {
     // plutil is only on a Mac: -extract <key> raw -o - <file>
     command(
       'plutil',
       `exec "${process.execPath}" -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"))[process.argv[1]]; if (v === undefined) process.exit(1); console.log(v)' "$2" "$6"`,
     );
-    command('lc', 'echo "$*"; exit 1');
+    // No argument holds the code: every user can read those.
+    command('lc', 'echo "$*"; echo "${LC_SETUP_CODE-none}"; exit 1');
     const request = join(dir, 'setup-request.json');
     writeFileSync(request, JSON.stringify(answers));
     const text = `${answersOf()}${part(script('postinstall'), 'set --\n', '# The person at the Mac')}`;
-    expect(sh(`state=${dir}\nlc=${dir}/lc\n${text}`)).toEqual({ status: 0, out: `${wanted}\n` });
+    expect(sh(`state=${dir}\nlc=${dir}/lc\n${text}\necho "\${LC_SETUP_CODE-gone}"`)).toEqual({
+      status: 0,
+      out: `${wanted}\n${code}\ngone\n`,
+    });
     expect(existsSync(request)).toBe(false);
   });
 
@@ -140,6 +146,24 @@ describe('the answers a management tool leaves for the macOS package', () => {
     expect(before?.split('\n').filter((line) => !/^(#|$|set -e$|state=|lc=)/.test(line))).toEqual(
       [],
     );
+  });
+});
+
+describe('the setup of install.sh', () => {
+  const text = readFileSync(join(ROOT, 'packaging/linux/install.sh'), 'utf8');
+  const run = (args: string): string => {
+    command('evtivity-lc', 'echo "$*"; echo "${LC_SETUP_CODE-none}"');
+    const read = part(text, "  version=''", '  [ "$(id -u)"');
+    const setup = part(text, '    # A mirror serves', '  fi\n}');
+    return sh(`fail() { echo "$1"; exit 1; }\nset -- ${args}\n${read}\n${setup}`).out;
+  };
+  it.each([
+    ['--csms https://c --code AB-CD --identity x', 'setup --csms https://c --identity x\nAB-CD\n'],
+    ['--code=AB-CD --csms https://c', 'setup --csms https://c\nAB-CD\n'],
+    ['--from https://m/ --version 1.2.3', 'setup --releases-from https://m\nnone\n'],
+    ['--csms https://c --code', '--code needs a value.\n'],
+  ])('%s', (args, wanted) => {
+    expect(run(args)).toBe(wanted);
   });
 });
 
@@ -218,11 +242,21 @@ describe('the signing step', () => {
 describe('the NSIS that makes the Windows installers', () => {
   const file = (path: string): string => readFileSync(join(ROOT, path), 'utf8');
 
+  it('is one without the known hole, CVE-2026-42171', () => {
+    const { nsis } = JSON.parse(file('packaging/tools.json')) as {
+      nsis: { version: string; package: string };
+    };
+    const [major = 0, minor = 0] = nsis.version.split('.').map(Number);
+    expect(major > 3 || (major === 3 && minor >= 12), nsis.version).toBe(true);
+    expect(nsis.package.replace(/-[^-]*$/, '')).toBe(nsis.version);
+  });
+
   it.each([
-    ['v3.11', 0],
-    ['v3.11-1', 0],
     ['v3.13', 0],
+    ['v3.13-1', 0],
+    ['v3.14', 0],
     ['v4.0', 0],
+    ['v3.11-1', 1],
     ['v3.09-4', 1],
     ['v2.51', 1],
     ['', 1],
@@ -239,6 +273,33 @@ describe('the NSIS that makes the Windows installers', () => {
       expect(workflow).toContain('packaging/windows/install-nsis.sh');
       expect(workflow).not.toMatch(/apt-get install[^\n]*nsis/);
     }
+  });
+});
+
+describe('the Windows installer', () => {
+  const nsi = readFileSync(join(ROOT, 'packaging/windows/installer.nsi'), 'utf8');
+
+  it('gives a service its account whether it was there or not, and before a start', () => {
+    const service = part(nsi, '!macro Service ID', '!macroend');
+    const made = part(service, '${If} $1 != 0', '${EndIf}');
+    expect(made).toContain('" install');
+    expect(made).not.toContain('Account');
+    expect(service.split(made)[1]).toMatch(/^\$\{EndIf\}\s+!insertmacro Account \$\{ID\}\n/);
+    const fail = part(nsi, 'Function Fail', 'FunctionEnd');
+    expect(fail).toMatch(
+      /Account EvtivityLcUpdater\s+\$\{If\} \$Result == 0\s+!insertmacro Run '[^']* start EvtivityLcUpdater'/,
+    );
+    const section = part(nsi, 'Section Install', 'SectionEnd');
+    for (const id of ['EvtivityLc', 'EvtivityLcUpdater']) {
+      const account = section.indexOf(`!insertmacro Service ${id}\n`);
+      expect(account).toBeGreaterThan(0);
+      expect(section.indexOf(`start ${id}'`)).toBeGreaterThan(account);
+    }
+  });
+
+  it('gives no program the setup code as an argument', () => {
+    expect(nsi.split('\n').filter((line) => /Run '.*\$Code/.test(line))).toEqual([]);
+    expect(nsi).toMatch(/StrCpy \$1 \$Code\s+System::Call '[^']*\(t "LC_SETUP_CODE", t r1\)'/);
   });
 });
 

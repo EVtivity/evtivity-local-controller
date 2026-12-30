@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs the makensis of packaging/tools.json on a build host (Debian or Ubuntu, x64): the packages
-# of Debian, since the ones of Ubuntu are older. An installer made by NSIS before 3.11 lets a local
-# user become SYSTEM while SYSTEM runs it (CVE-2025-43715). Needs curl and node.
+# of Debian, since the ones of Ubuntu are older. An installer made by NSIS before 3.12 lets a local
+# user become SYSTEM while SYSTEM runs it (CVE-2026-42171, and CVE-2025-43715 before 3.11). Needs
+# curl and node.
 set -euo pipefail
 tools="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/tools.json"
 read -r package snapshot nsis common < <(node -p '
