@@ -152,25 +152,44 @@ function issue(
   ]);
 }
 
+/**
+ * A self-signed CA. Its extensions come from a file of our own: OpenSSL 1.1.1 adds the ones of its
+ * default file beside those of -addext, and a certificate with one extension twice is no valid CA.
+ */
 function ca(dir: string, name: string, cn: string): void {
   openssl(dir, ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', `${name}.key`]);
+  selfSign(dir, name, cn, 'CA:TRUE', name);
+}
+function selfSign(dir: string, key: string, cn: string, constraints: string, out: string): void {
+  writeFileSync(
+    join(dir, `${out}.cnf`),
+    [
+      '[req]',
+      'distinguished_name = dn',
+      'x509_extensions = v3',
+      'prompt = no',
+      '[dn]',
+      'O = EVtivity Test',
+      `CN = ${cn}`,
+      '[v3]',
+      `basicConstraints = critical,${constraints}`,
+      'keyUsage = critical,keyCertSign,cRLSign',
+      'subjectKeyIdentifier = hash',
+    ].join('\n'),
+  );
   openssl(dir, [
     'req',
     '-x509',
     '-new',
+    '-config',
+    `${out}.cnf`,
     '-key',
-    `${name}.key`,
-    '-subj',
-    `/O=EVtivity Test/CN=${cn}`,
+    `${key}.key`,
     '-days',
     '2',
     '-sha256',
-    '-addext',
-    'basicConstraints=critical,CA:TRUE',
-    '-addext',
-    'keyUsage=critical,keyCertSign,cRLSign',
     '-out',
-    `${name}.crt`,
+    `${out}.crt`,
   ]);
 }
 
@@ -273,24 +292,7 @@ export function createTestPki(lcIdentity = 'LC01'): TestPki {
     },
     intermediateCaCert: read('inter.crt'),
     rootPathLenZeroCert: (() => {
-      openssl(dir, [
-        'req',
-        '-x509',
-        '-new',
-        '-key',
-        'ca.key',
-        '-subj',
-        '/O=EVtivity Test/CN=Test CSMS Root CA',
-        '-days',
-        '2',
-        '-sha256',
-        '-addext',
-        'basicConstraints=critical,CA:TRUE,pathlen:0',
-        '-addext',
-        'keyUsage=critical,keyCertSign,cRLSign',
-        '-out',
-        'ca-pathlen0.crt',
-      ]);
+      selfSign(dir, 'ca', 'Test CSMS Root CA', 'CA:TRUE,pathlen:0', 'ca-pathlen0');
       return read('ca-pathlen0.crt');
     })(),
     intermediateStation(id) {

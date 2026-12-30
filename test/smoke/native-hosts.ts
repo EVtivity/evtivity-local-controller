@@ -26,10 +26,13 @@ export function tryRun(
   ...args: string[]
 ): Promise<{ code: number | null; text: string }> {
   return new Promise((resolve) => {
-    execFile(command, args, { encoding: 'utf8', maxBuffer: 2 ** 26 }, (err, stdout, stderr) => {
+    const options = { encoding: 'utf8', maxBuffer: 2 ** 26 } as const;
+    const child = execFile(command, args, options, (err, stdout, stderr) => {
       const code = err === null ? 0 : typeof err.code === 'number' ? err.code : null;
       resolve({ code, text: `${stdout}${stderr}` });
     });
+    // Nobody answers a question.
+    child.stdin?.on('error', () => undefined).end();
   });
 }
 export async function sh(command: string, ...args: string[]): Promise<string> {
@@ -64,9 +67,11 @@ export interface Host {
     ((file: string, answers: Answers) => Promise<{ code: number | null; text: string }>) | null;
   /**
    * Windows: what an ordinary user put in the place of the state folders before the first
-   * installation; `tryInstall` gets the path the installer must refuse.
+   * installation; `tryInstall` gets the path the installer must refuse. `step` names what comes.
    */
-  planted: ((tryInstall: (path: string) => Promise<void>) => Promise<void>) | null;
+  planted:
+    | ((tryInstall: (path: string) => Promise<void>, step: (name: string) => void) => Promise<void>)
+    | null;
   /** Who listens on a port, for the report of a failed connection. */
   listeners(port: number): Promise<string>;
   /** Removes the package and keeps the settings and data. */
@@ -87,6 +92,8 @@ export interface Host {
   /** Makes the system trust a CA, as an administrator adds a company CA. */
   trust(pem: string): Promise<unknown>;
   logs(): Promise<string>;
+  /** The processes with their parents, by name only, for the report of a step that hangs. */
+  processes(): Promise<string>;
   /** Whether the package manager accepts the signature in the package with this public key. */
   signature: ((key: string, file: string) => Promise<boolean>) | null;
 }
@@ -150,6 +157,7 @@ function linux(): Host {
     logs: async () =>
       (await tryRun('journalctl', '-u', 'evtivity-lc*', '-n', '40', '--no-pager', '-o', 'cat'))
         .text,
+    processes: async () => (await tryRun('ps', '-eo', 'pid,ppid,comm')).text,
   };
 }
 
@@ -174,12 +182,13 @@ function macos(): Host {
       const start = existsSync(log) ? statSync(log).size : 0;
       const { code, text } = await tryRun('/usr/sbin/installer', '-pkg', file, '-target', '/');
       if (existsSync(request)) throw new Error('the file with the setup code is still there');
-      // The system writes it a moment later: it is complete when it stops growing.
-      for (let size = -1; size !== statSync(log).size;) {
-        size = statSync(log).size;
-        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      // The system writes it a moment later, this line after all of the scripts.
+      const written = (): string => readFileSync(log).subarray(start).toString('utf8');
+      for (const end = Date.now() + 60_000; !written().includes('----- End install -----');) {
+        if (Date.now() > end) throw new Error(`install.log has no end: ${written()}`);
+        await new Promise((resolve) => setTimeout(resolve, 500));
       }
-      return { code, text: `${text}${readFileSync(log).subarray(start).toString('utf8')}` };
+      return { code, text: `${text}${written()}` };
     },
     listeners: async (port) =>
       (await tryRun('/usr/sbin/lsof', '-nP', `-iTCP:${String(port)}`, '-sTCP:LISTEN')).text,
@@ -221,6 +230,7 @@ function macos(): Host {
     signature: null,
     logs: async () =>
       (await tryRun('/bin/sh', '-c', 'tail -n 40 /Library/Logs/EVtivity/*.log')).text,
+    processes: async () => (await tryRun('ps', '-eo', 'pid,ppid,comm')).text,
   };
 }
 
@@ -245,16 +255,26 @@ function windows(): Host {
     rmSync(program);
     rmdirSync(paths.root);
   };
-  /** Runs a command as an ordinary user made for the test; its output, with DONE when it worked. */
-  const asUser = async (command: string): Promise<string> => {
+  /**
+   * Runs PowerShell as an ordinary user made for the test; its output, with DONE when it worked.
+   * The user signs in inside this one PowerShell: a program started for another user may wait for
+   * ever on a host without a desktop.
+   */
+  const asUser = async (script: string): Promise<string> => {
     const user = 'lcsmoke';
     const password = 'Smoke-Test-1!x';
     if ((await tryRun(net, 'user', user)).code !== 0) await sh(net, 'user', user, password, '/add');
-    const result = join(process.env['PUBLIC'] ?? 'C:\\Users\\Public', 'lc-smoke.txt');
-    // whoami proves that it can run anything at all.
-    const script = `$c = New-Object PSCredential('${user}', (ConvertTo-SecureString '${password}' -AsPlainText -Force)); Start-Process cmd.exe -Credential $c -WorkingDirectory C:\\ -Wait -WindowStyle Hidden -ArgumentList '/c whoami > "${result}" & ${command} >> "${result}" 2>&1 && echo DONE >> "${result}"'; Get-Content '${result}'; Remove-Item '${result}'`;
-    const text = await powershell(script);
-    if (!text.toLowerCase().includes(user)) throw new Error(`the test user ran nothing: ${text}`);
+    const text = await powershell(
+      `$ErrorActionPreference = 'Stop'
+      Add-Type -Namespace Smoke -Name Logon -MemberDefinition '[DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool LogonUserW(string user, string domain, string password, int type, int provider, out IntPtr token);'
+      $token = [IntPtr]::Zero
+      if (-not [Smoke.Logon]::LogonUserW('${user}', '.', '${password}', 2, 0, [ref]$token)) { throw "no sign-in: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+      [void](Get-Item $env:SystemRoot)
+      $as = (New-Object Security.Principal.WindowsIdentity $token).Impersonate()
+      try { [Security.Principal.WindowsIdentity]::GetCurrent().Name; ${script}; 'DONE' } catch { "$_" } finally { $as.Undo() }`,
+    );
+    if (!text.toLowerCase().includes(`\\${user}`))
+      throw new Error(`the test user ran nothing: ${text}`);
     return text;
   };
   return {
@@ -300,23 +320,30 @@ function windows(): Host {
         "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object CommandLine -like '*app\\dist\\main.js*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
       ),
     serviceName: () => powershell('(Get-Service EvtivityLc).DisplayName'),
-    readableByOthers: async (file) => (await asUser(`type "${file}"`)).includes('DONE'),
-    planted: async (tryInstall) => {
+    readableByOthers: async (file) =>
+      (await asUser(`[void][IO.File]::ReadAllBytes('${file}')`)).includes('DONE'),
+    planted: async (tryInstall, step) => {
       const vendor = join(state, '..');
       // A folder of the user, ready with one for the settings.
-      const made = await asUser(`mkdir "${paths.config}"`);
+      step('an ordinary user makes the folder EVtivity');
+      const made = await asUser(`[void][IO.Directory]::CreateDirectory('${paths.config}')`);
       if (!made.includes('DONE')) throw new Error(`the user could not make a folder: ${made}`);
+      step('the installer refuses that folder');
       await tryInstall(vendor);
       rmSync(vendor, { recursive: true });
       // A link of the user below a folder of the administrators, to a place only they may change.
+      step('an ordinary user makes a link in place of Local Controller');
       const target = mkdtempSync(
         join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'smoke-'),
       );
       const rights = (): Promise<string> => sh(join(system32, 'icacls.exe'), target);
       const before = await rights();
       mkdirSync(vendor);
-      const linked = await asUser(`mklink /J "${state}" "${target}"`);
+      const linked = await asUser(
+        `[void](New-Item -ItemType Junction -Path '${state}' -Target '${target}')`,
+      );
       if (!linked.includes('DONE')) throw new Error(`the user could not make a link: ${linked}`);
+      step('the installer refuses that link');
       await tryInstall(state);
       if (readdirSync(target).length > 0 || (await rights()) !== before)
         throw new Error('the installer wrote through a link');
@@ -331,15 +358,20 @@ function windows(): Host {
       return sh(join(system32, 'certutil.exe'), '-addstore', '-f', 'Root', file);
     },
     signature: null,
-    logs: async () =>
-      (
-        await tryRun(
-          'powershell.exe',
-          '-NoProfile',
-          '-Command',
-          `Get-ChildItem '${state}\\logs' | ForEach-Object { $_.Name; Get-Content $_.FullName -Tail 30 }`,
-        )
-      ).text,
+    logs: async () => {
+      const log = join(paths.root, 'setup.log');
+      const services = await tryRun(
+        'powershell.exe',
+        '-NoProfile',
+        '-Command',
+        `Get-ChildItem '${state}\\logs' | ForEach-Object { $_.Name; Get-Content $_.FullName -Tail 30 }`,
+      );
+      return `${services.text}\nsetup.log: ${existsSync(log) ? readFileSync(log, 'utf8') : 'none'}`;
+    },
+    processes: () =>
+      powershell(
+        'Get-CimInstance Win32_Process | Sort-Object CreationDate | Select-Object -Last 40 | ForEach-Object { "$($_.ProcessId) of $($_.ParentProcessId) $($_.Name)" }',
+      ),
   };
 }
 

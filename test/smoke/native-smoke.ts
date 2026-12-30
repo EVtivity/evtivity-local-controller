@@ -62,8 +62,20 @@ function check(ok: boolean, what: string, detail: unknown = ''): void {
   if (!ok)
     throw new Error(`FAIL ${what} ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
 }
-function step(text: string): void {
-  console.log(`  ${text}`);
+let limit: NodeJS.Timeout | undefined;
+/** Starts a step: says what comes, and ends the test when it takes longer than its minutes. */
+function step(name: string, minutes = 5): void {
+  clearTimeout(limit);
+  console.log(`  ${name}`);
+  limit = setTimeout(() => void tooLong(name, minutes), minutes * 60_000);
+}
+async function tooLong(name: string, minutes: number): Promise<void> {
+  console.log(`FAIL the step "${name}" took longer than ${String(minutes)} minutes`);
+  // What it waits for may keep these from ending too.
+  setTimeout(() => process.exit(1), 60_000);
+  console.log((await host.processes().catch(String)).slice(-6000));
+  console.log((await host.logs().catch(String)).slice(-6000));
+  process.exit(1);
 }
 // The test's own libraries (packaging/linux/smoke.sh) are not the host's: what the package
 // needs, it must bring.
@@ -163,6 +175,7 @@ const base = `https://localhost:${String((page.address() as AddressInfo).port)}`
 
 // The host trusts the test CA like a company's own: the installer, setup and the updater use the
 // certificates of the system.
+step('the system trusts the CA of the test');
 await host.trust(pki.caCert);
 
 const install = (version: string): Promise<string> =>
@@ -601,8 +614,9 @@ async function installerSetsUp(): Promise<void> {
     const { code, text } = await installer(file, {});
     check(code === 2 && text.includes(path), `the installer refuses ${path}`, { code, text });
     check(!existsSync(paths.bootstrap), 'and sets nothing up there');
-  });
+  }, step);
   if (own) {
+    step('the installer names a refused setup code');
     // A code the CSMS does not know: the installer says why nothing is set up.
     const refused = await installer(file, { csms: { address: base, code: CODE } });
     check(refused.text.includes('unknown, used or expired'), 'a refused code is named', refused);
@@ -610,6 +624,7 @@ async function installerSetsUp(): Promise<void> {
     check(!existsSync(paths.bootstrap), 'nothing is set up with it');
     codes.add(INSTALLER_CODE);
   }
+  step('the installer does the setup, on another station port');
   const done = await installer(file, {
     // An address with slashes at the end too.
     ...(own ? { csms: { address: `${base}/`, code: INSTALLER_CODE } } : {}),
@@ -622,7 +637,6 @@ async function installerSetsUp(): Promise<void> {
   check(stationListen.port === port, 'the port of the installer counts', stationListen);
   check(csmsUrl === (own ? stub.url : undefined), 'the address of the installer counts', csmsUrl);
   await runs('9.0.1');
-  step('the installer did the setup, on another station port');
 }
 
 // Before the run: the lines below it are never reached.
@@ -665,6 +679,7 @@ try {
     : ['--dns-name', 'localhost', '--identity', OWN_ID];
   await installerSetsUp();
   codes.add(CODE);
+  step('install and set up');
   let text: string;
   if (linux) {
     const script = join(releases, 'pages', 'v9.0.1', 'install.sh');
@@ -699,8 +714,7 @@ try {
     const signed = await host.signature(join(releases, 'package-key.asc'), file);
     check(signed, 'the package manager knows the signature of the package');
   }
-  step('installed and set up');
-
+  step('who reads the files');
   // Nobody but root and the services reads the configuration and the state.
   for (const file of [
     paths.bootstrap,
@@ -732,6 +746,7 @@ try {
     'the service carries the product name',
   );
 
+  step('configure, and connect one station');
   await configure();
   await runs('9.0.1');
   await connect();
@@ -742,8 +757,8 @@ try {
   const authorized = await send('Authorize', { idToken: { idToken: '04A1', type: 'ISO14443' } });
   check(JSON.stringify(authorized).includes('Accepted'), 'a card is accepted', authorized);
   await status('Available');
-  step('configured, one station connected');
 
+  step('an upgrade changes no setting and delivers the unsent messages');
   // Two messages the CSMS has not got: a session while it is away.
   csmsDown = true;
   for (const c of stub.connections) c.socket.terminate();
@@ -787,8 +802,8 @@ try {
     delivered('TX-OFF'),
   );
   await runs('9.0.2');
-  step('upgraded: configuration unchanged, unsent messages delivered, the station is back');
 
+  step('the same version again changes nothing and restarts nothing');
   await waitUntil(
     async () => (await configuration()).store['offline_queue']?.length === 0,
     'the empty queue',
@@ -814,8 +829,8 @@ try {
     ownSettings(await configuration()),
     'after installing the same version',
   );
-  step('same version again: nothing changed, no restart');
 
+  step('an upgrade waits for a charging station');
   await status('Occupied');
   await transaction('TX-ON', 'Started', 0);
   running = await host.pid();
@@ -831,8 +846,8 @@ try {
   await runs('9.0.3');
   await wait(() => updaterState().last?.version === '9.0.3', 'the end of the second upgrade');
   await connect();
-  step('an upgrade waits for a charging station');
 
+  step('a broken version goes back, with its messages delivered and its store kept', 8);
   // 9.0.4 changes the store and says that it does not run, but takes messages from stations.
   const good = await configuration();
   await install('9.0.4');
@@ -884,9 +899,9 @@ try {
     'the empty queue after the way back',
   );
   unchanged(ownSettings(good), ownSettings(await configuration()), 'after a failed upgrade');
-  step('a broken version goes back: settings of before, its messages delivered, its store kept');
 
   if (linux) {
+    step('the installer tries a version again that went back');
     // The package is installed already: the package manager does nothing, the installer does.
     const script = join(releases, 'pages', 'v9.0.4', 'install.sh');
     await sh('sh', script, '--from', base, '--version', '9.0.4');
@@ -897,24 +912,24 @@ try {
     await wait(() => updaterState().switch === null, 'the end of the second rollback');
     check(storesSetAside().length === 2, 'the first store set aside stays', storesSetAside());
     await connect();
-    step('the installer tries a version again that went back');
   }
 
+  step('an update through the controller, and a changed download', 8);
   check((await update('9.0.6')) === 'InvalidSignature', 'a changed download is refused');
   check((await update('9.0.5')) === 'Installed', 'the update is installed');
   await runs('9.0.5');
   await connect();
   unchanged(ownSettings(good), ownSettings(await configuration()), 'after an update from the CSMS');
-  step('updated through the controller; a changed download was refused');
 
+  step('an older version that cannot read the store goes back');
   const started = Date.now();
   check((await update('8.9.9')) === 'InstallVerificationFailed', 'an older version is taken back');
   await runs('9.0.5');
   const seconds = Math.round((Date.now() - started) / 1000);
   check(seconds < 90, 'without waiting for the ten minutes', seconds);
   unchanged(ownSettings(good), ownSettings(await configuration()), 'after an older version');
-  step(`an older version that cannot read the store went back after ${String(seconds)} s`);
 
+  step('a crash and a Reset start it again');
   running = await host.pid();
   await host.crash();
   await waitUntil(() => replaced(running), 'a new process after a crash');
@@ -925,9 +940,8 @@ try {
     await waitUntil(() => replaced(running), 'a new process after a Reset');
     await runs('9.0.5');
   }
-  step('a crash and a Reset start it again');
 
-  // ---- A lost password of the admin page.
+  step('a lost password of the admin page');
   const asked = await host.lc('reset-password');
   check(asked.text.includes('--yes'), 'nothing is reset without an answer', asked.text);
   const reset = await host.lc('reset-password', '--yes');
@@ -941,8 +955,8 @@ try {
     await signIn();
   }
   await connect();
-  step('a lost password was reset with the command');
 
+  step('remove and install again keeps everything');
   const kept = ownSettings(await configuration());
   await host.remove();
   check(!existsSync(paths.packageDir), 'the package files are gone');
@@ -951,9 +965,9 @@ try {
   await runs('9.0.5');
   await connect();
   unchanged(kept, ownSettings(await configuration()), 'after removing and installing again');
-  step('removed and installed again: everything kept');
 
   if (host.purge !== null) {
+    step('purge leaves nothing');
     await host.purge();
     for (const path of [host.program, paths.config, paths.data, paths.updater, paths.spool]) {
       check(!existsSync(path), `${path} is purged`);
@@ -962,12 +976,13 @@ try {
       const accounts = readFileSync('/etc/passwd', 'utf8');
       check(!accounts.includes('evtivity'), 'the accounts are purged');
     }
-    step('purged: nothing left');
   }
   console.log(`PASS ${os}, ${process.arch}, ${mode.name} mode: ${String(checks)} checks`);
   process.exit(0);
 } catch (err) {
-  console.log(String(err).slice(0, 6000));
+  const said = String(err);
+  // The output of an installer names the reason at its end.
+  console.log(said.length < 6000 ? said : `${said.slice(0, 500)}\n...\n${said.slice(-5500)}`);
   console.log((await host.logs()).slice(-6000));
   process.exit(1);
 }
