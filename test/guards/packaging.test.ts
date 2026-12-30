@@ -241,3 +241,45 @@ describe('the NSIS that makes the Windows installers', () => {
     }
   });
 });
+
+describe('what the installers say about themselves', () => {
+  const file = (path: string): string => readFileSync(join(ROOT, path), 'utf8');
+  const plain = (text: string): string => text.replace(/\s+/g, ' ');
+  const installSh = file('packaging/linux/install.sh');
+  const nsi = file('packaging/windows/installer.nsi');
+  const page = plain(file('packaging/macos/resources/welcome.html'));
+  const cli = file('src/native/cli.ts');
+
+  it('the same words about data in the three installers', () => {
+    const text = plain(part(installSh, 'The controller collects', '\n\nEOF'));
+    expect(text).toContain('IP address.');
+    for (const place of [plain(nsi), page]) expect(place).toContain(text);
+  });
+
+  it('the years, the name and the license of LICENSE', () => {
+    const license = file('LICENSE');
+    const years = /^The Licensed Work is \(c\) (.+)$/m.exec(license)?.[1] ?? 'missing';
+    const line = `${years} ${/^# (.+)$/m.exec(license)?.[1] ?? 'missing'}`;
+    expect(installSh).toContain(`(c) ${line}\n`);
+    expect(cli).toContain(`'(c) ${line}'`);
+    expect(page).toContain(`&copy; ${line}`);
+    expect(nsi).toContain(`"\${U+00A9} ${line}"`);
+    expect(nsi).toContain(`"(c) ${line}"`);
+  });
+
+  it('no more on the Windows page than it shows', () => {
+    // 16 lines, measured in the font of the page with a tenth to spare; the rest would be cut.
+    const text = /MUI_WELCOMEPAGE_TEXT "(.+)"/.exec(nsi)?.[1] ?? '';
+    expect(text.replaceAll('$\\r$\\n', '').length).toBeLessThanOrEqual(560);
+    expect(text.split('$\\r$\\n$\\r$\\n')).toHaveLength(3);
+  });
+
+  it.each([
+    ['evtivity-lc_1.2.3-rc.4_amd64.deb', '1.2.3-rc.4'],
+    ['evtivity-lc-1.2.3-1.x86_64.rpm', '1.2.3'],
+    ['evtivity-lc-1.2.3-rc.4-1.aarch64.rpm', '1.2.3-rc.4'],
+  ])('the version of %s is %s', (name, version) => {
+    const run = sh(`${part(installSh, 'about() {', 'fetch() {')}\nabout ${name}`);
+    expect(run.out.split('\n')[0]).toBe(`EVtivity Local Controller ${version}`);
+  });
+});

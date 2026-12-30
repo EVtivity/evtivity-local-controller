@@ -19,6 +19,22 @@ fail() {
   exit 1
 }
 
+# What the Windows and the macOS installer show on their first page.
+about() {
+  number=${1#evtivity-lc?}
+  case "$1" in *.deb) number=${number%_*} ;; *) number=${number%-1.*} ;; esac
+  cat << EOF
+EVtivity Local Controller $number
+(c) 2026-2027 EVtivity. Business Source License 1.1
+Full text once installed: /usr/share/doc/evtivity-lc/copyright
+
+The controller collects no usage data for EVtivity. It sends data only to your charging stations
+and to the CSMS that you choose. Updates come from GitHub or your mirror, and station firmware from
+the address your CSMS names. These servers see your IP address.
+
+EOF
+}
+
 fetch() {
   curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$2" "$1" ||
     fail "Download failed: $1"
@@ -76,7 +92,6 @@ main() {
   trap 'rm -rf "$work"' EXIT
   # apt reads the package as its own user.
   chmod 755 "$work"
-  echo 'EVtivity Local Controller'
   fetch "$base/SHA256SUMS" "$work/SHA256SUMS"
   fetch "$base/SHA256SUMS.asc" "$work/SHA256SUMS.asc"
   printf '%s' "$RELEASE_KEYRING" | base64 -d > "$work/release.gpg"
@@ -94,6 +109,7 @@ main() {
       *) fail "The release holds $file, not version $version. Nothing was installed." ;;
     esac
   fi
+  about "$file"
   echo "Downloading $file"
   fetch "$base/$file" "$work/$file"
   (cd "$work" && grep "  $file\$" SHA256SUMS | sha256sum -c --quiet) ||

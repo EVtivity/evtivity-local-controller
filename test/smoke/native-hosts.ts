@@ -4,7 +4,7 @@
 // What the package smoke test (native-smoke.ts) does differently per operating system: the package
 // manager, the service manager and another user's view of the files.
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -33,6 +33,34 @@ export function tryRun(
     });
     // Nobody answers a question.
     child.stdin?.on('error', () => undefined).end();
+  });
+}
+/**
+ * The same at a real terminal, where a person types the answer once the question comes: `script`
+ * makes one on Linux and macOS.
+ */
+function atTerminal(answer: string, command: string, ...args: string[]): ReturnType<typeof tryRun> {
+  const line = [command, ...args].join(' ');
+  const script =
+    process.platform === 'darwin'
+      ? `cat | script -q /dev/null ${line}`
+      : `cat | script -qec '${line}' /dev/null`;
+  return new Promise((resolve) => {
+    const child = spawn('/bin/sh', ['-c', script]);
+    let text = '';
+    let typed = false;
+    child.stdin.on('error', () => undefined);
+    const read = (chunk: string): void => {
+      text += chunk;
+      if (typed || !text.includes('[y/N]')) return;
+      typed = true;
+      child.stdin.end(`${answer}\n`);
+    };
+    child.stdout.setEncoding('utf8').on('data', read);
+    child.stderr.setEncoding('utf8').on('data', read);
+    child.once('close', (code) => {
+      resolve({ code, text });
+    });
   });
 }
 export async function sh(command: string, ...args: string[]): Promise<string> {
@@ -80,6 +108,11 @@ export interface Host {
   purge: (() => Promise<unknown>) | null;
   /** The command line of the controller. */
   lc(...args: string[]): ReturnType<typeof tryRun>;
+  /**
+   * The same at a terminal, with this answer to its question; null on Windows, where Node.js cannot
+   * open one without another library (the question itself: src/native/go-on.test.ts).
+   */
+  typed: ((answer: string, ...args: string[]) => ReturnType<typeof tryRun>) | null;
   /** The process id of the controller service, `0` while it does not run. */
   pid(): Promise<string>;
   restart(): Promise<unknown>;
@@ -120,6 +153,7 @@ function linux(): Host {
         : sh('dnf', 'remove', '-y', '--noautoremove', 'evtivity-lc'),
     purge: apt ? () => sh('apt-get', 'purge', '-y', 'evtivity-lc') : null,
     lc: (...args) => tryRun('evtivity-lc', ...args),
+    typed: (answer, ...args) => atTerminal(answer, 'evtivity-lc', ...args),
     pid: () => show('MainPID'),
     restart: () => sh('systemctl', 'restart', 'evtivity-lc'),
     updater: (action) => sh('systemctl', action, 'evtivity-lc-updater'),
@@ -195,6 +229,7 @@ function macos(): Host {
     remove: () => sh(lc, 'uninstall'),
     purge: () => sh(lc, 'uninstall', '--purge'),
     lc: (...args) => tryRun(lc, ...args),
+    typed: (answer, ...args) => atTerminal(answer, lc, ...args),
     pid: async () =>
       /^\s*pid = (\d+)$/m.exec((await tryRun('/bin/launchctl', 'print', label)).text)?.[1] ?? '0',
     restart: () => sh('/bin/launchctl', 'kickstart', '-k', label),
@@ -322,6 +357,7 @@ function windows(): Host {
         join(paths.packageDir, 'app', 'dist', 'native', 'cli.js'),
         ...args,
       ),
+    typed: null,
     pid: async () =>
       /PID\s*:\s*(\d+)/.exec((await tryRun(sc, 'queryex', 'EvtivityLc')).text)?.[1] ?? '0',
     restart: async () => {

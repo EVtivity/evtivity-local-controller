@@ -53,7 +53,8 @@ VIAddVersionKey LegalCopyright "(c) 2026-2027 EVtivity. Business Source License 
 !define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "${PRODUCT} ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "The Local Controller runs on this computer between the charging stations of a site and their CSMS. It relays OCPP, and keeps charging going while the CSMS cannot be reached.$\r$\n$\r$\nA controller that is set up keeps its settings, stations and data. It switches to this version when no station charges."
+!define MUI_WELCOMEPAGE_TEXT "The Local Controller runs on this computer between the charging stations of a site and their CSMS. It relays OCPP, and keeps charging going while the CSMS cannot be reached.$\r$\n$\r$\nA controller that is set up keeps its settings, stations and data. It switches to this version when no station charges.$\r$\n$\r$\nThe controller collects no usage data for EVtivity. It sends data only to your charging stations and to the CSMS that you choose. Updates come from GitHub or your mirror, and station firmware from the address your CSMS names. These servers see your IP address."
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowCopyright
 !define MUI_FINISHPAGE_TITLE "The Local Controller is installed"
 !define MUI_FINISHPAGE_TEXT "$Finish"
 !define MUI_FINISHPAGE_RUN
@@ -78,6 +79,13 @@ Var Updater
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+; At the foot of the first page: the text above it has room for 16 lines.
+Function ShowCopyright
+  ${NSD_CreateLabel} 120u 176u 195u 16u "${U+00A9} 2026-2027 EVtivity. Business Source License 1.1"
+  Pop $0
+  SetCtlColors $0 "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+FunctionEnd
 
 ; Runs a command without a window, its output in the log; $Result holds the exit code.
 !macro Run COMMAND

@@ -3,7 +3,8 @@ ARG BASE
 FROM ${BASE}
 RUN if command -v apt-get > /dev/null; then \
     apt-get update -qq && apt-get install -y -qq --no-install-recommends systemd systemd-sysv ca-certificates curl; \
-  else dnf install -y -q systemd ca-certificates util-linux; command -v curl > /dev/null || dnf install -y -q curl; fi
+  else dnf install -y -q systemd ca-certificates util-linux; command -v curl > /dev/null || dnf install -y -q curl; \
+    command -v script > /dev/null || dnf install -y -q util-linux-script; fi
 STOPSIGNAL SIGRTMIN+3
 # systemd hands credentials to a service through a shared mount, as every real host has; Docker makes
 # the mounts of a container private.

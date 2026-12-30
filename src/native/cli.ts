@@ -9,6 +9,7 @@ import { platformId } from '../firmware/native-location.js';
 import { HEALTH_HOST } from '../lib/health.js';
 import { createLogger } from '../lib/logger.js';
 import { setAsideStores, setAsideText } from '../offline-queue/set-aside.js';
+import { goOn } from './go-on.js';
 import { readHostSettings } from './host-settings.js';
 import { launch, payloadVersion } from './launcher.js';
 import { takeLock } from './lock.js';
@@ -29,6 +30,8 @@ import { secureWindowsFolders } from './windows-acl.js';
 
 const PRODUCT = 'EVtivity Local Controller';
 
+const COPYRIGHT = '(c) 2026-2027 EVtivity. Business Source License 1.1';
+
 const HELP = `${PRODUCT}
 
 Usage:
@@ -37,7 +40,9 @@ Usage:
                                     set it up for an EVtivity CSMS (EVtivity mode)
   evtivity-lc status                show the version, the services and the last update
   evtivity-lc reset-password        remove a lost password of the admin page and show a new code
+  evtivity-lc uninstall [--purge]   macOS: remove the controller; --purge its settings and data too
   evtivity-lc version               show the version of the package
+  evtivity-lc help                  show this text
 
 Options of setup:
   --dns-name <name>     the name stations and browsers reach this host under
@@ -211,14 +216,7 @@ async function runResetPassword(args: string[]): Promise<number> {
       console.log(line);
     },
     terminal: process.stdout.isTTY,
-    confirm: async () => {
-      if (values.yes === true) return true;
-      if (!process.stdin.isTTY) throw new SetupError('Say --yes to go on without a question.');
-      const terminal = createInterface({ input: process.stdin, output: process.stdout });
-      const answer = await terminal.question('Go on? [y/N] ');
-      terminal.close();
-      return /^y(es)?$/i.test(answer.trim());
-    },
+    confirm: () => goOn(values.yes === true, process.stdin, process.stdout),
     pause: () => sleep(1_000),
     running: async () =>
       (await healthy((await readHostSettings(paths)).healthPort))?.running === true,
@@ -310,6 +308,7 @@ async function main(args: string[]): Promise<number> {
   if (command === 'reset-password') return runResetPassword(args.slice(1));
   if (command === 'version' || command === '--version') {
     console.log(await payloadVersion(paths.packageDir));
+    console.log(COPYRIGHT);
     return 0;
   }
   // Below: called by the services and the package scripts.

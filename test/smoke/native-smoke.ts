@@ -23,8 +23,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:https';
-import type { AddressInfo } from 'node:net';
-import { release as osRelease, tmpdir, type as osType } from 'node:os';
+import { createServer as createTcpServer, type AddressInfo } from 'node:net';
+import { networkInterfaces, release as osRelease, tmpdir, type as osType } from 'node:os';
 import { join } from 'node:path';
 import { connect as tlsConnect } from 'node:tls';
 import { isDeepStrictEqual } from 'node:util';
@@ -54,6 +54,7 @@ const STATION_PASSWORD = 'station-password-1';
 const ADMIN_PASSWORD = 'correct horse battery staple 1';
 const CODE = 'ABCDE-FGHJK-MNPQR-STVWX-YZ2345';
 const INSTALLER_CODE = 'BCDEF-GHJKM-NPQRS-TVWXY-Z23456';
+const COMMAND_CODES = ['CDEFG-HJKMN-PQRST-VWXYZ-234567', 'DEFGH-JKMNP-QRSTV-WXYZ2-345678'] as const;
 const OWN_PASSWORD = 'made-at-redemption-1';
 
 let checks = 0;
@@ -201,6 +202,8 @@ const storesSetAside = (): string[] =>
   readdirSync(paths.data).filter((name) => name.startsWith('store-set-aside-'));
 /** Waits for a version; in EVtivity mode it is healthy only while the CSMS is there. */
 async function runs(version: string, healthy = true, ms = 90_000): Promise<void> {
+  // Not the answer of a process that has ended since.
+  health = null;
   const timer = setInterval(() => void look(), 200);
   try {
     await wait(
@@ -237,9 +240,11 @@ const RENEWED = new Set([
 ]);
 const TABLES = ['credentials', 'auth_cache', 'local_list', 'offline_queue', 'latest_status'];
 
-async function configuration(): Promise<Configuration> {
+/** Every file below a folder with its owner, mode and content; none while the folder is missing. */
+function filesIn(folder: string): Record<string, string> {
   const files: Record<string, string> = {};
-  for (const entry of readdirSync(paths.config, { recursive: true, withFileTypes: true })) {
+  if (!existsSync(folder)) return files;
+  for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
     const file = join(entry.parentPath, entry.name);
     const s = statSync(file);
     const hash = entry.isFile()
@@ -247,6 +252,10 @@ async function configuration(): Promise<Configuration> {
       : 'folder';
     files[file] = `${String(s.uid)}:${String(s.gid)} ${(s.mode & 0o7777).toString(8)} ${hash}`;
   }
+  return files;
+}
+async function configuration(): Promise<Configuration> {
+  const files = filesIn(paths.config);
   const bootstrap = await loadBootstrap(paths.bootstrap);
   if (bootstrap.keys.provider === 'file') bootstrap.keys.passphraseFile = paths.passphraseFile;
   const { storeKey } = await loadKeys(bootstrap);
@@ -303,6 +312,8 @@ function unchanged(before: Configuration, after: Configuration, when: string): v
 
 // ---- The station.
 
+/** The port the controller has for the stations now. */
+let stationPort = 8443;
 let station: Extract<TestStationResult, { ok: true }> | undefined;
 /** What the station trusts: the certificate the controller serves, as installed at the start. */
 const stationCa = (): string =>
@@ -311,7 +322,7 @@ const stationCa = (): string =>
 function served(address: string): Promise<string> {
   return new Promise((resolve) => {
     const socket = tlsConnect(
-      { host: address, port: 8443, servername: 'localhost', rejectUnauthorized: false },
+      { host: address, port: stationPort, servername: 'localhost', rejectUnauthorized: false },
       () => {
         const { subject, issuer, fingerprint256 } = socket.getPeerCertificate();
         resolve(
@@ -330,7 +341,7 @@ async function connect(): Promise<void> {
   const end = Date.now() + 60_000;
   for (;;) {
     const s = await connectStation({
-      port: 8443,
+      port: stationPort,
       id: 'CS01',
       ca: stationCa(),
       password: STATION_PASSWORD,
@@ -345,7 +356,7 @@ async function connect(): Promise<void> {
     if (Date.now() > end) {
       console.log(await served('127.0.0.1'));
       console.log(await served('::1'));
-      console.log(await host.listeners(8443));
+      console.log(await host.listeners(stationPort));
       throw new Error(`the station does not connect: ${JSON.stringify(s)}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -604,8 +615,155 @@ async function update(
   return last();
 }
 
+// ---- The command line.
+
+/** Another program has the port meanwhile. */
+async function occupied<T>(port: number, run: () => Promise<T>): Promise<T> {
+  const other = createTcpServer();
+  await new Promise<void>((resolve, reject) => {
+    other.once('error', reject);
+    other.listen(port, '0.0.0.0', resolve);
+  });
+  try {
+    return await run();
+  } finally {
+    await new Promise((resolve) => other.close(resolve));
+  }
+}
+/** Before the first setup: a port another program has is named, and nothing is written. */
+async function takenPorts(setupArgs: string[]): Promise<void> {
+  step('setup names a taken port and writes nothing');
+  if (own) codes.add(CODE);
+  const before = [filesIn(paths.config), filesIn(paths.data)];
+  for (const [port, options] of [
+    [9443, []],
+    [COMMAND_PORT, ['--station-port', String(COMMAND_PORT)]],
+  ] as const) {
+    const { code, text } = await occupied(port, () => host.lc('setup', ...options, ...setupArgs));
+    check(code !== 0 && text.includes(`uses port ${String(port)}`), `port ${String(port)}`, text);
+    const after = [filesIn(paths.config), filesIn(paths.data)];
+    check(isDeepStrictEqual(before, after), `nothing is written with port ${String(port)} taken`);
+  }
+  check(!existsSync(paths.bootstrap), 'the controller is not set up');
+  check(!own || codes.has(CODE), 'the setup code is not used up');
+}
+
+/** Called by the services and the package scripts, not by a person. */
+const INTERNAL_COMMANDS = ['run', 'updater'];
+const INTERNAL_OPTIONS = ['log'];
+async function commandLine(version: string): Promise<void> {
+  step('version, help and wrong commands');
+  const said = await host.lc('version');
+  check(said.code === 0 && said.text.split(/\r?\n/)[0] === version, 'the version', said);
+
+  // What the installed program reads, against what its help says.
+  const help = await host.lc('help');
+  check(help.code === 0, 'the help', help);
+  const program = readFileSync(join(paths.packageDir, 'app', 'dist', 'native', 'cli.js'), 'utf8');
+  const all = (text: string, pattern: RegExp): string[] =>
+    [...new Set([...text.matchAll(pattern)].map((m) => m[1] ?? ''))].sort();
+  const parsed = all(program, /'?([a-z-]+)'?: \{ type: '(?:string|boolean)' \}/g).filter(
+    (name) => !INTERNAL_OPTIONS.includes(name),
+  );
+  // The one option of uninstall, which is a script of its own (packaging/macos/uninstall.sh).
+  const named = all(help.text, /--([a-z][a-z-]*)/g).filter((name) => name !== 'purge');
+  check(parsed.length > 5, 'the options are found in the program', parsed);
+  check(isDeepStrictEqual(parsed, named), 'the help names every option', { parsed, named });
+  const commands = all(program, /command === '([a-z][a-z-]*)'/g).filter(
+    (name) => !INTERNAL_COMMANDS.includes(name),
+  );
+  const explained = all(help.text, /^ {2}evtivity-lc ([a-z-]+)/gm);
+  check(commands.length > 4, 'the commands are found in the program', commands);
+  check(isDeepStrictEqual(commands, explained), 'the help names every command', {
+    commands,
+    explained,
+  });
+
+  const [files, pid] = [filesIn(paths.config), await host.pid()];
+  for (const [args, names] of [
+    [['nonsense'], ['Usage:']],
+    [['setup', '--nonsense'], ['--nonsense']],
+    [['setup', 'nonsense'], ['nonsense']],
+    [['reset-password', '--nonsense'], ['--nonsense']],
+    [['setup', '--station-port', '70000'], ['70000']],
+    [
+      ['setup', '--universal', '--csms', base, '--code', CODE],
+      ['--csms', '--universal'],
+    ],
+    // In Universal mode nobody has used this controller yet, so setup may replace it.
+    ...(own ? [[['setup', '--universal'], ['--reconfigure']] as const] : []),
+  ] as const) {
+    const { code, text } = await host.lc(...args);
+    const right = code !== 0 && names.every((name) => text.includes(name));
+    check(right, `an error for: ${args.join(' ')}`, { code, text });
+  }
+  check(isDeepStrictEqual(files, filesIn(paths.config)), 'wrong commands change no file');
+  check((await host.pid()) === pid, 'wrong commands restart nothing');
+}
+
+const COMMAND_PORT = 8555;
+/** Whether a program answers with TLS there. */
+function answers(address: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = tlsConnect({ host: address, port, rejectUnauthorized: false }, () => {
+      resolve(true);
+      socket.destroy();
+    });
+    socket.setTimeout(5_000, () => socket.destroy(new Error('no answer')));
+    socket.once('error', () => {
+      resolve(false);
+    });
+  });
+}
+/** What setup wrote. */
+const written = () =>
+  JSON.parse(readFileSync(paths.bootstrap, 'utf8')) as {
+    setup: { mode: string };
+    stationListen: { port: number; publicUrl: string };
+    admin: { host: string };
+  };
+async function setupOptions(): Promise<void> {
+  step('setup with its options: another station port, the admin page on this host only');
+  const other = Object.values(networkInterfaces())
+    .flat()
+    .find((a) => a?.family === 'IPv4' && !a.internal)?.address;
+  if (other === undefined) throw new Error('this host has no other address');
+  // The page of an EVtivity controller never answers there.
+  check((await answers(other, 9443)) === !own, `the admin page at ${other} before`);
+  codes.add(COMMAND_CODES[0]);
+  const done = await host.lc(
+    'setup',
+    '--reconfigure',
+    ...['--releases-from', base, '--station-port', String(COMMAND_PORT), '--admin-local-only'],
+    ...(own
+      ? ['--csms', base, '--code', COMMAND_CODES[0]]
+      : ['--universal', '--dns-name', 'localhost', '--identity', OWN_ID]),
+  );
+  check(done.code === 0, 'setup with its options ends well', done.text);
+  check(done.text.includes('EVtivity Local Controller runs.'), 'the controller runs', done.text);
+  check(
+    !done.text.includes(COMMAND_CODES[0]) && !done.text.includes(OWN_PASSWORD),
+    'setup prints no secret',
+  );
+  const { setup, stationListen, admin: page } = written();
+  check(setup.mode === mode?.name, 'the mode', setup);
+  check(
+    stationListen.port === COMMAND_PORT &&
+      stationListen.publicUrl === `wss://localhost:${String(COMMAND_PORT)}/ocpp`,
+    'the station port in the bootstrap file',
+    stationListen,
+  );
+  check(page.host === '127.0.0.1', 'the admin page in the bootstrap file', page);
+  await runs('9.0.1');
+  check(await answers('127.0.0.1', 9443), 'the admin page answers on this host');
+  check(!(await answers(other, 9443)), `the admin page does not answer at ${other}`);
+  check(await answers(other, COMMAND_PORT), 'stations reach the new port');
+  check(!(await answers('127.0.0.1', stationPort)), 'the old port is free');
+  stationPort = COMMAND_PORT;
+}
+
 /** Windows and macOS: the installer does the setup itself, with the answers of a person. */
-async function installerSetsUp(): Promise<void> {
+async function installerSetsUp(setupArgs: string[]): Promise<void> {
   if (host.installAndSetUp === null) return;
   const file = join(releases, 'pages', 'v9.0.1', host.file('9.0.1'));
   const port = 8444;
@@ -623,7 +781,14 @@ async function installerSetsUp(): Promise<void> {
     check(process.platform !== 'win32' || refused.code === 3, 'and ends with 3', refused.code);
     check(!existsSync(paths.bootstrap), 'nothing is set up with it');
     codes.add(INSTALLER_CODE);
+  } else {
+    step('the installer names a taken port');
+    const refused = await occupied(9443, () => installer(file, {}));
+    check(refused.text.includes('uses port 9443'), 'the taken port is named', refused);
+    check(process.platform !== 'win32' || refused.code === 3, 'and ends with 3', refused.code);
+    check(!existsSync(paths.bootstrap), 'nothing is set up without the port');
   }
+  await takenPorts(setupArgs);
   step('the installer does the setup, on another station port');
   const done = await installer(file, {
     // An address with slashes at the end too.
@@ -677,7 +842,7 @@ try {
   const setupArgs = own
     ? ['--csms', base, '--code', CODE]
     : ['--dns-name', 'localhost', '--identity', OWN_ID];
-  await installerSetsUp();
+  await installerSetsUp(setupArgs);
   codes.add(CODE);
   step('install and set up');
   let text: string;
@@ -695,7 +860,16 @@ try {
       'another key installs nothing',
       refused.text,
     );
+    const taken = await occupied(9443, () => tryRun('sh', script, ...from, ...setupArgs));
+    check(taken.code !== 0 && taken.text.includes('uses port 9443'), 'a taken port', taken.text);
+    await takenPorts(setupArgs);
+    step('install and set up again');
     text = await sh('sh', script, ...from, ...setupArgs);
+    check(
+      text.startsWith('EVtivity Local Controller 9.0.1\n(c) ') && text.includes('usage data'),
+      'the installer says what it installs',
+      text,
+    );
   } else {
     // Once more with the release page of the test, which no installer takes, and the usual port.
     const done = await host.lc('setup', '--releases-from', base, '--reconfigure', ...setupArgs);
@@ -746,6 +920,9 @@ try {
     'the service carries the product name',
   );
 
+  await commandLine('9.0.1');
+  await setupOptions();
+
   step('configure, and connect one station');
   await configure();
   await runs('9.0.1');
@@ -756,6 +933,18 @@ try {
   });
   const authorized = await send('Authorize', { idToken: { idToken: '04A1', type: 'ISO14443' } });
   check(JSON.stringify(authorized).includes('Accepted'), 'a card is accepted', authorized);
+  if (own) {
+    step('without its option the station port is the one of the CSMS again');
+    codes.add(COMMAND_CODES[1]);
+    const again = ['--reconfigure', '--csms', base, '--code', COMMAND_CODES[1]];
+    const done = await host.lc('setup', '--releases-from', base, ...again);
+    check(done.code === 0, 'setup ends well once more', done.text);
+    stationPort = 8443;
+    check(written().stationListen.port === stationPort, 'the port of the CSMS counts');
+    await runs('9.0.1');
+    // Its members stay: the station signs in without a new configuration.
+    await connect();
+  }
   await status('Available');
 
   step('an upgrade changes no setting and delivers the unsent messages');
@@ -944,6 +1133,26 @@ try {
   step('a lost password of the admin page');
   const asked = await host.lc('reset-password');
   check(asked.text.includes('--yes'), 'nothing is reset without an answer', asked.text);
+  if (host.typed !== null) {
+    const [files, pid] = [filesIn(paths.config), await host.pid()];
+    const no = await host.typed('no', 'reset-password');
+    check(no.code === 0 && no.text.includes('Nothing was changed.'), 'no changes nothing', no);
+    check(isDeepStrictEqual(files, filesIn(paths.config)), 'no changes no file');
+    check((await host.pid()) === pid, 'no restarts nothing');
+    if (!own) {
+      admin = new AdminClient(9443, pki.caCert);
+      await signIn();
+    }
+    const yes = await host.typed('yes', 'reset-password');
+    const shown = readFileSync(join(paths.data, 'admin-first-run-code'), 'utf8').trim();
+    check(yes.code === 0 && yes.text.includes('The password is removed'), 'yes resets it', yes);
+    check(yes.text.split(`#code=${shown}`).length === 2, 'the terminal shows the code', yes.text);
+    if (!own) {
+      const old = { user: 'admin', password: ADMIN_PASSWORD };
+      const reply = await new AdminClient(9443, pki.caCert).send('POST', '/sign-in', old);
+      check(reply.status !== 303, 'the old password is gone', reply.status);
+    }
+  }
   const reset = await host.lc('reset-password', '--yes');
   const newCode = readFileSync(join(paths.data, 'admin-first-run-code'), 'utf8').trim();
   check(reset.text.includes('The password is removed'), 'the password is reset', reset.text);
