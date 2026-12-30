@@ -6,6 +6,10 @@ name: Installers
 on:
   workflow_call:
   workflow_dispatch:
+  # GitHub starts a workflow by hand only when the default branch has it. Until then a push of the
+  # commit to test to this branch starts it; delete the branch afterwards.
+  push:
+    branches: [installers]
 
 permissions:
   contents: read
