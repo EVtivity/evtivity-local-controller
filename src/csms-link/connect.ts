@@ -2,8 +2,14 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { IncomingMessage } from 'node:http';
-import { isIP } from 'node:net';
-import { connect as connectTls, getCACertificates, setDefaultCACertificates } from 'node:tls';
+import type { X509Certificate } from 'node:crypto';
+import { isIP, type Socket } from 'node:net';
+import {
+  TLSSocket,
+  connect as connectTls,
+  getCACertificates,
+  setDefaultCACertificates,
+} from 'node:tls';
 import { WebSocket } from 'ws';
 
 /**
@@ -41,8 +47,17 @@ export const MAX_PAYLOAD_BYTES = 1024 * 1024;
 export type CsmsAuth =
   /** Profile 2: an `Authorization: Basic` header value, relayed byte for byte (LC.050). */
   | { kind: 'basic'; header: string }
-  /** Profile 3: the LC's own client certificate (LC.082). */
-  | { kind: 'certificate'; cert: string; key: string; passphrase?: string };
+  /**
+   * Profile 3: the LC's own client certificate (LC.082). `authorization`: the Basic header a member
+   * sent beside its certificate (EVtivity mode, safety rule S26).
+   */
+  | {
+      kind: 'certificate';
+      cert: string;
+      key: string;
+      passphrase?: string;
+      authorization?: string;
+    };
 
 export interface CsmsConnectOptions {
   /** The CSMS base URL from the bootstrap (`wss://` only). */
@@ -63,7 +78,14 @@ export interface CsmsConnectOptions {
 }
 
 export type CsmsConnectResult =
-  | { ok: true; socket: WebSocket; protocol: OcppSubprotocol; compressed: boolean }
+  | {
+      ok: true;
+      socket: WebSocket;
+      protocol: OcppSubprotocol;
+      compressed: boolean;
+      /** The root the server certificate leads to, SHA-256. */
+      serverRoot: string | null;
+    }
   /** The CSMS refused the credentials (HTTP 401 or 403). */
   | { ok: false; reason: 'unauthorized'; status: number }
   /** The CSMS answered the upgrade with another status, or picked no common subprotocol. */
@@ -158,7 +180,12 @@ export function connectCsms(options: CsmsConnectOptions): Promise<CsmsConnectRes
           ...(options.auth.kind === 'basic'
             ? { headers: { ...options.relayHeaders, Authorization: options.auth.header } }
             : {
-                headers: { ...options.relayHeaders },
+                headers: {
+                  ...options.relayHeaders,
+                  ...(options.auth.authorization === undefined
+                    ? {}
+                    : { Authorization: options.auth.authorization }),
+                },
                 cert: options.auth.cert,
                 key: options.auth.key,
                 ...(options.auth.passphrase === undefined
@@ -171,6 +198,10 @@ export function connectCsms(options: CsmsConnectOptions): Promise<CsmsConnectRes
       done({ ok: false, reason: 'unreachable', error: String(error) });
       return;
     }
+    let serverRoot: string | null = null;
+    socket.once('upgrade', (res: IncomingMessage) => {
+      serverRoot = rootOfPeer(res.socket);
+    });
     socket.once('unexpected-response', (_req, res: IncomingMessage) => {
       const status = res.statusCode ?? 0;
       res.resume();
@@ -210,9 +241,19 @@ export function connectCsms(options: CsmsConnectOptions): Promise<CsmsConnectRes
         socket,
         protocol,
         compressed: socket.extensions.includes('permessage-deflate'),
+        serverRoot,
       });
     });
   });
+}
+
+/** The end of the chain the handshake built. */
+function rootOfPeer(socket: Socket): string | null {
+  if (!(socket instanceof TLSSocket)) return null;
+  let at: X509Certificate | undefined = socket.getPeerX509Certificate();
+  // A chain is never this long; the bound ends a loop.
+  for (let i = 0; i < 10 && at?.issuerCertificate !== undefined; i++) at = at.issuerCertificate;
+  return at?.checkIssued(at) === true ? at.fingerprint256 : null;
 }
 
 /** A problem for the person who set the address: what is wrong and what to do, and Node's words. */

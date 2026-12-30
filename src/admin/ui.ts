@@ -98,6 +98,12 @@ export interface SetupFrame {
   end?: boolean;
 }
 
+/** The pages before the sign-in say which controller this is. */
+export interface OpenFrame {
+  signedOut: true;
+  identity: string;
+}
+
 /**
  * One admin page: server-rendered HTML, the same-origin stylesheet, script and logo only. Without
  * a frame (first run, sign-in, refusals) and in the guided setup it is centered under the logo.
@@ -105,12 +111,13 @@ export interface SetupFrame {
 export function page(
   title: string,
   body: Content,
-  frame: PageFrame | SetupFrame | null,
+  frame: PageFrame | SetupFrame | OpenFrame | null,
   lead?: string,
 ): Html {
-  const head = markup`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title} - EVtivity Local Controller</title><link rel="icon" type="image/svg+xml" href="${LOGO_PATH}"><link rel="stylesheet" href="${STYLESHEET_PATH}"><script src="${SCRIPT_PATH}" defer></script></head>`;
-  if (frame === null) {
-    return markup`${head}<body><main class="auth"><div class="auth-brand">${logo(64)}<span class="wordmark">EVtivity</span><span class="note">Local Controller</span></div><section class="card"><h1>${title}</h1>${body}</section></main></body></html>`;
+  const named = frame !== null && 'signedOut' in frame ? frame.identity : null;
+  const head = markup`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${named !== null && `${named} - `}${title} - EVtivity Local Controller</title><link rel="icon" type="image/svg+xml" href="${LOGO_PATH}"><link rel="stylesheet" href="${STYLESHEET_PATH}"><script src="${SCRIPT_PATH}" defer></script></head>`;
+  if (frame === null || 'signedOut' in frame) {
+    return markup`${head}<body><main class="auth"><div class="auth-brand">${logo(64)}<span class="wordmark">EVtivity</span><span class="note">Local Controller</span>${named !== null && markup`<span class="identity">${named}</span>`}</div><section class="card"><h1>${title}</h1>${body}</section></main></body></html>`;
   }
   if ('steps' in frame) {
     const steps = frame.steps.map(

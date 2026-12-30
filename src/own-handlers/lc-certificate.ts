@@ -179,7 +179,7 @@ export class LcCertificate {
    */
   async maybeRequest(
     type: LcKeyType = 'ec',
-  ): Promise<'requested' | 'not-needed' | 'waiting' | 'no-dns-name'> {
+  ): Promise<'requested' | 'refused' | 'not-needed' | 'waiting' | 'no-dns-name'> {
     if (this.#requesting.has(type)) return 'waiting';
     const now = this.#o.now();
     const current = this.installed(type);
@@ -200,12 +200,14 @@ export class LcCertificate {
    * installed certificate and an open request say; its key replaces the open request's key.
    * A request already being sent is not doubled ('waiting').
    */
-  forceRequest(type: LcKeyType = 'ec'): Promise<'requested' | 'waiting' | 'no-dns-name'> {
+  forceRequest(
+    type: LcKeyType = 'ec',
+  ): Promise<'requested' | 'refused' | 'waiting' | 'no-dns-name'> {
     if (this.#requesting.has(type)) return Promise.resolve('waiting');
     return this.#request(this.#o.now(), type);
   }
 
-  async #request(now: number, type: LcKeyType): Promise<'requested' | 'no-dns-name'> {
+  async #request(now: number, type: LcKeyType): Promise<'requested' | 'refused' | 'no-dns-name'> {
     const dnsName = dnsNameOf(this.#o.lcUrl());
     if (dnsName === null) {
       this.#o.logger.error(
@@ -233,6 +235,12 @@ export class LcCertificate {
         customData: { ...LC_CERTIFICATE_CUSTOM_DATA },
       });
       this.#o.logger.info({ status: reply['status'], dnsName, type }, 'LC certificate requested');
+      if (reply['status'] !== 'Accepted') {
+        // No request is open, so the next check asks again. The key stays: the answer to a request
+        // before this one may still come.
+        await this.#o.store.setInternal({ [KEYS[type].pendingAt]: '' });
+        return 'refused';
+      }
       return 'requested';
     } finally {
       this.#requesting.delete(type);

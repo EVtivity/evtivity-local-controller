@@ -34,12 +34,20 @@ export const STATION_ID = /^[A-Za-z0-9*\-_=:+|@.]{1,128}$/;
  */
 export const RELAYED_STATION_HEADERS = ['x-evtivity-simulator'] as const;
 
+/**
+ * The standard header an intermediary adds (RFC 9110 7.6.3), on every member's CSMS socket: the
+ * CSMS cannot tell a station behind a controller in Universal mode from a direct one otherwise, and
+ * would move it to its own address when it installs a client certificate, out of the power limits of
+ * this controller.
+ */
+export const VIA = '1.1 evtivity-local-controller';
+
 /** The longest relayed header value; a longer one is dropped, never cut. */
 export const RELAYED_HEADER_MAX_LENGTH = 64;
 
-/** The relayed headers a station sent: single values of visible ASCII within the length cap. */
+/** The relayed headers a station sent (single values of visible ASCII within the length cap), and `via`. */
 export function relayedHeaders(headers: IncomingMessage['headers']): Record<string, string> {
-  const relayed: Record<string, string> = {};
+  const relayed: Record<string, string> = { via: VIA };
   for (const name of RELAYED_STATION_HEADERS) {
     const value = headers[name];
     if (
@@ -53,13 +61,33 @@ export function relayedHeaders(headers: IncomingMessage['headers']): Record<stri
   return relayed;
 }
 
-/** What a station presented when it connected. The password stays in memory only (LC.053). */
+/**
+ * What a station signs in with: the proofs that go to the CSMS. Made once for each admission, after the
+ * attempt limits, and never changed. The relay, the end of the limiter check, the recheck after a
+ * change of the trust and the way offline read this and `Proven` alone (safety rule S26). The password
+ * stays in memory only (LC.053).
+ */
 export interface StationCredentials {
-  /** Profile 2: the Basic header as sent, and its parts. */
-  basic?: { header: string; username: string; password: string };
-  /** Profile 3: a client certificate verified against the station CA (LC.081). */
-  certificate?: { commonName: string; fingerprint256: string };
+  /** The Basic header as sent, and its parts. */
+  readonly basic?: {
+    readonly header: string;
+    readonly username: string;
+    readonly password: string;
+  };
+  /** A client certificate that counts (`memberCredential`, LC.081). */
+  readonly certificate?: { readonly commonName: string; readonly fingerprint256: string };
 }
+
+/**
+ * Which of them is proven, and by whom: the CSMS that accepted it, or the controller while the CSMS
+ * cannot be reached (a certificate that counts, a password the credentials cache holds). `either`: the
+ * CSMS accepted both together, so nobody knows whether the password is right. Null: none, a station
+ * admitted only because AcceptConnectionWithoutAuthentication is on (LC.061).
+ */
+export type Proven = {
+  readonly what: 'certificate' | 'password' | 'either';
+  readonly by: 'csms' | 'controller';
+} | null;
 
 export interface AdmitRequest {
   stationId: string;
@@ -75,12 +103,7 @@ export type AdmitDecision =
   | {
       accept: true;
       protocol: OcppSubprotocol;
-      /**
-       * The CSMS accepted the credentials, or they matched the credentials cache (LC.080, LC.081).
-       * False for a station admitted only because AcceptConnectionWithoutAuthentication is on
-       * (LC.061): its password is never trusted.
-       */
-      verified: boolean;
+      proven: Proven;
       onOpen: (socket: WebSocket) => void;
       /** The station left while the CSMS side was opening. */
       onAbandon: () => void;
@@ -112,11 +135,6 @@ export interface StationServerOptions {
      */
     pairs?: readonly ServerPair[];
   };
-  /**
-   * Ask every station for a client certificate even without a client CA yet (Universal mode: the
-   * admin page may add one later, profile 3 plan). Default: only with `clientCa`.
-   */
-  requestCert?: boolean;
   /**
    * The station client CA set, the member certificate rules and the member profiles (profile 3
    * plan, state model). Default: `tls.clientCa`, every member profile 2, no rules.
@@ -262,7 +280,11 @@ export class StationServer {
   /** Every open station socket and the credential it signed in with, for `recheck`. */
   readonly #open = new Map<
     WebSocket,
-    { stationId: string; presented: PresentedCertificate | undefined; basic: boolean }
+    {
+      readonly stationId: string;
+      readonly presented: PresentedCertificate | undefined;
+      readonly sent: StationCredentials;
+    }
   >();
   readonly #wss: WebSocketServer;
   readonly #chosen = new WeakMap<IncomingMessage, OcppSubprotocol>();
@@ -313,12 +335,16 @@ export class StationServer {
         csoName: '',
         denied: new Set(),
         profileOf: () => 2,
+        namesOf: (id) => new Set([id]),
+        blocked: new Set(),
+        csmsDecides: false,
+        csmsAuthorities: new Set(),
       }));
     this.#server = createServer({
       ...tlsOptionsOf(this.#pairs),
       ciphers: stationCiphers(DEFAULT_CIPHERS),
       ...(options.tls.clientCa === undefined ? {} : { ca: options.tls.clientCa }),
-      requestCert: options.requestCert ?? options.tls.clientCa !== undefined,
+      requestCert: options.tls.clientCa !== undefined,
       rejectUnauthorized: false,
       minVersion: 'TLSv1.2',
       secureOptions: NO_RESUMPTION,
@@ -357,9 +383,12 @@ export class StationServer {
   /**
    * Verifies new station certificates against another client CA set (profile 3 plan, section 3);
    * undefined keeps the last CA in the TLS context, and the admission decision then counts no
-   * certificate (no CA). Call `recheck` after it for the open connections.
+   * certificate (no CA). Stations are asked for a certificate only while there is a CA: one without
+   * any may drop a connection that asks. Call `recheck` after it for the open connections.
    */
   setClientCa(pem: string | undefined): void {
+    // `setSecureContext` leaves this one out; `tls.Server` reads it at each handshake.
+    Object.assign(this.#server, { requestCert: pem !== undefined });
     if (pem === undefined) return;
     this.#clientCa = pem;
     this.#applyContext();
@@ -402,22 +431,40 @@ export class StationServer {
    * Decides every open station socket again on the credential it signed in with (invariant P5):
    * a CA replaced or removed, a denied fingerprint, a CSO name or a profile change closes the
    * connections the new trust refuses (1008); the station then connects again and is checked
-   * like any new one. Returns the station ids closed.
+   * like any new one. A station `busy` names is left for a later recheck, so a car never loses its
+   * charger to it (safety rule S16), except one the CSMS blocked. `passwordOnly` gets a station whose certificate counts no more
+   * while its password may (S26). Returns the station ids closed.
    */
-  recheck(): string[] {
+  recheck(
+    busy: (stationId: string) => boolean = () => false,
+    passwordOnly: (stationId: string) => void = () => undefined,
+  ): string[] {
     const closed: string[] = [];
     const trust = this.#trustView();
     const nowMs = (this.#o.clock ?? systemClock).now();
-    for (const [ws, signedIn] of this.#open) {
-      const decision = memberCredential({ ...signedIn, trust, nowMs });
-      if (decision.ok) continue;
+    for (const [ws, { stationId, presented, sent }] of this.#open) {
+      const decision = memberCredential({
+        stationId,
+        presented,
+        basic: sent.basic !== undefined,
+        trust,
+        nowMs,
+        open: true,
+      });
+      if (decision.ok && (sent.certificate === undefined || decision.certificate !== undefined))
+        continue;
+      if (!trust.blocked.has(stationId) && busy(stationId)) continue;
+      if (decision.ok) {
+        passwordOnly(stationId);
+        continue;
+      }
       this.#o.logger.warn(
-        { stationId: signedIn.stationId, reason: decision.reason },
+        { stationId, reason: decision.reason },
         'station connection closed: its credential no longer counts',
       );
       this.#open.delete(ws);
       ws.close(1008, 'credential no longer valid');
-      closed.push(signedIn.stationId);
+      closed.push(stationId);
     }
     return closed;
   }
@@ -476,7 +523,6 @@ export class StationServer {
       refuse(socket, 400);
       return;
     }
-    const credentials: StationCredentials = {};
     const tls = socket;
     const peer = tls.getPeerCertificate(true);
     const leaf = Object.keys(peer).length > 0 ? tls.getPeerX509Certificate() : undefined;
@@ -514,26 +560,31 @@ export class StationServer {
       refuse(socket, 401);
       return;
     }
-    if (decision0.certificate !== undefined) credentials.certificate = decision0.certificate;
-    // Review M1: a member admitted on its certificate keeps no password for the rechecks, even
-    // when it also sent one (profile 2): the password was never checked.
-    const withPassword = decision0.certificate === undefined && decision0.basic && basic !== null;
-    if (decision0.basic && basic !== null) credentials.basic = basic;
-    // Only a password the CSMS checks counts against the limits (a certificate station is
-    // relayed with the LC certificate), and the check is reserved before the CSMS hears it, so
-    // parallel attempts cannot pass the budget together (H2, LCD-28).
-    const password =
-      credentials.certificate === undefined ? credentials.basic?.password : undefined;
+    if (decision0.ignored !== undefined) {
+      this.#o.logger.info(
+        { stationId, reason: decision0.ignored },
+        'station certificate left out: its password is relayed alone',
+      );
+    }
+    const { certificate } = decision0;
+    // Universal mode relays the certificate alone, EVtivity mode the password beside it too.
+    const relaysBasic =
+      decision0.basic && (certificate === undefined || this.#trustView().csmsDecides);
+    let relayed = relaysBasic && basic !== null ? basic : undefined;
     let trusted = false;
-    if (password !== undefined) {
+    if (relayed !== undefined) {
+      // Every password the CSMS hears counts against the limits, also one beside a certificate, or
+      // anybody with some certificate could guess passwords through this controller. The check is
+      // reserved before the CSMS hears it, so parallel attempts cannot pass the budget together (H2,
+      // LCD-28).
       let checkWait = this.#limiter.beginCheck(address, stationId);
-      if (checkWait !== null && (await this.#trust.matches(address, stationId, password))) {
+      if (checkWait !== null && (await this.#trust.matches(address, stationId, relayed.password))) {
         // The password the CSMS last accepted for this station (the persisted cache) passes the
         // limits other attempts spent, without spending any itself.
         trusted = true;
         checkWait = this.#limiter.beginCheck(address, stationId, true);
       }
-      if (checkWait !== null) {
+      if (checkWait !== null && certificate === undefined) {
         this.#o.logger.warn(
           { address, stationId },
           'station upgrade refused: too many refused passwords from this address',
@@ -541,13 +592,20 @@ export class StationServer {
         refuse(socket, 429, checkWait);
         return;
       }
+      // Its certificate needs no password: guesses of somebody else never keep it out.
+      if (checkWait !== null) relayed = undefined;
     }
+    // The one record of what is sent. Nothing below looks at what the station showed.
+    const sent: StationCredentials = Object.freeze({
+      ...(relayed === undefined ? {} : { basic: relayed }),
+      ...(certificate === undefined ? {} : { certificate }),
+    });
     let decision: AdmitDecision;
     try {
       decision = await this.#o.admit({
         stationId,
         protocols,
-        credentials,
+        credentials: sent,
         remoteAddress: address,
         relayHeaders: relayedHeaders(req.headers),
       });
@@ -555,7 +613,7 @@ export class StationServer {
       this.#o.logger.error({ err, stationId }, 'station admission failed');
       decision = { accept: false, status: 503, reason: 'admission failed' };
     }
-    if (password !== undefined) {
+    if (sent.basic !== undefined) {
       const refused = !decision.accept && decision.status === 401;
       this.#limiter.endCheck(
         address,
@@ -564,7 +622,8 @@ export class StationServer {
         !decision.accept && decision.replaced === true,
         !trusted,
       );
-      if (decision.accept && decision.verified) this.#trust.remember(stationId, password);
+      if (decision.accept && decision.proven?.what === 'password')
+        this.#trust.remember(stationId, sent.basic.password);
       else if (refused) this.#trust.forget(stationId);
     }
     if (!decision.accept) {
@@ -604,20 +663,22 @@ export class StationServer {
       const again = memberCredential({
         stationId,
         presented,
-        basic: withPassword,
+        basic: sent.basic !== undefined,
         trust: this.#trustView(),
         nowMs: (this.#o.clock ?? systemClock).now(),
       });
-      if (!again.ok) {
+      // Asked with its certificate, and only its password counts now: it signs in anew.
+      const changed = again.ok && sent.certificate !== undefined && again.certificate === undefined;
+      if (!again.ok || changed) {
         this.#o.logger.warn(
-          { stationId, reason: again.reason },
+          { stationId, reason: again.ok ? again.ignored : again.reason },
           'station connection closed: its credential stopped counting while it opened',
         );
         onAbandon();
         ws.close(1008, 'credential no longer valid');
         return;
       }
-      this.#open.set(ws, { stationId, presented, basic: withPassword });
+      this.#open.set(ws, Object.freeze({ stationId, presented, sent }));
       ws.once('close', () => this.#open.delete(ws));
       onOpen(ws);
     });

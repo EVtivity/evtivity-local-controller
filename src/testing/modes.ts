@@ -20,6 +20,7 @@ export interface ModeCsmsOptions {
     identity: string,
     authorization: string | undefined,
     certCn: string | undefined,
+    memberCertificate?: string,
   ) => number | null | undefined;
   /** Overrides an answer: undefined takes the mode's default answer, null leaves it unanswered. */
   answer?: (
@@ -74,8 +75,8 @@ export const EVTIVITY: TestMode = {
     new CsmsStub({
       pki: o.pki,
       ...(o.protocols === undefined ? {} : { protocols: o.protocols }),
-      authorize: (identity, authorization, certCn) => {
-        const decided = o.authorize?.(identity, authorization, certCn);
+      authorize: (identity, authorization, certCn, named) => {
+        const decided = o.authorize?.(identity, authorization, certCn, named);
         if (decided !== undefined) return decided;
         return identity === OWN_ID ? null : passwordOk(o, identity, authorization);
       },

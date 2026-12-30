@@ -12,7 +12,11 @@ import {
 } from './bridge/index.js';
 import { LocalAuthorizer } from './auth/index.js';
 import { CredentialsCache } from './credentials-cache/index.js';
+import { ownerConnected, takeOwnership, withoutSignIns } from './csms-link/csms-data.js';
+import { csmsOwner } from './lib/csms-owner.js';
+import { CsmsTrust, rootHash } from './csms-link/csms-trust.js';
 import { OWN_PASSWORDS_KEY, OwnPassword } from './csms-link/own-password.js';
+import { OwnSignIn } from './csms-link/own-sign-in.js';
 import { PUBLIC_CA, trustComputerCertificates } from './csms-link/connect.js';
 import { CLOSE_GRACE_MS, OwnConnection, type CsmsAuth } from './csms-link/index.js';
 import { CsmsReachability } from './csms-link/reachability.js';
@@ -50,6 +54,7 @@ import {
   LcCertificate,
   type LcKeyType,
   OwnBootFlow,
+  OwnCertificates,
   SecurityEvents,
   createOwnHandlers,
 } from './own-handlers/index.js';
@@ -65,10 +70,11 @@ import { openStore, type Store } from './store/index.js';
 import { ZONE_CONFIG_MESSAGE_ID, ZONE_STATUS_MESSAGE_ID } from './zone/config.js';
 import { sourcesFor } from './mode/sources.js';
 import { CSMS_CA_KEY, CSMS_URL_KEY } from './admin/actions.js';
-import { DATA_CSMS_KEY, forgetOldCsms } from './admin/csms-change.js';
 import { Admission } from './bridge/admission.js';
 import { createAdminActions } from './admin/actions.js';
 import { AdminAuth } from './admin/auth.js';
+import { resetHelp } from './admin/reset-help.js';
+import { markInUse, takeResetRequest } from './admin/reset-request.js';
 import { AdminServer } from './admin/server.js';
 import { memberGuard } from './zone/member-guard.js';
 import { CsmsTxProfiles, HAND_BACK_RETRY_MS } from './zone/csms-tx-profiles.js';
@@ -96,7 +102,13 @@ import {
 } from './lib/server-certificate.js';
 import { servedServerPairs, type ServedPair, type ServerPair } from './lib/server-pairs.js';
 import { ControllerClientCertificate } from './lib/client-certificate.js';
-import { StationTrust } from './lib/station-trust.js';
+import {
+  CSMS_BLOCKED_KEY,
+  CSMS_TRUST_COPY_KEY,
+  CSMS_TRUST_KEY,
+  STATION_TRUST_MESSAGE_ID,
+  StationTrust,
+} from './lib/station-trust.js';
 import { ZoneState } from './zone/state.js';
 import { effectiveFunctions, layoutFunctions, setLayoutFunctions } from './zone/power-sharing.js';
 import { readStoredZone } from './load-balancer/stored-zone.js';
@@ -104,6 +116,11 @@ import { NEW_STORE_FUNCTIONS, type LcFunction } from './device-model/variables.j
 
 /** How often the LC checks whether its server certificate needs renewal (D12). */
 export const LC_CERTIFICATE_CHECK_MS = 6 * 60 * 60 * 1000;
+
+/** DataTransfer: sign in to the CSMS with the client certificate it signed (safety rule S15). */
+export const USE_CERTIFICATE_MESSAGE_ID = 'UseCertificate';
+/** The wait before that, so the answer goes out on the connection it came in on. */
+const USE_CERTIFICATE_RECONNECT_MS = 500;
 
 /** Vendor id of the LC's DataTransfer messages on its own connection (plan 7.6, F7). */
 export const LC_VENDOR_ID = 'com.evtivity.lc';
@@ -196,6 +213,14 @@ function defaultLcUrl(bootstrap: Bootstrap): string {
 export async function startController(o: ControllerOptions): Promise<Controller> {
   const scheduler = o.scheduler ?? systemScheduler;
   const { bootstrap, keys, logger } = o;
+  // What refers to each other; each is set where it is made.
+  const late: {
+    bootFlow?: OwnBootFlow;
+    handle?: ReturnType<typeof createOwnHandlers>['handle'];
+    stationServer?: StationServer;
+    signIn?: OwnSignIn;
+    members?: () => string[];
+  } = {};
   const store = await openStore({
     path: bootstrap.storeFile,
     key: keys.storeKey,
@@ -206,15 +231,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       o.onStop('store failed');
     },
   });
-  // Before anything reads the queue: what stations sent to a version that was taken back (I8).
   const takenOver: string[] = [];
-  await takeOverMessages({
-    store,
-    storeFile: bootstrap.storeFile,
-    csmsKey: DATA_CSMS_KEY,
-    report: (text) => takenOver.push(text),
-    logger,
-  });
   const storesSetAside = (await setAsideStores(bootstrap.storeFile)).map(setAsideText);
   let queueDepth = await store.queueDepth();
   // The bootstrap file and what the admin page stored, decided in one place.
@@ -222,7 +239,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const deviceModel = await DeviceModel.load(
     {
       identity: settings.identity,
-      securityProfile: settings.security?.profile ?? 2,
+      get securityProfile() {
+        return late.signIn?.profile() ?? settings.security?.profile ?? 2;
+      },
       lcUrl: defaultLcUrl(bootstrap),
       lcTlsPort: bootstrap.stationListen.port,
       healthPort: bootstrap.healthPort,
@@ -245,7 +264,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     settings.security !== undefined,
     settings.decidedMode,
   );
-  if (settings.applied !== null) await deviceModel.setInternal(settings.applied);
+  // One commit with the end of every sign-in: a new setup never meets an old one (S21).
+  if (settings.applied !== null)
+    await deviceModel.store({ ...settings.applied, ...withoutSignIns(deviceModel) });
   const mode: ControllerMode = modeState.controllerMode();
   // Everything that differs between the modes, picked once (plan 4.2).
   const sources = sourcesFor(mode);
@@ -267,6 +288,33 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const csmsCa = storedCsms ? deviceModel.internal(CSMS_CA_KEY) : settings.csmsCa;
   if (csmsCa === PUBLIC_CA) trustComputerCertificates();
   const csmsConfigured = csmsUrl !== undefined && csmsCa !== undefined;
+  const csms = { mode, identity: settings.identity, url: csmsUrl, ca: csmsCa ?? '' };
+  // Before anything reads the queue: what stations sent to a version that was taken back (I8).
+  await takeOverMessages({
+    store,
+    storeFile: bootstrap.storeFile,
+    owner: csmsOwner(csms),
+    identity: csms.identity,
+    report: (text) => takenOver.push(text),
+    logger,
+  });
+  // S21: from here on every reader gets the data of this CSMS and nothing else.
+  await takeOwnership({ store, deviceModel, csms, logger });
+  // The first connection to it that opens, of the controller or of a station.
+  let reached = false;
+  const csmsReached = (): void => {
+    if (reached) return;
+    reached = true;
+    ownerConnected(deviceModel, logger).catch((err: unknown) => {
+      reached = false;
+      logger.error({ err }, 'the data of a CSMS long before was not deleted; tried again');
+    });
+  };
+  // EVtivity mode: the CSMS installs its next root beside the one of the setup (CsmsTrust).
+  const csmsTrust = sources.ownConnection
+    ? new CsmsTrust({ setup: csmsCa ?? '', store: deviceModel, logger })
+    : null;
+  const csmsRoots = (): string => csmsTrust?.ca() ?? csmsCa ?? '';
   // Profile 3 members (profile 3 plan): the one reader of the station client CA, the certificate
   // rules and the member profiles, and of the controller client certificate. The bootstrap
   // values win; Universal mode adds the admin page's.
@@ -274,9 +322,21 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     internal: () => undefined,
     setInternal: () => Promise.reject(new Error('EVtivity mode keeps profile 3 in the bootstrap')),
   };
+  /** EVtivity mode: only the list the CSMS sends is in the store. */
+  const isCsmsList = (key: string): boolean =>
+    key === CSMS_TRUST_KEY || key === CSMS_TRUST_COPY_KEY || key === CSMS_BLOCKED_KEY;
+  const csmsTrustStore = {
+    internal: (key: `lc:${string}`) => (isCsmsList(key) ? deviceModel.internal(key) : undefined),
+    setInternal: (entries: Record<`lc:${string}`, string>) =>
+      Object.keys(entries).every(isCsmsList)
+        ? deviceModel.setInternal(entries)
+        : emptyStore.setInternal(),
+  };
   const stationTrust = new StationTrust({
-    store: sources.stationTrustFromStore ? deviceModel : emptyStore,
+    store: sources.stationTrustFromStore ? deviceModel : csmsTrustStore,
     ...(keys.stationTls.clientCa === undefined ? {} : { bootstrapCa: keys.stationTls.clientCa }),
+    fromCsms: sources.ownConnection,
+    members: () => late.members?.() ?? [],
     // EVtivity mode: the CSMS sets the CSO name (A00.FR.404, safety spec O3).
     ...(sources.stationTrustFromStore
       ? {}
@@ -299,7 +359,6 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     ...(keys.stationTls.passphrase === undefined ? {} : { passphrase: keys.stationTls.passphrase }),
   });
   logger.info({ mode, source: modeState.source(), csmsConfigured }, 'controller mode');
-  await forgetOldCsms(store, deviceModel, mode, csmsUrl, logger);
   queueDepth = await store.queueDepth();
   // Universal mode: the panel layout drives power sharing (owner decision 2026-12-19). A store
   // from before, or one an EVtivity-mode run left, may name other functions: match them to the
@@ -352,6 +411,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
 
   const clock = new CsmsClock(scheduler);
   const memberList = new MemberList(deviceModel);
+  late.members = () => memberList.list();
   // Which stations may connect (plan 5.1, U2): the one decision the station side reads.
   const admission = new Admission({
     source: sources.admission,
@@ -426,11 +486,16 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       payload: Record<string, unknown>,
     ) => Promise<Record<string, unknown>>;
   } = { current: () => Promise.reject(new Error('members not ready')) };
+  // Looks at the credentials of the open member connections again.
+  const recheckRef: { current?: () => void } = {};
   // Hands held CSMS transaction limits back to members the controller no longer limits (U12).
   const handBackRef: { current?: () => void } = {};
   const zoneState = new ZoneState((stationId, event) => {
     zone.balancer?.trigger();
-    if (event === 'session') firmwareWake.poke?.();
+    if (event === 'session') {
+      firmwareWake.poke?.();
+      if (zoneState.sessions(stationId).length === 0) recheckRef.current?.();
+    }
     if (event === 'connection' && !zoneState.isOnline(stationId)) {
       takeoverRef.current?.disconnected(stationId);
       stackLevels.forget(stationId);
@@ -612,9 +677,13 @@ export async function startController(o: ControllerOptions): Promise<Controller>
   const members: MemberConnections = new MemberConnections({
     // Never used while `csmsConfigured` is false: the members stay blocked then (below).
     csmsBaseUrl: csmsUrl ?? '',
-    csmsCa: csmsCa ?? '',
+    csmsCa: csmsRoots,
+    namesCertificates: sources.ownConnection,
+    // Signed in with a certificate, it has no use for a password any more, online or not.
+    onCertificateAccepted: dropCredentials,
     onCsmsSocket: (_stationId, open) => {
       reachability.memberSocketChanged();
+      if (open) csmsReached();
       // Universal mode: a member reaching the CSMS shows it is back; the others reopen now.
       if (open && sources.reopenOnMemberSocket) members.csmsReachable();
     },
@@ -629,7 +698,9 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     credentials,
     isMember: (id) => admission.has(id),
     hasRoom: (id) => admission.hasRoom(id),
-    lcClient: () => controllerClient.current(clock.now()),
+    lcClient: () =>
+      (sources.ownConnection ? late.signIn?.proven(clock.now()) : null) ??
+      controllerClient.current(clock.now()),
     offline: {
       owed: async (stationId) =>
         (await offlineQueue.head(stationId)) !== undefined ||
@@ -865,25 +936,33 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     return { kind: 'certificate', ...keys.lcClient };
   })();
 
+  const signIn = new OwnSignIn({
+    password: ownPassword,
+    bootstrap: security?.profile === 3 ? ownCertificate : null,
+    store: deviceModel,
+    logger,
+    onDiscarded: () => {
+      securityEvents.report(
+        'DiscardedRenewedClientCertificate',
+        'the CSMS refused the renewed client certificate',
+      );
+    },
+  });
   // The connection, the boot flow and the handlers refer to each other; these are set below.
-  const late: {
-    bootFlow?: OwnBootFlow;
-    handle?: ReturnType<typeof createOwnHandlers>['handle'];
-    stationServer?: StationServer;
-  } = {};
+  late.signIn = signIn;
   const own = new OwnConnection({
     baseUrl: csmsUrl ?? '',
     identity: settings.identity,
-    ca: csmsCa ?? '',
-    auth: () => ownPassword?.auth() ?? ownCertificate,
-    onAuth: (accepted) => {
-      if (ownPassword === null) return;
-      if (!accepted) {
-        ownPassword.refused();
+    ca: csmsRoots,
+    auth: () => signIn.auth(),
+    onAuth: (result) => {
+      if (result === 'no_answer') {
+        signIn.unreachable();
         return;
       }
-      ownPassword.accepted().catch((err: unknown) => {
-        logger.error({ err }, 'the accepted CSMS password was not stored; found again by trying');
+      const stored = result === 'accepted' ? signIn.accepted() : signIn.refused();
+      stored.catch((err: unknown) => {
+        logger.error({ err }, 'what the CSMS accepted was not stored; found again by trying');
       });
     },
     scheduler,
@@ -895,6 +974,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         ? Promise.resolve({ error: { code: 'InternalError', description: 'starting' } })
         : late.handle(action, payload),
     onConnected: () => {
+      csmsReached();
       late.bootFlow?.onConnected();
       // Plan 12 order: the own connection first, then every lost member socket reopens (LC.093).
       members.csmsReachable();
@@ -944,6 +1024,23 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       }
     })();
   };
+  /** The own connection only: the members keep theirs (safety rule S16). */
+  const reconnectOwn = (afterMs: number): void => {
+    scheduler.after(afterMs, () => {
+      own.reconnect('signing in with the certificate');
+    });
+  };
+  const ownCertificates = new OwnCertificates({
+    store: deviceModel,
+    link: own,
+    signIn,
+    identity: settings.identity,
+    organization: () => deviceModel.value('SecurityCtrlr', 'OrganizationName') ?? '',
+    roots: () => csmsTrust?.roots() ?? [],
+    now: () => clock.now(),
+    reconnect: reconnectOwn,
+    logger,
+  });
   /** The name or address stations connect to, as a certificate names it. */
   const stationHost = (): string =>
     urlHost(deviceModel.value('LocalController', 'OcppLcUrl') ?? defaultLcUrl(bootstrap)) ??
@@ -1082,6 +1179,18 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     if (req.messageId === ZONE_CONFIG_MESSAGE_ID) {
       return { status: await balancer.onZoneConfig(req.data) };
     }
+    if (req.messageId === USE_CERTIFICATE_MESSAGE_ID) {
+      if (!(await signIn.use())) return { status: 'Rejected' };
+      // Once the answer is out.
+      if (signIn.profile() === 2) reconnectOwn(USE_CERTIFICATE_RECONNECT_MS);
+      return { status: 'Accepted' };
+    }
+    if (req.messageId === STATION_TRUST_MESSAGE_ID) {
+      if (!(await stationTrust.setFromCsms(req.data))) return { status: 'Rejected' };
+      // Their open connections ended with the change. No cached password opens the next one (S28).
+      for (const id of stationTrust.view().blocked) dropCredentials(id);
+      return { status: 'Accepted' };
+    }
     if (req.messageId !== 'MemberList') return { status: 'UnknownMessageId' };
     const list = parseMemberList(req.data);
     if (list === null) return { status: 'Rejected' };
@@ -1180,7 +1289,21 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       sendLastStatus: () => publisher.sendLastStatus(),
     },
     onDataTransfer,
-    onCertificateSigned: (req) => lcCertificate.onCertificateSigned(req),
+    onCertificateSigned: (req) =>
+      req.customData === undefined
+        ? ownCertificates.onCertificateSigned(req.certificateChain)
+        : lcCertificate.onCertificateSigned(req),
+    roots: {
+      install: (pem) =>
+        csmsTrust?.install(pem, clock.now()) ?? Promise.resolve('no own connection'),
+      list: () =>
+        csmsTrust?.roots().flatMap((root) => {
+          const hash = rootHash(root);
+          return hash === null ? [] : [hash];
+        }) ?? [],
+      remove: (hash) => csmsTrust?.remove(hash, own.serverRoot()) ?? Promise.resolve('NotFound'),
+    },
+    ownCertificate: ownCertificates,
     lcCertificate,
     budget: {
       set: (request) => balancer.onBudget(request),
@@ -1215,7 +1338,6 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       port,
       path: bootstrap.stationListen.path,
       tls: { ...stationTls, pairs: serverPairs },
-      requestCert: sources.stationTrustFromStore || stationTls.clientCa !== undefined,
       trust: () => stationTrust.view(),
       isMember: (id) => admission.has(id),
       admit: (request) => members.admit(request),
@@ -1260,11 +1382,21 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     throw err;
   }
   let stationListening = true;
+  /** EVtivity mode: a list of the CSMS never ends a session; its end comes back here (S16). */
+  function recheckMembers(): void {
+    late.stationServer?.recheck(
+      sources.ownConnection ? (id) => zoneState.sessions(id).length > 0 : undefined,
+      (id) => {
+        void members.passwordOnly(id);
+      },
+    );
+  }
+  recheckRef.current = recheckMembers;
   // A trust change applies to new connections at once and closes the open ones it no longer
   // admits (invariant P5).
   stationTrust.onChange(() => {
     late.stationServer?.setClientCa(stationTrust.stationClientCa());
-    late.stationServer?.recheck();
+    recheckMembers();
   });
   // The admin page (plan 5.4): on by default, in both modes (EVtivity mode read-only, D2).
   let admin: AdminServer | null = null;
@@ -1290,9 +1422,21 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         adminListen?.firstRunCodeFile ?? join(dirname(bootstrap.storeFile), 'admin-first-run-code'),
       logger,
     });
-    if (await auth.resetOnce(o.resetAdmin)) {
-      logger.warn('admin page account removed by LC_ADMIN_RESET');
-      await store.appendAudit({ address: 'host', account: '', event: 'admin_reset', detail: '' });
+    const storeFolder = dirname(bootstrap.storeFile);
+    try {
+      const asked = await takeResetRequest(storeFolder);
+      const byValue = o.resetAdmin !== undefined && o.resetAdmin !== '';
+      // First, so that a setup never takes this controller for an unused one.
+      if ((asked || byValue) && auth.hasAccount()) await markInUse(storeFolder);
+      const done = await auth.resetOnce(o.resetAdmin);
+      if (asked) await auth.reset();
+      if (asked || done) {
+        logger.warn('admin page account removed, as asked for on this host');
+        await store.appendAudit({ address: 'host', account: '', event: 'admin_reset', detail: '' });
+      }
+    } catch (err) {
+      // The page goes on with the account it has: a request nobody can remove must not keep it off.
+      logger.error({ err, folder: storeFolder }, 'the admin page password was not reset');
     }
     await auth.startFirstRun();
     await auth.resumeSession();
@@ -1360,6 +1504,7 @@ export async function startController(o: ControllerOptions): Promise<Controller>
         heldMessages.report();
       },
       retryHeld: (data) => heldMessages.retry(data),
+      sendFormer: (owner) => heldMessages.sendFormer(owner),
       updateFirmware: (req) => firmwareUpdate.onUpdateFirmware(req),
       restart: (type) => idleReset.onReset(type),
       now: () => clock.now(),
@@ -1374,6 +1519,14 @@ export async function startController(o: ControllerOptions): Promise<Controller>
       actions,
       logger,
       identity: settings.identity,
+      resetHelp: resetHelp({
+        native: bootstrap.updates?.kind === 'native',
+        platform: process.platform,
+        storeFolder: dirname(bootstrap.storeFile),
+        codeFile:
+          adminListen?.firstRunCodeFile ??
+          join(dirname(bootstrap.storeFile), 'admin-first-run-code'),
+      }),
       now: () => scheduler.now(),
     });
     adminPort = await admin.start();

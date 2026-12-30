@@ -67,7 +67,7 @@ import type { Logger } from '../lib/logger.js';
 import { parseFunctions } from '../device-model/variables.js';
 import { layoutFunctions, powerSharingLabel, setLayoutFunctions } from '../zone/power-sharing.js';
 import type { LayoutDraft } from './layout-editor.js';
-import { OWN_PASSWORDS_KEY } from '../csms-link/own-password.js';
+import { withoutSignIns } from '../csms-link/csms-data.js';
 import { canonicalHost, inUrl, loopbackName, urlHost } from '../lib/host-names.js';
 import {
   PUBLIC_CA,
@@ -88,9 +88,9 @@ import {
   parseStationCa,
   type StationCa,
 } from '../setup/station-ca.js';
-import { CSMS_CHANGED_KEY, CSMS_IS_ANOTHER } from './csms-change.js';
 import type { StationCertificateKind } from './start.js';
-import type { AdminActions } from './server.js';
+import type { FormerMessages, AdminActions } from './server.js';
+import { describeOwner } from '../lib/csms-owner.js';
 import { admissionLabel, modeLabel } from './ui.js';
 
 /** The answer to a Certificate page form opened before the last profile 3 change. */
@@ -172,6 +172,8 @@ export interface AdminActionDeps {
   /** The held rows changed on this page: the CSMS gets the new count (EVtivity mode). */
   heldChanged: () => void;
   retryHeld: (data: unknown) => Promise<{ status: string; data?: { released: number } }>;
+  /** Sends the messages that wait for a CSMS before to the present one. */
+  sendFormer: (owner: string) => Promise<number>;
   updateFirmware: (req: UpdateFirmwareRequest) => Promise<Record<string, unknown>>;
   /** Restarts the controller: `OnIdle` once no member charges, `Immediate` at once. */
   restart: (type: 'OnIdle' | 'Immediate') => Promise<string>;
@@ -402,14 +404,10 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         csmsCa: bundle.csmsRootCaPem,
         password: bundle.password,
       };
-      // Another CSMS, or another controller there: what belongs to the old one is forgotten and its
-      // messages are held at the next start (`forgetOldCsms`), as after a new CSMS address.
-      const same = !universal() && d.csmsUrl === own.csmsUrl && d.identity === own.identity;
       // One commit: the new mode never starts without its settings.
       await d.mode.storeNext('evtivity', {
         [OWN_SETUP_KEY]: JSON.stringify(own),
-        [OWN_PASSWORDS_KEY]: '',
-        [CSMS_CHANGED_KEY]: same ? '' : CSMS_IS_ANOTHER,
+        ...withoutSignIns(d.deviceModel),
       });
       newSetup = true;
       const port = d.stationPort();
@@ -697,6 +695,16 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
         .map((r) => `${r.component.name}.${r.variable.name}: ${r.attributeStatus}`);
     },
     held: () => d.store.heldSummary(),
+    async former() {
+      const byOwner = new Map<string, FormerMessages>();
+      for (const { owner, stationId, count, oldestAt } of await d.store.formerSummary()) {
+        const one = byOwner.get(owner) ?? { owner, ...describeOwner(owner), stations: [] };
+        one.stations.push({ stationId, count, oldestAt });
+        byOwner.set(owner, one);
+      }
+      return [...byOwner.values()];
+    },
+    sendFormer: (owner) => d.sendFormer(owner),
     async retryHeld(stationId) {
       const reply = await d.retryHeld({
         schemaVersion: 1,
@@ -705,13 +713,11 @@ export function createAdminActions(d: AdminActionDeps): AdminActions {
       return reply.data?.released ?? 0;
     },
     async exportHeld() {
-      const held = await d.store.heldSummary();
+      const held = [...(await d.store.heldSummary()), ...(await d.store.formerSummary())];
       const stations: { stationId: string; messages: QueuedMessage[] }[] = [];
-      for (const h of held) {
-        stations.push({
-          stationId: h.stationId,
-          messages: await d.store.peekHeld(h.stationId, 10_000),
-        });
+      for (const stationId of new Set(held.map((h) => h.stationId))) {
+        const messages = await d.store.peekHeld(stationId, 10_000, true);
+        stations.push({ stationId, messages });
       }
       return {
         file: { exportedAt: new Date(d.now()).toISOString(), stations },

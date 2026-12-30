@@ -9,7 +9,8 @@ import { ZONE_SCHEMA_VERSION } from '@evtivity/load-rules/load-management-zone';
 /** Values the device model reads from the bootstrap file and the build. */
 export interface DeviceModelContext {
   identity: string;
-  securityProfile: 2 | 3;
+  /** Read at each use: the controller changes from its password to a certificate while it runs. */
+  readonly securityProfile: 2 | 3;
   /** `OcppLcUrl` default: the station-facing URL without the station identity. */
   lcUrl: string;
   lcTlsPort: number;
@@ -394,7 +395,6 @@ const RAW: RawDef[] = [
     variable: 'SecurityProfile',
     dataType: 'integer',
     mutability: 'ReadOnly',
-    constant: true,
     value: (ctx) => String(ctx.securityProfile),
   },
   {
@@ -430,6 +430,25 @@ const RAW: RawDef[] = [
     dataType: 'string',
     mutability: 'ReadWrite',
     value: stored(() => ''),
+  },
+
+  // The controller keeps every CSMS root beside the others (OCPP 2.1 M05.FR.09).
+  {
+    component: 'SecurityCtrlr',
+    variable: 'AdditionalRootCertificateCheck',
+    dataType: 'boolean',
+    mutability: 'ReadOnly',
+    constant: true,
+    value: () => 'false',
+  },
+  {
+    component: 'SecurityCtrlr',
+    variable: 'MaxCertificateChainSize',
+    dataType: 'integer',
+    mutability: 'ReadOnly',
+    constant: true,
+    maxLimit: 10_000,
+    value: () => '10000',
   },
 
   // [OCA-LC] 3.4: the LCCertificate customization is implemented.

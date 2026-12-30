@@ -83,6 +83,8 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
   let calls: Array<[string, Record<string, unknown>]>;
   let applied: Array<{ cert: string; key: string; type?: string }>;
   let now: number;
+  /** What the CSMS answers to a request. */
+  let replyStatus: string;
   let lcUrl: string;
   let manager: LcCertificate;
 
@@ -103,6 +105,7 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
     store = new MemoryStore();
     calls = [];
     applied = [];
+    replyStatus = 'Accepted';
     now = Date.now();
     lcUrl = `wss://${DNS}:8443/ocpp`;
     manager = new LcCertificate({
@@ -110,7 +113,7 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
       link: {
         call: (action, payload) => {
           calls.push([action, payload]);
-          return Promise.resolve({ status: 'Accepted' });
+          return Promise.resolve({ status: replyStatus });
         },
       },
       identity: 'LC01',
@@ -215,6 +218,15 @@ describe('LcCertificate (plan 8.3, D12, LC.019)', () => {
     expect(text).toContain(`DNS:${DNS}`);
     expect(text).not.toContain('IP Address');
     expect(store.internal(LC_CERT_KEYS.pendingKey)).toContain('PRIVATE KEY');
+  });
+
+  it('asks again at the next check after a refusal: the CSMS may not have known it yet', async () => {
+    replyStatus = 'Rejected';
+    expect(await manager.maybeRequest()).toBe('refused');
+    expect(await manager.maybeRequest()).toBe('refused');
+    replyStatus = 'Accepted';
+    expect(await manager.maybeRequest()).toBe('requested');
+    expect(await manager.maybeRequest()).toBe('waiting');
   });
 
   it('waits a day before asking again while a request is open', async () => {

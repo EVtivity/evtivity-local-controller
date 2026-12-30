@@ -823,6 +823,22 @@ try {
   }
   step('a crash and a Reset start it again');
 
+  // ---- A lost password of the admin page.
+  const asked = await host.lc('reset-password');
+  check(asked.text.includes('--yes'), 'nothing is reset without an answer', asked.text);
+  const reset = await host.lc('reset-password', '--yes');
+  const newCode = readFileSync(join(paths.data, 'admin-first-run-code'), 'utf8').trim();
+  check(reset.text.includes('The password is removed'), 'the password is reset', reset.text);
+  check(!reset.text.includes(newCode), 'the code is not in the output of a script', reset.text);
+  check(!existsSync(join(paths.data, 'admin-reset')), 'the request is gone');
+  if (!own) {
+    admin = new AdminClient(9443, pki.caCert);
+    await admin.send('POST', '/setup', { code: newCode, password: ADMIN_PASSWORD });
+    await signIn();
+  }
+  await connect();
+  step('a lost password was reset with the command');
+
   const kept = ownSettings(await configuration());
   await host.remove();
   check(!existsSync(paths.packageDir), 'the package files are gone');

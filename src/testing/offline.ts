@@ -86,6 +86,11 @@ export class MemoryQueueStore implements QueueStore {
     );
   }
 
+  /** It has one CSMS only. */
+  releaseFormer(): Promise<{ stationId: string; count: number }[]> {
+    return Promise.resolve([]);
+  }
+
   releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]> {
     const counts = new Map<string, number>();
     for (const r of this.rows) {

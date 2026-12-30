@@ -53,9 +53,63 @@ export const UNIVERSAL_GUARDS: { what: string; pattern: RegExp; owners: string[]
     owners: ['src/lib/client-certificate.ts'],
   },
   {
+    what: 'the authorities the CSMS sent for the members',
+    pattern: /'lc:(csmsStationTrust(Copy)?|csmsBlocked)'|\bCSMS_(TRUST|TRUST_COPY|BLOCKED)_KEY\b/,
+    // csms-owner.ts names what belongs to a CSMS, csms-data.ts drops it for another CA, and the
+    // controller passes it through to StationTrust alone.
+    owners: [
+      'src/lib/station-trust.ts',
+      'src/lib/csms-owner.ts',
+      'src/csms-link/csms-data.ts',
+      'src/controller.ts',
+    ],
+  },
+  {
+    what: 'the client certificates of the own connection',
+    pattern: /'lc:ownCertificates'|\bOWN_CERTIFICATES_KEY\b/,
+    owners: ['src/csms-link/own-sign-in.ts', 'src/lib/csms-owner.ts'],
+  },
+  {
+    what: 'the CSMS roots the CSMS installed',
+    pattern: /'lc:csmsRoots'|\bCSMS_ROOTS_KEY\b/,
+    owners: ['src/csms-link/csms-trust.ts', 'src/lib/csms-owner.ts', 'src/csms-link/csms-data.ts'],
+  },
+  {
+    what: 'the open requests for a client certificate',
+    pattern: /'lc:ownCertificateRequests'|\bOWN_REQUESTS_KEY\b/,
+    owners: ['src/own-handlers/own-certificate.ts', 'src/lib/csms-owner.ts'],
+  },
+  {
+    what: 'the passwords the CSMS set',
+    pattern: /'lc:ownPasswords'|\bOWN_PASSWORDS_KEY\b/,
+    // The device model stores a new one in the commit of its SetVariables, under the owner.
+    owners: [
+      'src/csms-link/own-password.ts',
+      'src/csms-link/csms-data.ts',
+      'src/lib/csms-owner.ts',
+      'src/device-model/variables.ts',
+      'src/controller.ts',
+    ],
+  },
+  {
+    what: 'stored values past their owner (S21)',
+    pattern: /\.stored\(\)|\bdeviceModel\.store\(/,
+    owners: ['src/csms-link/csms-data.ts', 'src/admin/csms-change.ts', 'src/controller.ts'],
+  },
+  {
+    what: 'the message queue table (S21)',
+    pattern: /\boffline_queue\b/,
+    owners: ['src/store/core.ts', 'src/store/schema.ts'],
+  },
+  {
     what: 'the member certificate admission decision',
     pattern: /\bmemberCredential\(|\bgetPeerX509Certificate\(/,
-    owners: ['src/station-server/member-credential.ts', 'src/station-server/index.ts'],
+    // connect.ts reads the certificate of the CSMS, never one of a member.
+    owners: [
+      'src/station-server/member-credential.ts',
+      'src/station-server/index.ts',
+      'src/csms-link/connect.ts',
+    ],
   },
   {
     what: 'the state of the redesign decision function (top level, confirmations, ids, markers)',
@@ -200,6 +254,32 @@ describe('the member guard reads only memberLimitView (security H1)', () => {
       'src/bridge/peek.ts calls the member guard without guardViewOf',
       'src/bridge/peek2.ts calls the member guard without guardViewOf',
     ]);
+  });
+});
+
+/** Statements on the queue that neither name the owner nor one row by its station and number (S21). */
+export function ownerlessQueries(core: string): string[] {
+  const queue = core
+    .slice(core.indexOf('// Offline queue:'), core.indexOf('// Latest status per'))
+    .replace(/^ *(\*|\/\/|\/\*).*$/gm, '')
+    // It rebuilds the table around another one, each row with its owner (core.test.ts).
+    .replace(/adoptQueue\([\s\S]*markAttempt\(/, '');
+  return (queue.match(/(['"`])[^'"`]*\boffline_queue\b(?:(?!\1)[\s\S])*\1/g) ?? []).filter(
+    (sql) => !/\bowner\b|#stuck|\$\{(which|filter)\}|seq = \?/.test(sql),
+  );
+}
+
+describe('the owner of every message (S21)', () => {
+  it('is asked for in every statement on the queue, but for the next number and the quota', () => {
+    const core = sources().get('src/store/core.ts') ?? '';
+    const free = ownerlessQueries(core);
+    // All owners share the numbers of a station and the disk.
+    expect(free).toHaveLength(2);
+    expect(free.join()).toMatch(/\(station_id, seq\) > /);
+    expect(free.join()).toMatch(/max\(coalesce\(max\(seq\)/);
+    expect(
+      ownerlessQueries("// Offline queue:\n'SELECT * FROM offline_queue'\n// Latest status per"),
+    ).toHaveLength(1);
   });
 });
 

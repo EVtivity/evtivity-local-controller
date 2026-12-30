@@ -35,7 +35,8 @@ const start = (): Promise<void> =>
       },
     },
     storeFile: join(dir, 'lc.db'),
-    csmsKey: 'csms',
+    owner: 'csms',
+    identity: 'LC01',
     report: (text) => reports.push(text),
     logger: memoryLogger().logger,
   });
@@ -68,7 +69,7 @@ describe('a store set aside (I8)', () => {
     answer = () => ({ taken: 1, held: true, now: true });
     await start();
     expect(await texts()).toEqual([
-      `${join(dir, NAME)}: 1 waiting message of another CSMS kept as refused messages. The folder can be deleted.`,
+      `${join(dir, NAME)}: 1 waiting message taken over. The ones of another CSMS are kept as refused messages. The folder can be deleted.`,
     ]);
   });
 

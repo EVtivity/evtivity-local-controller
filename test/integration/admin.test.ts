@@ -5,7 +5,7 @@
 // CSRF, audit before every change, escaping, the mode switch and EVtivity mode's read-only page,
 // against a whole controller in-process.
 
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request } from 'node:https';
 import { connect as tlsConnect } from 'node:tls';
@@ -685,5 +685,160 @@ describe('admin page in EVtivity mode (decision D2, Task 21)', () => {
     // The CSMS asks for refused messages again, not the page (review L4).
     const csrf = await client.csrf('/held');
     expect((await client.send('POST', '/held/retry', { csrf, stationId: '' })).status).toBe(404);
+  });
+
+  it('sends the messages of a former CSMS on request, one CSMS at a time', async () => {
+    const client = await start('evtivity');
+    await setUp(client);
+    if (lc === undefined) throw new Error('no controller');
+    const { store, deviceModel } = lc.controller;
+    const present = deviceModel.internal('lc:learnedFrom') ?? '';
+    for (const host of ['old', 'older']) {
+      await store.ownQueue(`universal LC-OLD wss://${host}.example/ocpp`, 'LC-OLD');
+      await store.enqueue('CS01', 'TransactionEvent', `"${host}"`);
+    }
+    await store.ownQueue(present, 'LC01');
+    const page = (await client.send('GET', '/held')).body;
+    // Apart from the refused ones, with the CSMS they waited for and the one they go to.
+    expect(page).toContain('No refused messages.');
+    for (const text of ['wss://old.example/ocpp', 'wss://older.example/ocpp', 'Universal mode'])
+      expect(page).toContain(text);
+    expect(present).toMatch(/^evtivity \S+ wss:/);
+    expect(page).toContain(`They go to ${present.split(' ')[2] ?? ''}`);
+    const csrf = await client.csrf('/held');
+    const send = (fields: Record<string, string>) =>
+      client.send('POST', '/held/former', { csrf, ...fields });
+    const waiting = async () => (await store.formerSummary()).map((f) => f.owner.split(' ')[2]);
+    // Never without a choice or the confirmation.
+    const owner = 'universal LC-OLD wss://old.example/ocpp';
+    const target = present.split(' ')[2] ?? '';
+    expect(page).toContain(`name="target" value="${target}"`);
+    for (const wrong of [
+      { target, confirm: '1' },
+      { owner: '', target, confirm: '1' },
+      { owner: present, target, confirm: '1' },
+      { owner: 'universal LC-OLD wss://nobody.example/ocpp', target, confirm: '1' },
+      { owner, target },
+      // The page was made for another CSMS.
+      { owner, target: 'wss://before.example/ocpp', confirm: '1' },
+      { owner, confirm: '1' },
+    ])
+      expect((await send(wrong as Record<string, string>)).status).toBe(400);
+    expect(await waiting()).toHaveLength(2);
+    const rows = async () =>
+      (await store.listAudit(50))
+        .filter((a) => a.event.startsWith('held_former'))
+        .map((a) => a.event);
+    expect(await rows()).toEqual(Array.from({ length: 7 }, () => 'held_former_sent_refused'));
+
+    // No record, no message.
+    const { appendAudit } = store;
+    store.appendAudit = () => Promise.reject(new Error('disk full'));
+    for (const [path, fields] of [
+      ['/held/former', { owner, target, confirm: '1' }],
+      ['/held/export', {}],
+      ['/held/delete', { password: PASSWORD }],
+    ] as const) {
+      const answer = await client.send('POST', path, { csrf, ...fields });
+      expect([answer.status, answer.body.includes('audit log could not be written')], path).toEqual(
+        [400, true],
+      );
+    }
+    store.appendAudit = appendAudit;
+    expect(await waiting()).toHaveLength(2);
+
+    // All of them are still there to go out now.
+    const done = await send({ owner, target, confirm: '1' });
+    expect([done.status, done.body.includes('1 messages released')]).toEqual([200, true]);
+    expect(await waiting()).toEqual(['wss://older.example/ocpp']);
+    const [sent] = await store.listAudit(1);
+    expect(sent).toMatchObject({
+      event: 'held_former_sent',
+      detail: `1 messages for ${owner} to ${target}`,
+    });
+  });
+});
+
+describe('before the sign-in', () => {
+  it.each(['universal', 'evtivity'] as const)(
+    'names the controller, and nothing else about it (%s)',
+    async (mode) => {
+      const client = await start(mode);
+      const first = await client.send('GET', '/setup');
+      await setUp(client);
+      client.cookie = undefined;
+      const signIn = await client.send('GET', '/sign-in');
+      for (const { body } of [first, signIn]) {
+        expect(body).toContain('<span class="identity">LC01</span>');
+        expect(body).toContain('<title>LC01 - ');
+        expect(body).not.toContain('0.0.0-test');
+        expect(body).not.toMatch(/wss:|Universal|EVtivity mode/);
+      }
+      expect(signIn.body).toContain('Forgot your password?');
+      expect(signIn.body).not.toContain('value="admin"');
+      expect(signIn.body).toContain('docker restart local-controller');
+    },
+  );
+});
+
+describe('a lost password', () => {
+  it('a request beside the store removes the account once; stations and settings stay', async () => {
+    const client = await start('universal');
+    await setUp(client);
+    expect((await client.send('GET', '/account')).status).toBe(200);
+    const { dir, storeKey, controller } = lc as TestController;
+    await controller.memberList.replace(['CS01']);
+    const again = async (): Promise<AdminClient> => {
+      await lc?.stopKeepingStore();
+      lc = await startTestController({
+        pki,
+        mode: 'universal',
+        admin: true,
+        csmsUrl: 'wss://127.0.0.1:1/ocpp',
+        reuse: { dir, storeKey },
+      });
+      return new AdminClient(lc.controller.adminPort ?? 0, pki.caCert);
+    };
+
+    writeFileSync(join(dir, 'admin-reset'), '');
+    let next = await again();
+    expect(existsSync(join(dir, 'admin-reset'))).toBe(false);
+    // The old session and the old password both end at the first run.
+    next.cookie = client.cookie;
+    expect((await next.send('GET', '/account')).body).toContain('First-run code');
+    next.cookie = undefined;
+    const old = await next.send('POST', '/sign-in', { user: 'admin', password: PASSWORD });
+    expect(old.headers['set-cookie']).toBeUndefined();
+    expect(lc?.controller.memberList.list()).toEqual(['CS01']);
+
+    // The new account outlives the next start: the request was taken once.
+    await setUp(next);
+    expect((await next.send('GET', '/audit')).body).toContain('admin_reset');
+    const stale = new AdminClient(lc?.controller.adminPort ?? 0, pki.caCert);
+    stale.cookie = client.cookie;
+    expect((await stale.send('GET', '/account')).headers['location']).toBe('/sign-in');
+    // A setup must not take this controller for one nobody has used.
+    expect(existsSync(join(dir, 'admin-was-set-up'))).toBe(true);
+    next = await again();
+    await next.send('POST', '/sign-in', { user: 'admin', password: PASSWORD });
+    expect((await next.send('GET', '/account')).status).toBe(200);
+  });
+
+  it('goes on with the account when the request cannot be removed', async () => {
+    const client = await start('universal');
+    await setUp(client);
+    const { dir, storeKey } = lc as TestController;
+    mkdirSync(join(dir, 'admin-reset'));
+    await lc?.stopKeepingStore();
+    lc = await startTestController({
+      pki,
+      mode: 'universal',
+      admin: true,
+      csmsUrl: 'wss://127.0.0.1:1/ocpp',
+      reuse: { dir, storeKey },
+    });
+    const next = new AdminClient(lc.controller.adminPort ?? 0, pki.caCert);
+    await next.send('POST', '/sign-in', { user: 'admin', password: PASSWORD });
+    expect((await next.send('GET', '/account')).status).toBe(200);
   });
 });

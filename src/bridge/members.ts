@@ -8,6 +8,7 @@ import {
   failureText,
   type CsmsAuth,
   type CsmsConnectResult,
+  type OcppSubprotocol,
 } from '../csms-link/connect.js';
 import { closeSocket, keepalive } from '../csms-link/keepalive.js';
 import { backoffMs } from '../csms-link/own-connection.js';
@@ -15,7 +16,12 @@ import type { Logger } from '../lib/logger.js';
 import type { Scheduler, TimerHandle } from '../lib/scheduler.js';
 import type { CutOffProcedure } from '../ocpp16/index.js';
 import type { MemberLinkGate } from '../own-handlers/index.js';
-import type { AdmitDecision, AdmitRequest } from '../station-server/index.js';
+import type {
+  AdmitDecision,
+  AdmitRequest,
+  Proven,
+  StationCredentials,
+} from '../station-server/index.js';
 import type { ConnectionStates } from './connection-state.js';
 import type { BridgeSession } from './session.js';
 
@@ -50,7 +56,8 @@ export interface OfflineAdmission {
 
 export interface MemberConnectionsOptions {
   csmsBaseUrl: string;
-  csmsCa: string;
+  /** The CSMS roots of the next connection. */
+  csmsCa: () => string;
   scheduler: Scheduler;
   logger: Logger;
   states: ConnectionStates;
@@ -67,6 +74,12 @@ export interface MemberConnectionsOptions {
   lcClient?: () => { cert: string; key: string; passphrase?: string } | null;
   /** The credentials cache of profile 2 members (Task 2.5). */
   credentials?: CredentialsCacheHooks;
+  /**
+   * EVtivity mode: the CSMS is told which certificate a member signed in with (safety rule S18), and
+   * a member it accepted on one keeps no password (`onCertificateAccepted`).
+   */
+  namesCertificates?: boolean;
+  onCertificateAccepted?: (stationId: string) => void;
   /** The member list (F15), checked again once the CSMS accepted (L4); all admitted when unset. */
   isMember?: (stationId: string) => boolean;
   /** Offline mode (Phase 4); without it a lost CSMS socket closes the station ([P4] 6.3). */
@@ -103,8 +116,9 @@ interface Pending {
 interface Live {
   pair: MemberPair;
   session: BridgeSession;
-  auth: CsmsAuth;
-  password: string | undefined;
+  /** What it signs in with (`StationCredentials`); replaced as a whole once its password is proven. */
+  sent: StationCredentials;
+  proven: Proven;
   /** The station's relayed upgrade headers, sent again on every reopen (LCD-72). */
   relayHeaders: Record<string, string>;
   csms: WebSocket | undefined;
@@ -118,8 +132,28 @@ interface Live {
   stopPing: () => void;
 }
 
+/** What an attempt to open the CSMS socket of a pair again came to, and what it was made with. */
+interface Reopened {
+  result: CsmsConnectResult;
+  auth?: CsmsAuth;
+}
+
+/** What the CSMS proved by accepting this. */
+const provenBy = (auth: CsmsAuth): Proven => ({
+  what:
+    auth.kind === 'basic'
+      ? 'password'
+      : auth.authorization === undefined
+        ? 'certificate'
+        : 'either',
+  by: 'csms',
+});
+
 /** CSMS frames held for a station whose socket is still upgrading, at most (L3). */
 export const EARLY_BUFFER_MAX_BYTES = 4 * 1024 * 1024;
+
+/** Names the certificate of a member to the CSMS: its SHA-256, as Node.js writes it. */
+export const MEMBER_CERTIFICATE_HEADER = 'x-evtivity-member-certificate';
 
 /** Close code towards a station whose CSMS socket closed ([P4] 6.3, plan 7.8). */
 export const CSMS_GONE_CLOSE = 1001;
@@ -283,7 +317,8 @@ export class MemberConnections implements MemberLinkGate {
       // A station that connects again replaces its old pair (it rebooted or lost the socket).
       this.#end(existing, 1000, 'replaced by a new connection');
     }
-    const auth = this.#authFor(request);
+    const sent = request.credentials;
+    const auth = this.#authFor(sent);
     if (auth === 'no_client')
       return { accept: false, status: 503, reason: 'no valid controller client certificate' };
     if (auth === null) return { accept: false, status: 401, reason: 'no credentials to relay' };
@@ -292,8 +327,8 @@ export class MemberConnections implements MemberLinkGate {
       return { accept: false, status: 503, reason: 'member limit reached', replaced };
     }
     this.#o.states.move(stationId, 'pending_csms');
-    // A profile 3 station relays no password, so nothing is cached for it (LC.052 is profile 2).
     const basic = auth.kind === 'basic' ? request.credentials.basic : undefined;
+    const relayHeaders = this.#headersFor(sent, auth, request.relayHeaders);
     const attempt = basic === undefined ? undefined : this.#o.credentials?.newAttempt();
     const connect = this.#o.connect ?? connectCsms;
     const pending: Pending = { aborted: false, csms: undefined };
@@ -309,10 +344,10 @@ export class MemberConnections implements MemberLinkGate {
         baseUrl: this.#o.csmsBaseUrl,
         identity: stationId,
         protocols: [protocol],
-        ca: this.#o.csmsCa,
+        ca: this.#o.csmsCa(),
         auth,
         handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
-        relayHeaders: request.relayHeaders,
+        relayHeaders,
       });
       if (!versionRefused(result)) break;
     }
@@ -334,7 +369,7 @@ export class MemberConnections implements MemberLinkGate {
       );
       this.#o.onCsmsFailure?.(failureText(result));
       if (unreachable(result)) {
-        const local = await this.#admitOffline(request, auth, pending, replaced);
+        const local = await this.#admitOffline(request, pending, replaced);
         if (local !== null) {
           if (!local.accept) {
             this.#pending.delete(stationId);
@@ -376,6 +411,7 @@ export class MemberConnections implements MemberLinkGate {
         this.#o.logger.error({ err, stationId }, 'station credentials not cached');
       });
     }
+    if (auth.kind === 'certificate') this.#o.onCertificateAccepted?.(stationId);
     // Queued messages of an earlier connection (an outage, an LC restart) go before new ones.
     const owed = (await this.#o.offline?.owed(stationId).catch(() => true)) ?? false;
     const early: Buffer[] = [];
@@ -399,7 +435,7 @@ export class MemberConnections implements MemberLinkGate {
     return {
       accept: true,
       protocol: result.protocol,
-      verified: true,
+      proven: provenBy(auth),
       onAbandon: () => {
         // Runs once: the station left, or its websocket handshake failed (L7).
         if (settled) return;
@@ -437,14 +473,35 @@ export class MemberConnections implements MemberLinkGate {
         }
         const live = this.#open(
           { stationId, protocol: result.protocol, station, csms, early },
-          auth,
-          basic?.password,
-          request.relayHeaders,
+          request,
+          provenBy(auth),
         );
         if (owed) void live.session.csmsBack(csms);
         this.#afterCutOff(live);
       },
     };
+  }
+
+  /**
+   * What the controller itself takes as proven while the CSMS cannot be reached, for a station that
+   * connects and for one whose certificate counts no more. A certificate that counts (LC.081). The
+   * password the CSMS accepted before (LC.080). `refused`: the CSMS accepted another password before.
+   * Nothing is known: null where the operator admits such stations (LC.061), else `none` (LC.060).
+   */
+  async #provenOffline(
+    stationId: string,
+    { certificate, basic }: StationCredentials,
+  ): Promise<Proven | 'refused' | 'none'> {
+    const { offline } = this.#o;
+    if (offline === undefined) return 'none';
+    if (certificate !== undefined) return { what: 'certificate', by: 'controller' };
+    const cached =
+      basic === undefined
+        ? 'none'
+        : await offline.checkCached(stationId, basic.password).catch(() => 'none' as const);
+    if (cached === 'match') return { what: 'password', by: 'controller' };
+    if (cached === 'mismatch') return 'refused';
+    return offline.acceptWithoutAuth() ? null : 'none';
   }
 
   /**
@@ -457,7 +514,6 @@ export class MemberConnections implements MemberLinkGate {
    */
   async #admitOffline(
     request: AdmitRequest,
-    auth: CsmsAuth,
     pending: Pending,
     replaced: boolean,
   ): Promise<AdmitDecision | null> {
@@ -465,25 +521,19 @@ export class MemberConnections implements MemberLinkGate {
     const protocol = request.protocols[0];
     if (offline === undefined || protocol === undefined || protocol === 'ocpp1.6') return null;
     const { stationId } = request;
-    const basic = request.credentials.basic;
-    let verified = request.credentials.certificate !== undefined; // LC.081
-    if (!verified && basic !== undefined) {
-      const cached = await offline
-        .checkCached(stationId, basic.password)
-        .catch(() => 'none' as const);
-      if (cached === 'mismatch') {
-        return { accept: false, status: 401, reason: 'not the cached password', replaced };
-      }
-      verified = cached === 'match'; // LC.080
+    const proven = await this.#provenOffline(stationId, request.credentials);
+    if (proven === 'refused') {
+      return { accept: false, status: 401, reason: 'not the cached password', replaced };
     }
-    if (!verified && !offline.acceptWithoutAuth()) return null; // LC.060
+    if (proven === 'none') return null; // LC.060
+    const verified = proven !== null;
     if (this.#stale(stationId, pending) !== null) return null;
     this.#o.logger.info({ stationId, verified }, 'station admitted while the CSMS is unreachable');
     let settled = false;
     return {
       accept: true,
       protocol,
-      verified,
+      proven,
       onAbandon: () => {
         if (settled) return;
         settled = true;
@@ -503,12 +553,7 @@ export class MemberConnections implements MemberLinkGate {
           this.#o.states.move(stationId, 'closed');
           return;
         }
-        this.#open(
-          { stationId, protocol, station, early: [], verified },
-          auth,
-          basic?.password,
-          request.relayHeaders,
-        );
+        this.#open({ stationId, protocol, station, early: [], verified }, request, proven);
       },
     };
   }
@@ -517,22 +562,129 @@ export class MemberConnections implements MemberLinkGate {
    * The credentials of the CSMS socket: for a station that presented a valid client certificate
    * (profile 3, LC.081) the LC's own client certificate (LC.082), which the CSMS checks against
    * its member list (LC.083); else the station's Basic header as presented (profile 2, LC.050).
-   * A certificate station behind an LC without a valid client certificate waits (503).
+   * A certificate station behind an LC without a valid client certificate waits (503). In EVtivity
+   * mode the CSMS gets the password beside the certificate too and uses what the profile of the
+   * station asks for (safety rule S26).
    */
-  #authFor(request: AdmitRequest): CsmsAuth | 'no_client' | null {
-    if (request.credentials.certificate !== undefined) {
+  #authFor({ basic, certificate }: StationCredentials): CsmsAuth | 'no_client' | null {
+    if (certificate !== undefined) {
       const client = this.#o.lcClient?.() ?? null;
-      if (client === null) return 'no_client';
-      return {
-        kind: 'certificate',
-        cert: client.cert,
-        key: client.key,
-        ...(client.passphrase === undefined ? {} : { passphrase: client.passphrase }),
-      };
+      if (client !== null) {
+        return {
+          kind: 'certificate',
+          cert: client.cert,
+          key: client.key,
+          ...(client.passphrase === undefined ? {} : { passphrase: client.passphrase }),
+          ...(basic === undefined ? {} : { authorization: basic.header }),
+        };
+      }
+      if (basic === undefined) return 'no_client';
     }
-    const basic = request.credentials.basic;
-    if (basic !== undefined) return { kind: 'basic', header: basic.header };
-    return null;
+    return basic === undefined ? null : { kind: 'basic', header: basic.header };
+  }
+
+  /** The headers of a member's CSMS socket; a station never sends the one of its certificate itself. */
+  #headersFor(
+    { certificate }: StationCredentials,
+    auth: CsmsAuth,
+    relayHeaders: Record<string, string>,
+  ): Record<string, string> {
+    return this.#o.namesCertificates === true &&
+      certificate !== undefined &&
+      auth.kind === 'certificate'
+      ? { ...relayHeaders, [MEMBER_CERTIFICATE_HEADER]: certificate.fingerprint256 }
+      : relayHeaders;
+  }
+
+  /**
+   * The certificate a station signed in with counts no more, and it sent a password beside it, which
+   * nobody has checked yet: a revoked station may have sent any. Until the password is proven
+   * nothing the station sends is read. The CSMS proves it by accepting it, or refuses it (always on
+   * security profile 3) and the station is closed. While the CSMS cannot be reached, the same holds as
+   * for a station that connects now (`#offlineProof`); one that stays out then is closed and comes back
+   * by the normal way (safety rule S26).
+   */
+  async passwordOnly(stationId: string): Promise<void> {
+    const live = this.#live.get(stationId);
+    // Without a certificate it is done already, or on its way.
+    if (live === undefined || live.ended || live.sent.certificate === undefined) return;
+    const { basic } = live.sent;
+    if (basic === undefined) {
+      this.#end(live, 1008, 'credential no longer valid');
+      return;
+    }
+    // First of all: no later relay carries the certificate, whatever is proven.
+    live.sent = Object.freeze({ basic });
+    if (live.proven?.what === 'password') {
+      // The CSMS took the password alone, so an open connection stays. An attempt on its way may have
+      // the certificate (the controller has one of its own since): given up, and made again without.
+      if (!live.connecting) return;
+      live.generation++;
+      live.connecting = false;
+      void this.#reopen(live);
+      return;
+    }
+    const { station, protocol } = live.pair;
+    live.proven = null;
+    station.pause();
+    // An attempt on its way still has the certificate.
+    const generation = ++live.generation;
+    live.retry?.cancel();
+    live.retry = undefined;
+    live.attempt = 0;
+    live.connecting = true;
+    const { csms } = live;
+    if (csms !== undefined) {
+      live.csms = undefined;
+      closeSocket(csms, this.#o.scheduler, 1000, 'its certificate counts no more');
+      this.#o.onCsmsSocket?.(stationId, false);
+      this.#o.states.move(stationId, 'local_only');
+    }
+    const end = (code: number, reason: string): void => {
+      this.#o.logger.warn(
+        { stationId, reason },
+        'station closed: its certificate counts no more, and its password is not proven',
+      );
+      this.#end(live, code, reason);
+    };
+    const attempt = this.#o.credentials?.newAttempt();
+    const { result, auth }: Reopened = this.#isBlocked()
+      ? { result: { ok: false, reason: 'unreachable', error: 'CSMS connections blocked (LC.015)' } }
+      : await this.#connectLive(live);
+    if (this.#superseded(live, generation)) {
+      if (result.ok) closeSocket(result.socket, this.#o.scheduler, 1000, 'pair ended');
+      return;
+    }
+    if (result.ok) {
+      live.connecting = false;
+      this.#reopened(live, result.socket, auth, attempt);
+      this.#goesOn(live);
+      return;
+    }
+    this.#o.onCsmsFailure?.(failureText(result));
+    if (!unreachable(result)) {
+      if (result.reason === 'unauthorized' && attempt !== undefined)
+        await this.#notAccepted(stationId, attempt);
+      end(1000, 'CSMS refused the connection');
+      return;
+    }
+    const proven = await this.#provenOffline(stationId, live.sent);
+    if (this.#superseded(live, generation)) return;
+    live.connecting = false;
+    // A 1.6 station is never admitted unverified: it has its own offline mode (7.8).
+    if (proven === 'refused' || proven === 'none' || (proven === null && protocol === 'ocpp1.6')) {
+      end(CSMS_GONE_CLOSE, 'CSMS unreachable');
+      return;
+    }
+    live.proven = proven;
+    if (proven === null) live.session.unverified();
+    this.#goesOn(live);
+  }
+
+  /** From here on it is like any other station, with a CSMS connection or without one. */
+  #goesOn(live: Live): void {
+    if (live.csms === undefined && !live.ended) this.#withoutCsms(live);
+    if (!live.ended) live.pair.station.resume();
   }
 
   #onSocketError(stationId: string, socket: WebSocket): void {
@@ -544,20 +696,15 @@ export class MemberConnections implements MemberLinkGate {
     });
   }
 
-  #open(
-    pair: MemberPair,
-    auth: CsmsAuth,
-    password: string | undefined,
-    relayHeaders: Record<string, string>,
-  ): Live {
+  #open(pair: MemberPair, { credentials: sent, relayHeaders }: AdmitRequest, proven: Proven): Live {
     const { stationId, station } = pair;
     this.#o.states.move(stationId, pair.csms === undefined ? 'local_only' : 'bridged');
     const session = this.#o.createSession(pair);
     const live: Live = {
       pair,
       session,
-      auth,
-      password,
+      sent,
+      proven,
       relayHeaders,
       csms: pair.csms,
       ended: false,
@@ -616,6 +763,11 @@ export class MemberConnections implements MemberLinkGate {
     if (live.ended || live.csms !== socket) return;
     live.csms = undefined;
     this.#o.onCsmsSocket?.(live.pair.stationId, false);
+    this.#withoutCsms(live);
+  }
+
+  /** The station goes on without the CSMS, answered locally, until the CSMS is back. */
+  #withoutCsms(live: Live): void {
     const { stationId, protocol, station } = live.pair;
     const offline = this.#o.offline;
     if (offline === undefined) {
@@ -624,7 +776,9 @@ export class MemberConnections implements MemberLinkGate {
       return;
     }
     live.session.csmsLost();
-    this.#o.states.move(stationId, 'local_only');
+    if (this.#o.states.get(stationId) !== 'local_only') {
+      this.#o.states.move(stationId, 'local_only');
+    }
     if (protocol === 'ocpp1.6') {
       // 7.8: closed once its cut-off limit is in force; until then answered as in step 4.
       const cutOff = this.#o.cutOff;
@@ -656,25 +810,16 @@ export class MemberConnections implements MemberLinkGate {
       this.#scheduleReopen(live);
       return;
     }
-    const { stationId, protocol } = live.pair;
+    const { stationId } = live.pair;
     live.connecting = true;
     const generation = ++live.generation;
-    const attempt = live.password === undefined ? undefined : this.#o.credentials?.newAttempt();
-    const connect = this.#o.connect ?? connectCsms;
-    const result = await connect({
-      baseUrl: this.#o.csmsBaseUrl,
-      identity: stationId,
-      protocols: [protocol as 'ocpp2.1' | 'ocpp2.0.1' | 'ocpp1.6'],
-      ca: this.#o.csmsCa,
-      auth: live.auth,
-      handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
-      relayHeaders: live.relayHeaders,
-    });
-    live.connecting = false;
+    const attempt = live.sent.basic === undefined ? undefined : this.#o.credentials?.newAttempt();
+    const { result, auth } = await this.#connectLive(live);
     if (this.#superseded(live, generation)) {
       if (result.ok) closeSocket(result.socket, this.#o.scheduler, 1000, 'pair ended');
       return;
     }
+    live.connecting = false;
     if (!result.ok) {
       this.#o.onCsmsFailure?.(failureText(result));
       if (unreachable(result)) {
@@ -687,9 +832,7 @@ export class MemberConnections implements MemberLinkGate {
       }
       if (result.reason === 'unauthorized' && attempt !== undefined) {
         // LC.070, LC.094: the CSMS refused the station: close it and drop its cached credentials.
-        await this.#o.credentials?.rejected(stationId, attempt).catch((err: unknown) => {
-          this.#o.logger.error({ err, stationId }, 'cached credentials not removed');
-        });
+        await this.#notAccepted(stationId, attempt);
       }
       this.#o.logger.info(
         { stationId, ...failureFields(result) },
@@ -698,7 +841,44 @@ export class MemberConnections implements MemberLinkGate {
       this.#end(live, 1000, 'CSMS refused the connection');
       return;
     }
-    const socket = result.socket;
+    this.#reopened(live, result.socket, auth, attempt);
+  }
+
+  /** One attempt to open the CSMS socket of a pair, with the controller's certificate of now. */
+  async #connectLive(live: Live): Promise<Reopened> {
+    const auth = this.#authFor(live.sent);
+    if (auth === null || auth === 'no_client') {
+      const error = 'no valid controller client certificate';
+      return { result: { ok: false, reason: 'unreachable', error } };
+    }
+    const connect = this.#o.connect ?? connectCsms;
+    const result = await connect({
+      baseUrl: this.#o.csmsBaseUrl,
+      identity: live.pair.stationId,
+      protocols: [live.pair.protocol as OcppSubprotocol],
+      ca: this.#o.csmsCa(),
+      auth,
+      handshakeTimeoutMs: this.#o.handshakeTimeoutS() * 1000,
+      relayHeaders: this.#headersFor(live.sent, auth, live.relayHeaders),
+    });
+    return { result, auth };
+  }
+
+  /** The CSMS refused the password of this attempt: it leaves the cache (LC.051, LC.094). */
+  async #notAccepted(stationId: string, attempt: number): Promise<void> {
+    await this.#o.credentials?.rejected(stationId, attempt).catch((err: unknown) => {
+      this.#o.logger.error({ err, stationId }, 'cached credentials not removed');
+    });
+  }
+
+  /** The CSMS accepted the pair again. */
+  #reopened(
+    live: Live,
+    socket: WebSocket,
+    auth: CsmsAuth | undefined,
+    attempt: number | undefined,
+  ): void {
+    const { stationId } = live.pair;
     this.#onSocketError(stationId, socket);
     if (this.#o.isMember !== undefined && !this.#o.isMember(stationId)) {
       closeSocket(socket, this.#o.scheduler, 1000, 'no longer a member');
@@ -711,9 +891,11 @@ export class MemberConnections implements MemberLinkGate {
       return;
     }
     live.attempt = 0;
-    if (live.password !== undefined && attempt !== undefined) {
+    if (auth !== undefined) live.proven = provenBy(auth);
+    const { basic } = live.sent;
+    if (live.proven?.what === 'password' && basic !== undefined && attempt !== undefined) {
       // LC.066: the credentials the CSMS accepted now go into the cache (refreshed when cached).
-      this.#o.credentials?.accepted(stationId, live.password, attempt).catch((err: unknown) => {
+      this.#o.credentials?.accepted(stationId, basic.password, attempt).catch((err: unknown) => {
         this.#o.logger.error({ err, stationId }, 'station credentials not cached');
       });
     }

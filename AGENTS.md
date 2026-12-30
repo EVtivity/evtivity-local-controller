@@ -17,7 +17,7 @@ npm run lint          # ESLint (typescript-eslint on the TypeScript 6 API)
 npm run format:check  # Prettier
 npm test              # Vitest unit tests, source guards and the requirement list check
 npm run test:integration -- test/integration/<file>.test.ts  # one integration file at a time
-npx tsx test/mutation/<offline|zone|firmware|native|universal|conformance-fixes>.ts  # mutation checks of the safety tests
+npx tsx test/mutation/<offline|zone|firmware|native|universal|certificates|conformance-fixes>.ts  # mutation checks of the safety tests
 MUTATION_MODE=universal npx tsx test/mutation/zone.ts  # only the mode-specific mutations, against that mode's tests
 npm run test:load     # store load test, run in the image: docker build --target loadtest
 npm run test:scripts  # shell tests of scripts/ and docker/updater/

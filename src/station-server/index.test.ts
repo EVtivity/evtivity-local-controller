@@ -1,6 +1,7 @@
 // Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { execFile } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
@@ -14,6 +15,7 @@ import {
   StationServer,
   clientAuthUsage,
   parseBasic,
+  VIA,
   relayedHeaders,
   sharedProtocols,
   stationIdFromUrl,
@@ -122,7 +124,7 @@ describe('the station TLS server', () => {
         return Promise.resolve({
           accept: true,
           protocol: request.protocols[0] ?? 'ocpp2.1',
-          verified: true,
+          proven: { what: 'password', by: 'csms' } as const,
           onOpen: () => undefined,
           onAbandon: () => undefined,
         });
@@ -191,14 +193,17 @@ describe('the station TLS server', () => {
       headers: { 'X-Evtivity-Simulator': 'css', 'X-Other': 'x' },
     });
     expect(result.ok).toBe(true);
-    expect(admitted[0]?.relayHeaders).toEqual({ 'x-evtivity-simulator': 'css' });
+    expect(admitted[0]?.relayHeaders).toEqual({
+      'x-evtivity-simulator': 'css',
+      via: '1.1 evtivity-local-controller',
+    });
     if (result.ok) result.socket.close();
   });
 
   it('LCD-72 relays nothing without the header', async () => {
     await start();
     const result = await connectStation({ port, id: 'CS01', ca: pki.caCert, password: 'secret' });
-    expect(admitted[0]?.relayHeaders).toEqual({});
+    expect(admitted[0]?.relayHeaders).toEqual({ via: '1.1 evtivity-local-controller' });
     if (result.ok) result.socket.close();
   });
 
@@ -458,7 +463,7 @@ describe('the station TLS server', () => {
                 ? {
                     accept: true as const,
                     protocol: request.protocols[0] ?? 'ocpp2.1',
-                    verified,
+                    proven: verified ? ({ what: 'password', by: 'csms' } as const) : null,
                     onOpen: () => undefined,
                     onAbandon: () => undefined,
                   }
@@ -505,7 +510,7 @@ describe('the station TLS server', () => {
               ? {
                   accept: true as const,
                   protocol: request.protocols[0] ?? 'ocpp2.1',
-                  verified: true,
+                  proven: { what: 'password', by: 'csms' } as const,
                   onOpen: () => undefined,
                   onAbandon: () => undefined,
                 }
@@ -528,17 +533,20 @@ describe('the station TLS server', () => {
 });
 
 describe('relayedHeaders (LCD-72)', () => {
-  it('keeps only the simulator marker, a single visible ASCII value within the cap', () => {
+  it('adds its own Via and keeps only the simulator marker, a single visible ASCII value within the cap', () => {
     expect(relayedHeaders({ 'x-evtivity-simulator': 'css', 'x-other': 'y' })).toEqual({
       'x-evtivity-simulator': 'css',
+      via: VIA,
     });
     expect(relayedHeaders({ 'x-evtivity-simulator': 'a'.repeat(64) })).toEqual({
       'x-evtivity-simulator': 'a'.repeat(64),
+      via: VIA,
     });
-    expect(relayedHeaders({ 'x-evtivity-simulator': 'a'.repeat(65) })).toEqual({});
-    expect(relayedHeaders({ 'x-evtivity-simulator': 'c s' })).toEqual({});
-    expect(relayedHeaders({ 'x-evtivity-simulator': '' })).toEqual({});
-    expect(relayedHeaders({})).toEqual({});
+    expect(relayedHeaders({ 'x-evtivity-simulator': 'a'.repeat(65) })).toEqual({ via: VIA });
+    expect(relayedHeaders({ 'x-evtivity-simulator': 'c s' })).toEqual({ via: VIA });
+    expect(relayedHeaders({ 'x-evtivity-simulator': '' })).toEqual({ via: VIA });
+    expect(relayedHeaders({ via: '1.1 forged' })).toEqual({ via: VIA });
+    expect(relayedHeaders({})).toEqual({ via: VIA });
   });
 });
 
@@ -568,6 +576,10 @@ describe('a trust change while the CSMS side opens (profile 3 plan, P5)', () => 
         csoName: '',
         denied,
         profileOf: () => 3,
+        namesOf: (id: string) => new Set([id]),
+        blocked: new Set(),
+        csmsDecides: false,
+        csmsAuthorities: new Set(),
       }),
       isMember: () => true,
       admit: (request) =>
@@ -577,7 +589,7 @@ describe('a trust change while the CSMS side opens (profile 3 plan, P5)', () => 
             resolve({
               accept: true,
               protocol: request.protocols[0] ?? 'ocpp2.1',
-              verified: true,
+              proven: { what: 'password', by: 'csms' } as const,
               onOpen: () => opened.push(request.stationId),
               onAbandon: () => abandoned.push(request.stationId),
             });
@@ -610,6 +622,161 @@ describe('a trust change while the CSMS side opens (profile 3 plan, P5)', () => 
       await waitFor(() => abandoned.length === 1, 'the admission to be abandoned');
       expect(opened).toEqual([]);
       expect(server.recheck()).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe('the request for a client certificate', () => {
+  const pki = createTestPki();
+  afterAll(() => {
+    rmSync(pki.dir, { recursive: true, force: true });
+  });
+
+  it('goes out only while there is a CA to check it with', async () => {
+    const port = await freePort();
+    const server = new StationServer({
+      host: '127.0.0.1',
+      port,
+      path: '/ocpp',
+      tls: { cert: pki.lcServerCert, key: pki.lcServerKey },
+      isMember: () => true,
+      admit: () => Promise.resolve({ accept: false, status: 401, reason: 'not under test' }),
+      logger: memoryLogger().logger,
+    });
+    await server.start();
+    /** Whether the handshake has a CertificateRequest. */
+    const asks = async (): Promise<boolean> =>
+      new Promise((resolve, reject) => {
+        execFile(
+          'openssl',
+          ['s_client', '-connect', `127.0.0.1:${String(port)}`, '-tls1_2', '-msg'],
+          { encoding: 'utf8' },
+          (_err, out) => {
+            if (!out.includes('BEGIN CERTIFICATE')) reject(new Error('no handshake'));
+            else resolve(out.includes('CertificateRequest'));
+          },
+        ).stdin?.end();
+      });
+    try {
+      expect(await asks()).toBe(false);
+      server.setClientCa(pki.caCert);
+      expect(await asks()).toBe(true);
+      server.setClientCa(undefined);
+      expect(await asks()).toBe(false);
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe('guesses beside a certificate in EVtivity mode (S26)', () => {
+  const pki = createTestPki();
+  afterAll(() => {
+    rmSync(pki.dir, { recursive: true, force: true });
+  });
+  /** `authority`: the CSMS signs with the test CA. The CSMS here knows one password for each station. */
+  async function serve(o: { profile3?: string[] } = {}) {
+    const port = await freePort();
+    const heard: { stationId: string; password: string | undefined; certificate: boolean }[] = [];
+    const server = new StationServer({
+      host: '127.0.0.1',
+      port,
+      path: '/ocpp',
+      tls: { cert: pki.lcServerCert, key: pki.lcServerKey, clientCa: pki.caCert },
+      trust: () => ({
+        cas: [new X509Certificate(pki.caCert)],
+        csoName: '',
+        denied: new Set(),
+        profileOf: () => 2,
+        namesOf: (id: string) => new Set([id]),
+        blocked: new Set(),
+        csmsDecides: true,
+        csmsAuthorities: new Set(),
+      }),
+      isMember: () => true,
+      admit: ({ stationId, credentials, protocols }) => {
+        const { basic, certificate } = credentials;
+        heard.push({
+          stationId,
+          password: basic?.password,
+          certificate: certificate !== undefined,
+        });
+        const right =
+          o.profile3?.includes(stationId) === true
+            ? certificate !== undefined
+            : basic?.password === 'right';
+        return Promise.resolve(
+          right
+            ? {
+                accept: true as const,
+                protocol: protocols[0] ?? 'ocpp2.1',
+                // As the member connections say it: with both nobody knows which one was taken.
+                proven: {
+                  what: certificate === undefined ? 'password' : 'either',
+                  by: 'csms',
+                } as const,
+                onOpen: () => undefined,
+                onAbandon: () => undefined,
+              }
+            : { accept: false as const, status: 401 as const, reason: 'refused' },
+        );
+      },
+      logger: memoryLogger().logger,
+    });
+    await server.start();
+    const connect = async (id: string, password: string, cert = pki.station(id)) => {
+      const result = await connectStation({ port, id, ca: pki.caCert, password, cert });
+      return result.ok ? 101 : result.status;
+    };
+    return { server, connect, heard };
+  }
+
+  it.each([
+    ['that counts', () => pki.station('CS01')],
+    ['that does not', () => pki.rogueStation('CS09')],
+  ])('reach the limit with a certificate %s', async (_name, cert) => {
+    const { server, connect, heard } = await serve();
+    try {
+      for (let i = 0; i < DEFAULT_ADDRESS_LIMITS.failuresPerPair; i++) {
+        expect(await connect('CS01', `guess ${String(i)}`, cert())).toBe(401);
+      }
+      const last = await connect('CS01', 'right', cert());
+      // Beside a certificate that counts, that one goes on alone; no password is heard any more.
+      expect(last).toBe(_name === 'that counts' ? 401 : 429);
+      expect(heard.filter((h) => h.password !== undefined)).toHaveLength(
+        DEFAULT_ADDRESS_LIMITS.failuresPerPair,
+      );
+      // Another charger behind the same address still gets in.
+      expect(await connect('CS02', 'right')).toBe(101);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('never lock a charger out that signs in with its certificate', async () => {
+    const { server, connect, heard } = await serve({ profile3: ['CS01'] });
+    try {
+      for (let i = 0; i < DEFAULT_ADDRESS_LIMITS.failuresPerPair; i++) {
+        expect(await connect('CS01', `guess ${String(i)}`, pki.rogueStation('CS01'))).toBe(401);
+      }
+      expect(await connect('CS01', 'whatever')).toBe(101);
+      expect(heard.at(-1)).toEqual({
+        stationId: 'CS01',
+        password: undefined,
+        certificate: true,
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('are not trusted after a sign-in with the certificate beside them', async () => {
+    const { server, connect } = await serve({ profile3: ['CS01'] });
+    try {
+      expect(await connect('CS01', 'wrong')).toBe(101);
+      expect(await server.trust.matches('127.0.0.1', 'CS01', 'wrong')).toBe(false);
     } finally {
       await server.stop();
     }

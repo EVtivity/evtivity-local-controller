@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -31,12 +31,16 @@ export interface TestPki {
   rogueStation(id: string): { cert: string; key: string };
   /** The rogue CA certificate (a second CA for a CA change). */
   rogueCaCert: string;
+  /** A CSMS server certificate the second CA signed. */
+  rogueCsms(): { cert: string; key: string };
   /** The root CA again, same key and subject, with pathlen 0: it may issue end certificates only. */
   rootPathLenZeroCert: string;
   /** An issuing CA under the root CA (pathlen 0). */
   intermediateCaCert: string;
   /** A station certificate the intermediate CA issued; `cert` holds the leaf, then the intermediate. */
   intermediateStation(id: string): { cert: string; key: string };
+  /** The same of another issuing CA under the same root. */
+  sisterStation(id: string): { cert: string; key: string };
   /** A station certificate signed by an end certificate (no CA); `cert` holds both. */
   stationUnderNonCa(id: string): { cert: string; key: string };
   /**
@@ -53,6 +57,11 @@ export interface TestPki {
       serverAuthOnly?: boolean;
     },
   ): { cert: string; key: string };
+  /** Signs a CSR as a CSMS does, valid one day. */
+  signCsr(
+    csr: string,
+    o: { ca: 'ca' | 'rogue' | 'inter'; extensions: string; subject?: string },
+  ): string;
   /** Writes a private key file encrypted as PKCS#8 with the passphrase; returns its path. */
   encryptedKeyFile(keyPem: string, passphrase: string, name: string): string;
   /** File paths of everything above. */
@@ -233,6 +242,7 @@ export function createTestPki(lcIdentity = 'LC01'): TestPki {
   );
   issue(dir, 'lcclient', lcIdentity, 'ca', [], false);
   const read = (file: string): string => readFileSync(join(dir, file), 'utf8');
+  let signed = 0;
   const stations = new Map<string, { cert: string; key: string }>();
   const station = (id: string, caName: 'ca' | 'rogue'): { cert: string; key: string } => {
     const name = `${caName}-station-${id}`;
@@ -257,6 +267,10 @@ export function createTestPki(lcIdentity = 'LC01'): TestPki {
     station: (id) => station(id, 'ca'),
     rogueStation: (id) => station(id, 'rogue'),
     rogueCaCert: read('rogue.crt'),
+    rogueCsms() {
+      issue(dir, 'roguecsms', 'localhost', 'rogue', localSans, true);
+      return { cert: read('roguecsms.crt'), key: read('roguecsms.key') };
+    },
     intermediateCaCert: read('inter.crt'),
     rootPathLenZeroCert: (() => {
       openssl(dir, [
@@ -283,6 +297,38 @@ export function createTestPki(lcIdentity = 'LC01'): TestPki {
       const name = `inter-station-${id}`;
       issue(dir, name, id, 'inter', [], false);
       return { cert: read(`${name}.crt`) + read('inter.crt'), key: read(`${name}.key`) };
+    },
+    sisterStation(id) {
+      if (!existsSync(join(dir, 'sister.crt'))) {
+        intermediate(dir, 'sister', 'Test Sister CA', 'ca');
+      }
+      const name = `sister-station-${id}`;
+      issue(dir, name, id, 'sister', [], false);
+      return { cert: read(`${name}.crt`) + read('sister.crt'), key: read(`${name}.key`) };
+    },
+    signCsr(csr, o) {
+      const name = `signed-${String(++signed)}`;
+      writeFileSync(join(dir, `${name}.csr`), csr);
+      writeFileSync(join(dir, `${name}.ext`), o.extensions);
+      openssl(dir, [
+        'x509',
+        '-req',
+        '-in',
+        `${name}.csr`,
+        '-CA',
+        `${o.ca}.crt`,
+        '-CAkey',
+        `${o.ca}.key`,
+        '-CAcreateserial',
+        '-days',
+        '1',
+        '-extfile',
+        `${name}.ext`,
+        ...(o.subject === undefined ? [] : ['-subj', o.subject]),
+        '-out',
+        `${name}.crt`,
+      ]);
+      return read(`${name}.crt`);
     },
     stationUnderNonCa(id) {
       const name = `notca-station-${id}`;

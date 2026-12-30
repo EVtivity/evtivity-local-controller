@@ -38,11 +38,13 @@ export function oid(dotted: string): Buffer {
 /** Characters a PrintableString takes (RFC 5280 appendix B); others go as UTF8String. */
 const PRINTABLE = /^[A-Za-z0-9 '()+,\-./:=?]*$/;
 
-/** A name with one common name. */
-export function commonName(value: string): Buffer {
-  return seq(
-    set(seq(oid('2.5.4.3'), tlv(PRINTABLE.test(value) ? 0x13 : 0x0c, Buffer.from(value, 'utf8')))),
-  );
+const attribute = (type: string, value: string): Buffer =>
+  set(seq(oid(type), tlv(PRINTABLE.test(value) ? 0x13 : 0x0c, Buffer.from(value, 'utf8'))));
+
+/** A name with one common name, and an organization before it when there is one. */
+export function commonName(value: string, organization = ''): Buffer {
+  const name = attribute('2.5.4.3', value);
+  return organization === '' ? seq(name) : seq(attribute('2.5.4.10', organization), name);
 }
 
 /** The bytes as one PEM block. */

@@ -15,6 +15,7 @@
 // passes through.
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -182,5 +183,41 @@ describe('the controller against the real CSMS (plan 13)', () => {
       '2026-12-15T12:00:00.000Z',
     );
     expect(Number(sessions[0]?.['energy_delivered_wh'])).toBe(10_000);
+  }, 120_000);
+
+  it('gets its certificate from the CSMS, and lets in a charger with one until it is revoked', async () => {
+    if (lc === undefined) throw new Error('no controller');
+    const { deviceModel, stationPort } = lc.controller;
+    expect(await command({ cmd: 'install', stationId: 'LC01' })).toMatchObject({ state: 'done' });
+    expect(deviceModel.value('SecurityCtrlr', 'SecurityProfile')).toBe('3');
+    expect(await command({ cmd: 'station', stationId: 'LC01' })).toMatchObject({
+      online: true,
+      profile: 3,
+      certificate: expect.any(String) as unknown,
+    });
+
+    const { cert, key, told } = await command({ cmd: 'identity', stationId: 'CS01' });
+    expect(told).toBe(1);
+    const own = { cert: String(cert), key: String(key) };
+    const connect = () =>
+      connectStation({ port: stationPort, id: 'CS01', ca: pki.caCert, cert: own });
+    const station = await connect();
+    if (!station.ok) throw new Error(`the member did not connect: ${String(station.status)}`);
+    await waitFor(
+      () => lc?.controller.members.session('CS01')?.mode() === 'online',
+      'the member to be relayed',
+      30_000,
+    );
+    // The CSMS knows the charger by its own certificate, on the connection of the controller.
+    expect(await command({ cmd: 'station', stationId: 'CS01' })).toEqual({
+      online: true,
+      profile: 3,
+      certificate: new X509Certificate(own.cert).fingerprint256,
+    });
+
+    const closed = new Promise((done) => station.socket.once('close', done));
+    expect(await command({ cmd: 'revoke', stationId: 'CS01' })).toEqual({ revoked: 1, told: 1 });
+    await closed;
+    expect(await connect()).toMatchObject({ ok: false, status: 401 });
   }, 120_000);
 });

@@ -1,6 +1,7 @@
 // Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { OWNED_KEYS, ownedKey } from '../lib/csms-owner.js';
 import type {
   GetReportRequest,
   GetVariablesRequest,
@@ -120,12 +121,44 @@ export class DeviceModel {
 
   /** A stored LC value outside the OCPP variables (zone configuration hash, member list). */
   internal(key: `lc:${string}`): string | undefined {
-    return this.#values.get(key);
+    return this.#values.get(this.#place(key));
+  }
+
+  #owner: string | undefined;
+
+  /** The CSMS whose values (`OWNED_KEYS`) are read and written from now on (`takeOwnership`). */
+  own(owner: string): void {
+    this.#owner = owner;
+  }
+
+  /** The present CSMS; throws before it is named. */
+  owner(): string {
+    if (this.#owner === undefined) throw new Error('the owner is not known yet');
+    return this.#owner;
+  }
+
+  /** Where a value is stored: one that belongs to a CSMS under its owner, and never without one. */
+  #place(key: string): string {
+    if (!OWNED_KEYS.has(key)) return key;
+    if (this.#owner === undefined) throw new Error(`${key} was used before its owner is known`);
+    return ownedKey(key, this.#owner);
+  }
+
+  /** Every stored value by its place, for `takeOwnership` alone (a source guard). */
+  stored(): ReadonlyMap<string, string> {
+    return this.#values;
+  }
+
+  /** Writes values by their place, for `takeOwnership` alone (a source guard). */
+  async store(entries: Record<string, string>): Promise<void> {
+    await this.#store.setConfig(entries);
+    for (const [key, value] of Object.entries(entries)) this.#values.set(key, value);
   }
 
   async setInternal(entries: Record<`lc:${string}`, string>): Promise<void> {
-    await this.#store.setConfig(entries);
-    for (const [key, value] of Object.entries(entries)) this.#values.set(key, value);
+    await this.store(
+      Object.fromEntries(Object.entries(entries).map(([key, v]) => [this.#place(key), v])),
+    );
     for (const listener of this.#listeners) listener(Object.keys(entries));
   }
 
@@ -247,7 +280,8 @@ export class DeviceModel {
       }
       writes[variableKey(def)] = def.storedValue?.(req.attributeValue) ?? req.attributeValue;
       if (def.alsoStore !== undefined) {
-        const { key, value } = def.alsoStore;
+        const { value } = def.alsoStore;
+        const key = this.#place(def.alsoStore.key);
         writes[key] = value(req.attributeValue, writes[key] ?? this.#values.get(key));
       }
       return {

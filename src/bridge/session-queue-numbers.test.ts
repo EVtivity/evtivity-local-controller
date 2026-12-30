@@ -60,6 +60,7 @@ const queueStore = (): QueueStore => ({
   queuedSummary: () => commit(core.queuedSummary()),
   queuedCount: (...a) => commit(core.queuedCount(...a)),
   releaseHeld: (...a) => commit(core.releaseHeld(...a)),
+  releaseFormer: (...a) => commit(core.releaseFormer(...a)),
   deleteQueued: (...a) => commit(core.deleteQueued(...a)),
 });
 

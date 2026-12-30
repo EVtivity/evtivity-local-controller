@@ -1,6 +1,7 @@
 // Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
+import { NOTED, NOTE_KEY, ownerByNote } from '../lib/csms-owner.js';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3-multiple-ciphers';
 import type { Database as Db } from 'better-sqlite3-multiple-ciphers';
@@ -470,28 +471,37 @@ export class StoreCore {
         .get(this.#lastSeq, stationId) as { next: number };
       this.#lastSeq = next;
       db.prepare(
-        'INSERT INTO offline_queue (station_id, seq, action, payload, enqueued_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(stationId, next, action, payload, now);
+        'INSERT INTO offline_queue (station_id, seq, action, payload, enqueued_at, owner) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(stationId, next, action, payload, now, this.#owner);
       return next;
     });
   }
 
   /** The oldest messages still to deliver; held rows (E13, LCD-49) are skipped. */
   peekQueue(stationId: string, limit: number): QueuedMessage[] {
-    return this.#queueRows(stationId, limit, 0);
+    return this.#queueRows(stationId, limit, 'owner = ? AND held = 0');
   }
 
   /** The oldest held messages of a station, for the operator's export. */
-  peekHeld(stationId: string, limit: number): QueuedMessage[] {
-    return this.#queueRows(stationId, limit, 1);
+  peekHeld(stationId: string, limit: number, withOthers = false): QueuedMessage[] {
+    return this.#queueRows(stationId, limit, this.#stuck(withOthers));
   }
 
-  #queueRows(stationId: string, limit: number, held: 0 | 1): QueuedMessage[] {
+  /**
+   * What the drain never sends by itself: the held rows of the present owner. `withOthers`, for the
+   * operator at the controller alone: also every message that waits for a CSMS before. Takes the owner
+   * as its one parameter.
+   */
+  #stuck(withOthers: boolean): string {
+    return withOthers ? '(held = 1 OR owner <> ?)' : '(owner = ? AND held = 1)';
+  }
+
+  #queueRows(stationId: string, limit: number, which: string): QueuedMessage[] {
     const rows = this.#full
       .prepare(
-        'SELECT station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at FROM offline_queue WHERE station_id = ? AND held = ? ORDER BY seq LIMIT ?',
+        `SELECT station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at FROM offline_queue WHERE station_id = ? AND ${which} ORDER BY seq LIMIT ?`,
       )
-      .all(stationId, held, limit) as {
+      .all(stationId, this.#owner, limit) as {
       station_id: string;
       seq: number;
       action: string;
@@ -518,12 +528,13 @@ export class StoreCore {
    * both keep each station's order. A message both have is there once.
    *
    * Reads named columns of `offline_queue` only, whatever the schema version: later migrations keep
-   * them. Messages of another CSMS (`csmsKey`) come as held ones, which go out only on request.
+   * them. Every message keeps its owner, by the note of that version when it had none. `others`: some
+   * wait for another CSMS than the present one, and stay for the operator.
    * `now` is false when the store was taken over before; the result is the one of that time.
    */
   adoptQueue(
     file: string,
-    o: { name: string; csmsKey: string; later: boolean },
+    o: { name: string; owner: string; identity: string; later: boolean },
   ): { taken: number; held: boolean; now: boolean } {
     this.#fullCommit.flush();
     const db = this.#full;
@@ -536,10 +547,19 @@ export class StoreCore {
     db.prepare(`ATTACH DATABASE ? AS aside KEY "x'${this.#key.toString('hex')}'"`).run(file);
     try {
       return db.transaction(() => {
-        const csms = (schema: 'main' | 'aside'): unknown =>
-          db.prepare(`SELECT value FROM ${schema}.config WHERE key = ?`).pluck().get(o.csmsKey);
-        const held = csms('aside') !== csms('main');
-        const columns = 'station_id, action, payload, enqueued_at, attempts, next_attempt_at, held';
+        const note = db
+          .prepare('SELECT value FROM aside.config WHERE key = ?')
+          .pluck()
+          .get(NOTE_KEY) as string | undefined;
+        const has = db
+          .prepare(
+            "SELECT count(*) FROM pragma_table_info('offline_queue', 'aside') WHERE name = 'owner'",
+          )
+          .pluck()
+          .get() as number;
+        const owner = has > 0 ? 'owner' : `'${NOTED}${(note ?? '').replaceAll("'", "''")}'`;
+        const columns =
+          'station_id, action, payload, enqueued_at, attempts, next_attempt_at, held, owner';
         db.exec(`CREATE TEMP TABLE merged AS
           SELECT ${columns}, row_number() OVER (PARTITION BY station_id ORDER BY part, seq) AS place
           FROM (
@@ -550,11 +570,30 @@ export class StoreCore {
                 AND other.payload = own.payload)
             UNION ALL
             SELECT ${o.later ? '0' : '1'}, seq, station_id, action, payload, enqueued_at, attempts,
-              next_attempt_at, ${held ? '1' : 'held'} FROM aside.offline_queue)`);
+              next_attempt_at, held, ${owner} FROM aside.offline_queue)`);
         db.exec('DELETE FROM main.offline_queue');
         db.exec(`INSERT INTO main.offline_queue (seq, ${columns})
           SELECT place, ${columns} FROM temp.merged`);
         db.exec('DROP TABLE temp.merged');
+        for (const text of db
+          .prepare(
+            "SELECT DISTINCT owner FROM main.offline_queue WHERE owner = '' OR owner LIKE ? || '%'",
+          )
+          .pluck()
+          .all(NOTED) as string[])
+          db.prepare('UPDATE main.offline_queue SET owner = ? WHERE owner = ?').run(
+            ownerByNote(text.slice(NOTED.length), o.identity) ?? o.owner,
+            text,
+          );
+        const held =
+          (db
+            .prepare(
+              `SELECT count(*) FROM main.offline_queue AS own WHERE owner <> ? AND EXISTS (
+                SELECT 1 FROM aside.offline_queue AS other WHERE other.station_id = own.station_id
+                  AND other.payload = own.payload AND other.enqueued_at = own.enqueued_at)`,
+            )
+            .pluck()
+            .get(o.owner) as number) > 0;
         const taken = db
           .prepare('SELECT count(*) FROM aside.offline_queue')
           .pluck()
@@ -590,20 +629,53 @@ export class StoreCore {
     });
   }
 
-  /** Holds every waiting row (the CSMS changed); resolves with how many. */
-  holdAllQueued(): Promise<number> {
-    return this.#fullCommit.submit(
-      (db) => db.prepare('UPDATE offline_queue SET held = 1 WHERE held = 0').run().changes,
-    );
+  /** The CSMS whose messages are queued and read (`csmsOwner`); a row of another one never goes out. */
+  #owner = '';
+
+  /**
+   * Names the present owner, at the start. Rows of a store from before the owner get theirs by the
+   * note of that version, or the present one without a note.
+   */
+  ownQueue(owner: string, identity: string): Promise<void> {
+    this.#owner = owner;
+    return this.#fullCommit.submit((db) => {
+      const noted = db
+        .prepare("SELECT DISTINCT owner FROM offline_queue WHERE owner = '' OR owner LIKE ? || '%'")
+        .pluck()
+        .all(NOTED) as string[];
+      const set = db.prepare('UPDATE offline_queue SET owner = ? WHERE owner = ?');
+      for (const text of noted)
+        set.run(ownerByNote(text.slice(NOTED.length), identity) ?? owner, text);
+    });
+  }
+
+  /** The messages that wait for a CSMS before, by it and station. The drain never sends them. */
+  formerSummary(): (HeldSummary & { owner: string })[] {
+    const rows = this.#full
+      .prepare(
+        'SELECT owner, station_id, count(*) AS n, min(enqueued_at) AS oldest FROM offline_queue WHERE owner <> ? GROUP BY owner, station_id ORDER BY owner, station_id',
+      )
+      .all(this.#owner) as { owner: string; station_id: string; n: number; oldest: number }[];
+    return rows.map((r) => ({
+      owner: r.owner,
+      stationId: r.station_id,
+      count: r.n,
+      oldestAt: r.oldest,
+    }));
+  }
+
+  /** The operator gives the messages of one CSMS before to the present one. Resolves per station. */
+  releaseFormer(owner: string): Promise<{ stationId: string; count: number }[]> {
+    return this.#release('owner = ?', [owner]);
   }
 
   /** The held rows per station, sorted by station id (the HeldMessages snapshot). */
   heldSummary(): HeldSummary[] {
     const rows = this.#full
       .prepare(
-        'SELECT station_id, count(*) AS n, min(enqueued_at) AS oldest FROM offline_queue WHERE held = 1 GROUP BY station_id ORDER BY station_id',
+        `SELECT station_id, count(*) AS n, min(enqueued_at) AS oldest FROM offline_queue WHERE ${this.#stuck(false)} GROUP BY station_id ORDER BY station_id`,
       )
-      .all() as { station_id: string; n: number; oldest: number }[];
+      .all(this.#owner) as { station_id: string; n: number; oldest: number }[];
     return rows.map((r) => ({ stationId: r.station_id, count: r.n, oldestAt: r.oldest }));
   }
 
@@ -614,9 +686,9 @@ export class StoreCore {
   queuedSummary(): { stationId: string; count: number }[] {
     const rows = this.#full
       .prepare(
-        "SELECT station_id, count(*) AS n FROM offline_queue WHERE action = 'TransactionEvent' GROUP BY station_id ORDER BY station_id LIMIT 200",
+        "SELECT station_id, count(*) AS n FROM offline_queue WHERE owner = ? AND action = 'TransactionEvent' GROUP BY station_id ORDER BY station_id LIMIT 200",
       )
-      .all() as { station_id: string; n: number }[];
+      .all(this.#owner) as { station_id: string; n: number }[];
     return rows.map((r) => ({ stationId: r.station_id, count: r.n }));
   }
 
@@ -625,9 +697,9 @@ export class StoreCore {
     return (
       this.#full
         .prepare(
-          "SELECT count(*) AS n FROM offline_queue WHERE station_id = ? AND action = 'TransactionEvent'",
+          "SELECT count(*) AS n FROM offline_queue WHERE owner = ? AND station_id = ? AND action = 'TransactionEvent'",
         )
-        .get(stationId) as { n: number }
+        .get(this.#owner, stationId) as { n: number }
     ).n;
   }
 
@@ -636,17 +708,23 @@ export class StoreCore {
    * or all), so the drain sends them again. Resolves with the released count per station.
    */
   releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]> {
+    const station = stationId === null ? '' : ' AND station_id = ?';
+    return this.#release(`${this.#stuck(false)}${station}`, [
+      this.#owner,
+      ...(stationId === null ? [] : [stationId]),
+    ]);
+  }
+
+  #release(filter: string, args: string[]): Promise<{ stationId: string; count: number }[]> {
     return this.#fullCommit.submit((db) => {
-      const filter = stationId === null ? '' : ' AND station_id = ?';
-      const args = stationId === null ? [] : [stationId];
       const counts = db
         .prepare(
-          `SELECT station_id, count(*) AS n FROM offline_queue WHERE held = 1${filter} GROUP BY station_id ORDER BY station_id`,
+          `SELECT station_id, count(*) AS n FROM offline_queue WHERE ${filter} GROUP BY station_id ORDER BY station_id`,
         )
         .all(...args) as { station_id: string; n: number }[];
       db.prepare(
-        `UPDATE offline_queue SET held = 0, attempts = 0, next_attempt_at = 0 WHERE held = 1${filter}`,
-      ).run(...args);
+        `UPDATE offline_queue SET held = 0, attempts = 0, next_attempt_at = 0, owner = ? WHERE ${filter}`,
+      ).run(this.#owner, ...args);
       return counts.map((r) => ({ stationId: r.station_id, count: r.n }));
     });
   }
@@ -693,13 +771,13 @@ export class StoreCore {
     });
   }
 
-  /** Deletes the named rows that are still held; resolves with how many went. */
+  /** Deletes the named rows that the drain still never sends; resolves with how many went. */
   deleteHeld(rows: { stationId: string; seq: number }[]): Promise<number> {
     return this.#fullCommit.submit((db) => {
       const del = db.prepare(
-        'DELETE FROM offline_queue WHERE station_id = ? AND seq = ? AND held = 1',
+        `DELETE FROM offline_queue WHERE station_id = ? AND seq = ? AND ${this.#stuck(true)}`,
       );
-      return rows.reduce((n, r) => n + del.run(r.stationId, r.seq).changes, 0);
+      return rows.reduce((n, r) => n + del.run(r.stationId, r.seq, this.#owner).changes, 0);
     });
   }
 
@@ -714,7 +792,9 @@ export class StoreCore {
   /** The messages still to deliver; held rows are copies, not part of the queue. */
   queueDepth(): number {
     return (
-      this.#full.prepare('SELECT count(*) AS n FROM offline_queue WHERE held = 0').get() as {
+      this.#full
+        .prepare('SELECT count(*) AS n FROM offline_queue WHERE owner = ? AND held = 0')
+        .get(this.#owner) as {
         n: number;
       }
     ).n;

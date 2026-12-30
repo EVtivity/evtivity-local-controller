@@ -5,6 +5,7 @@ import { X509Certificate } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -16,6 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { markInUse } from '../admin/reset-request.js';
 import { loadBootstrap } from '../lib/bootstrap.js';
 import { loadKeys } from '../lib/keys.js';
 import { createTestPki } from '../testing/pki.js';
@@ -23,7 +25,7 @@ import { freePort } from '../testing/station.js';
 import { nativePaths, type NativePaths } from './paths.js';
 import { openWindowsFirewall } from './windows-firewall.js';
 import { serviceControl } from './service-control.js';
-import { SetupError, setup, type SetupDeps, type SetupOptions } from './setup.js';
+import { SetupError, requireRights, setup, type SetupDeps, type SetupOptions } from './setup.js';
 
 const CODE = 'ABCDE-FGHJK-MNPQR-STVWX-YZ2345';
 const PASSWORD = 'the-new-password-1';
@@ -241,6 +243,37 @@ describe('evtivity-lc setup', () => {
     rmSync(join(paths.data, 'admin-first-run-code'));
     await expect(withCsms()).rejects.toThrow('--reconfigure');
   });
+
+  it('never takes a controller whose password was reset for one nobody has used', async () => {
+    await run();
+    writeFileSync(join(paths.data, 'lc.db'), 'transactions');
+    writeFileSync(join(paths.data, 'admin-first-run-code'), 'x');
+    await markInUse(paths.data);
+    await expect(run()).rejects.toThrow('--reconfigure');
+    // The same controller again: its store stays.
+    await run({ reconfigure: true });
+    expect(readFileSync(join(paths.data, 'lc.db'), 'utf8')).toBe('transactions');
+    // Another one: its store moves away, and the mark with it.
+    await withCsms({ reconfigure: true });
+    expect(readdirSync(paths.data)).not.toContain('admin-was-set-up');
+    expect(readdirSync(paths.data)).not.toContain('lc.db');
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'names missing rights, not a missing setup',
+    async () => {
+      chmodSync(paths.config, 0o000);
+      try {
+        await expect(requireRights(paths, 'The status', 'linux')).rejects.toThrow('with sudo');
+        await expect(requireRights(paths, 'The status', 'win32')).rejects.toThrow(
+          'opened as administrator',
+        );
+      } finally {
+        chmodSync(paths.config, 0o755);
+      }
+      await requireRights(paths, 'The status');
+    },
+  );
 
   it('writes no secret when the rights of the folders cannot be set (Windows)', async () => {
     await expect(

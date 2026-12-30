@@ -211,6 +211,32 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    // v8 (safety rule S21): every message carries the CSMS it waits for (`csmsOwner`). The versions
+    // before noted one mode and address for all of them; the first start makes the owner of it.
+    version: 8,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS offline_queue_v8 (
+        station_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        enqueued_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0, 1)),
+        owner TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (station_id, seq)
+      ) WITHOUT ROWID`,
+      `INSERT OR IGNORE INTO offline_queue_v8
+        (station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at, held, owner)
+        SELECT station_id, seq, action, payload, enqueued_at, attempts, next_attempt_at, held,
+          coalesce((SELECT 'noted ' || value FROM config WHERE key = 'lc:dataCsmsUrl'), '')
+        FROM offline_queue`,
+      `DROP TABLE IF EXISTS offline_queue`,
+      `ALTER TABLE offline_queue_v8 RENAME TO offline_queue`,
+    ],
+  },
 ];
 
 /** The schema version the newest migration produces. */

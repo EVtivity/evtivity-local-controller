@@ -135,8 +135,16 @@ it('keeps the messages of the old CSMS from the new one, on the Refused Messages
   };
   expect(file.stations.map((s) => [s.stationId, s.messages.length])).toEqual([['CS01', 2]]);
 
-  // Sent again only on request.
+  // Sent only on request, and not with the refused ones.
   await client.send('POST', '/held/retry', { csrf: await client.csrf('/held'), stationId: '' });
+  const [former] = await lc.controller.store.formerSummary();
+  expect(former).toMatchObject({ stationId: 'CS01', count: 2 });
+  await client.send('POST', '/held/former', {
+    csrf: await client.csrf('/held'),
+    owner: former?.owner ?? '',
+    target: newCsms.url,
+    confirm: '1',
+  });
   await waitFor(() => received(newCsms).length === 2, 'the released messages', 20_000);
   again.socket.terminate();
 }, 60_000);

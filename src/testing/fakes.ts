@@ -54,3 +54,15 @@ export function memoryLogger(): { logger: Logger; lines: () => Record<string, un
 export function settle(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
+
+/** The internal values of the store, in memory. */
+export class MemoryInternalStore {
+  readonly values = new Map<string, string>();
+  internal(key: `lc:${string}`): string | undefined {
+    return this.values.get(key);
+  }
+  setInternal(entries: Record<`lc:${string}`, string>): Promise<void> {
+    for (const [key, value] of Object.entries(entries)) this.values.set(key, value);
+    return Promise.resolve();
+  }
+}

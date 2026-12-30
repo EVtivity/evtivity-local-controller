@@ -93,6 +93,8 @@ describe('admin page in a real browser', () => {
 
     // The test CA is not in the browser's trust store; the page is still served over HTTPS.
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    // Below the limit of the test, so a step that waits for nothing is named.
+    context.setDefaultTimeout(10_000);
     try {
       mkdirSync(SHOTS, { recursive: true });
       const page = await context.newPage();
@@ -137,6 +139,9 @@ describe('admin page in a real browser', () => {
       await page.getByRole('button', { name: 'Sign Out' }).click();
       await page.waitForURL(`${origin}/sign-in`);
 
+      // The name stays empty for the person to enter.
+      expect(await page.getByLabel(/^Name/).inputValue()).toBe('');
+      await page.getByLabel(/^Name/).fill('admin');
       await page.getByLabel('Password').fill(PASSWORD);
       const [signIn] = await Promise.all([
         page.waitForResponse(

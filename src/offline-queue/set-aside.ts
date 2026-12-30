@@ -53,7 +53,7 @@ export function setAsideText({ folder, result }: SetAsideStore): string {
   if ('problem' in result) return `${folder}: its messages could not be read (${result.problem})`;
   const count = `${String(result.taken)} waiting ${result.taken === 1 ? 'message' : 'messages'}`;
   return result.held
-    ? `${folder}: ${count} of another CSMS kept as refused messages. The folder can be deleted.`
+    ? `${folder}: ${count} taken over. The ones of another CSMS are kept as refused messages. The folder can be deleted.`
     : `${folder}: ${count} taken over. The folder can be deleted.`;
 }
 
@@ -65,8 +65,9 @@ export function setAsideText({ folder, result }: SetAsideStore): string {
 export async function takeOverMessages(o: {
   store: Pick<Store, 'adoptQueue'>;
   storeFile: string;
-  /** The config key of the CSMS address the stored messages belong to. */
-  csmsKey: string;
+  /** The present CSMS (`csmsOwner`) and the identity of the controller there. */
+  owner: string;
+  identity: string;
   /** The CSMS hears about a store whose messages were taken over now, or cannot be. */
   report: (text: string) => void;
   logger: Logger;
@@ -79,7 +80,8 @@ export async function takeOverMessages(o: {
         join(aside.folder, basename(o.storeFile)),
         {
           name: basename(aside.folder),
-          csmsKey: o.csmsKey,
+          owner: o.owner,
+          identity: o.identity,
           // The first try runs before this store took a message of its own.
           later: aside.result !== null,
         },

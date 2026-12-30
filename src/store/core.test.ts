@@ -124,7 +124,8 @@ describe('store schema and migrations', () => {
   });
 
   describe('takes over the waiting messages of a store set aside (I8)', () => {
-    const csmsKey = 'csms';
+    const present = { owner: 'evtivity LC01 wss://a.example/ocpp', identity: 'LC01' };
+    const NOTED_AT = 'lc:dataCsmsUrl';
     /** A store with messages, made by `change` from a copy of this one. */
     async function aside(
       own: string[],
@@ -132,7 +133,7 @@ describe('store schema and migrations', () => {
       sql: string[] = [],
     ): Promise<{ core: StoreCore; file: string }> {
       const first = openCore();
-      const writes: Promise<unknown>[] = [first.setConfig({ [csmsKey]: 'wss://a' })];
+      const writes: Promise<unknown>[] = [first.ownQueue(present.owner, present.identity)];
       for (const text of own) writes.push(first.enqueue('CS01', 'TransactionEvent', text));
       first.flush();
       await Promise.all(writes);
@@ -140,6 +141,7 @@ describe('store schema and migrations', () => {
       const file = join(dir, 'aside.db');
       copyFileSync(path, file);
       const newer = StoreCore.open({ path: file, key, scheduler });
+      void newer.ownQueue(present.owner, present.identity);
       const changes = change(newer);
       newer.flush();
       await Promise.all(changes);
@@ -152,7 +154,11 @@ describe('store schema and migrations', () => {
         for (const statement of sql) raw.exec(statement);
         raw.close();
       }
-      return { core: openCore(), file };
+      const core = openCore();
+      const owned = core.ownQueue(present.owner, present.identity);
+      core.flush();
+      await owned;
+      return { core, file };
     }
     const queue = (core: StoreCore, id = 'CS01'): string[] =>
       core.peekQueue(id, 100).map((m) => m.payload);
@@ -170,7 +176,7 @@ describe('store schema and migrations', () => {
           `PRAGMA user_version = ${String(SCHEMA_VERSION + 1)}`,
         ],
       );
-      const o = { name: 'one', csmsKey, later: false };
+      const o = { name: 'one', ...present, later: false };
       expect(core.adoptQueue(file, o)).toEqual({ taken: 3, held: false, now: true });
       // "a" was sent by the newer version: sent twice rather than lost.
       expect(queue(core)).toEqual(['a', 'b', 'c']);
@@ -194,25 +200,50 @@ describe('store schema and migrations', () => {
       const own = core.enqueue('CS01', 'TransactionEvent', 'later');
       core.flush();
       await own;
-      core.adoptQueue(file, { name: 'one', csmsKey, later: true });
+      core.adoptQueue(file, { name: 'one', ...present, later: true });
       expect(queue(core)).toEqual(['a', 'b', 'later']);
     });
 
     it('those of another CSMS only as held ones', async () => {
       const { core, file } = await aside([], (s) => [
-        s.setConfig({ [csmsKey]: 'wss://b' }),
+        s.ownQueue('evtivity LC01 wss://b.example/ocpp', 'LC01'),
         s.enqueue('CS01', 'TransactionEvent', 'x'),
       ]);
-      expect(core.adoptQueue(file, { name: 'one', csmsKey, later: false })).toMatchObject({
+      expect(core.adoptQueue(file, { name: 'one', ...present, later: false })).toMatchObject({
         held: true,
       });
       expect(queue(core)).toEqual([]);
-      expect(core.heldSummary()).toMatchObject([{ stationId: 'CS01', count: 1 }]);
+      // Neither the drain nor the CSMS hears of it, only the operator at the controller.
+      expect(core.heldSummary()).toEqual([]);
+      expect(core.formerSummary()).toMatchObject([{ stationId: 'CS01', count: 1 }]);
+    });
+
+    it('of a version before the owner, by what that version noted', async () => {
+      const old = (address: string) => [
+        `INSERT OR REPLACE INTO config VALUES ('${NOTED_AT}', 'evtivity ${address}', 0)`,
+        'ALTER TABLE offline_queue DROP COLUMN owner',
+      ];
+      const add = (s: StoreCore) => [s.enqueue('CS01', 'TransactionEvent', 'x')];
+      const same = await aside(['a'], add, old('wss://a.example/ocpp'));
+      expect(same.core.adoptQueue(same.file, { name: 'one', ...present, later: false })).toEqual({
+        taken: 2,
+        held: false,
+        now: true,
+      });
+      expect(queue(same.core)).toEqual(['a', 'x']);
+      same.core.close();
+      rmSync(same.file);
+      const other = await aside([], add, old('wss://other.example/ocpp'));
+      const adopted = other.core.adoptQueue(other.file, { name: 'two', ...present, later: false });
+      // That version changed the CSMS: nothing it had goes to the present one by itself.
+      expect(adopted).toMatchObject({ held: true });
+      expect(queue(other.core)).toEqual([]);
+      expect(other.core.formerSummary()).toMatchObject([{ stationId: 'CS01', count: 3 }]);
     });
 
     it('changes nothing when the table is not one it knows', async () => {
       const { core, file } = await aside(['a'], () => [], ['DROP TABLE offline_queue']);
-      const o = { name: 'one', csmsKey, later: false };
+      const o = { name: 'one', ...present, later: false };
       expect(() => core.adoptQueue(file, o)).toThrow('offline_queue');
       expect(queue(core)).toEqual(['a']);
       // Tried again at the next start.

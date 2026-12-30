@@ -18,18 +18,25 @@ const OID = {
   sha256WithRsaEncryption: '1.2.840.113549.1.1.11',
 };
 
-/** The CSR in PEM for `commonName` and the single DNS name `dnsName`. */
+/** The attribute that asks for one DNS name. */
+function dnsRequest(dnsName: string): Buffer {
+  const san = seq(tlv(0x82, Buffer.from(dnsName, 'ascii')));
+  const extensions = seq(seq(oid(OID.subjectAltName), tlv(0x04, san)));
+  return seq(oid(OID.extensionRequest), set(extensions));
+}
+
+/** The CSR in PEM for `commonName`, with the single DNS name `dnsName` of a server certificate. */
 export function createCsr(o: {
   publicKey: KeyObject;
   privateKey: KeyObject;
   commonName: string;
-  dnsName: string;
+  organization?: string;
+  /** Left out for a client certificate. */
+  dnsName?: string;
 }): string {
-  const subject = commonName(o.commonName);
+  const subject = commonName(o.commonName, o.organization);
   const spki = o.publicKey.export({ format: 'der', type: 'spki' });
-  const san = seq(tlv(0x82, Buffer.from(o.dnsName, 'ascii')));
-  const extensions = seq(seq(oid(OID.subjectAltName), tlv(0x04, san)));
-  const attributes = tlv(0xa0, seq(oid(OID.extensionRequest), set(extensions)));
+  const attributes = tlv(0xa0, o.dnsName === undefined ? Buffer.alloc(0) : dnsRequest(o.dnsName));
   const info = seq(tlv(0x02, Buffer.from([0])), subject, spki, attributes);
   const rsa = o.privateKey.asymmetricKeyType === 'rsa';
   const signature = rsa

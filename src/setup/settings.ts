@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import { z } from 'zod';
-import { CSMS_CHANGED_KEY, CSMS_COMPARE } from '../admin/csms-change.js';
-import { OWN_PASSWORDS_KEY } from '../csms-link/own-password.js';
 import type { Bootstrap } from '../lib/bootstrap.js';
 import type { ControllerMode } from '../mode/index.js';
 
@@ -71,8 +69,6 @@ export async function loadSettings(
     own: byHand && (bootstrap.csmsUrl !== undefined || mode !== undefined),
   };
   const own = fresh || locks.own ? null : parseOwnSetup(await store.getConfig(OWN_SETUP_KEY));
-  // One the page left and no start has acted on yet says more.
-  const mark = (await store.getConfig(CSMS_CHANGED_KEY)) ?? '';
   return {
     identity: own?.identity ?? bootstrap.identity,
     csmsUrl: own?.csmsUrl ?? bootstrap.csmsUrl,
@@ -84,8 +80,6 @@ export async function loadSettings(
       ? {
           [SETUP_ID_KEY]: setup.id,
           [OWN_SETUP_KEY]: '',
-          [OWN_PASSWORDS_KEY]: '',
-          [CSMS_CHANGED_KEY]: mark === '' ? CSMS_COMPARE : mark,
         }
       : null,
     locks,

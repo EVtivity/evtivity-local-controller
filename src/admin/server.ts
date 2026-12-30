@@ -64,6 +64,7 @@ import {
   link,
   modeLabel,
   more,
+  type OpenFrame,
   nextStep,
   mono,
   note,
@@ -164,7 +165,7 @@ export interface AdminActions {
   stationSecurity(): {
     /** Every Certificate page form carries it; a stale one is refused. */
     version: string;
-    caSource: 'bootstrap' | 'store' | 'none';
+    caSource: 'bootstrap' | 'store' | 'csms' | 'none';
     cas: CaInfo[];
     rules: MemberCertRules;
     client: { subject: string; validTo: string } | null;
@@ -183,6 +184,10 @@ export interface AdminActions {
   offline(): Record<string, string>;
   setOffline(values: Record<string, string>): Promise<string[]>;
   held(): Promise<HeldSummary[]>;
+  /** The messages that wait for a CSMS before, by it. */
+  former(): Promise<FormerMessages[]>;
+  /** Sends those of one of them to the present CSMS. */
+  sendFormer(owner: string): Promise<number>;
   retryHeld(stationId: string | null): Promise<number>;
   /** `delivered` makes the exported messages deletable: called once the file went out. */
   exportHeld(): Promise<{ file: unknown; delivered: () => void }>;
@@ -240,6 +245,15 @@ const OFFLINE_FIELDS: Record<string, { label: string } & FieldOptions> = {
     options: NO_YES,
   },
 };
+
+/** The messages that wait for one CSMS before (`csmsOwner`). */
+export interface FormerMessages {
+  owner: string;
+  mode: string;
+  identity: string;
+  url: string;
+  stations: HeldSummary[];
+}
 
 /** Settings pages: Universal mode only. EVtivity mode shows them read-only (decision D2): hidden. */
 const UNIVERSAL_ONLY = new Set([
@@ -322,8 +336,10 @@ export interface AdminServerOptions {
   auth: AdminAuth;
   actions: AdminActions;
   logger: Logger;
-  /** The controller's identity, shown in the header of every signed-in page. */
+  /** The controller's identity, on every page, also before the sign-in. */
   identity: string;
+  /** How to reset a lost password on this host. */
+  resetHelp: readonly Html[];
   /** The clock of the attempt windows. */
   now: () => number;
 }
@@ -577,7 +593,7 @@ export class AdminServer {
           f.password('Repeat the password', 'repeat', { autocomplete: 'new-password' }),
         ]),
       ],
-      null,
+      this.#openFrame(),
     );
   }
 
@@ -612,12 +628,17 @@ export class AdminServer {
       [
         error !== null && banner('bad', error),
         f.form('/sign-in', 'Sign In', [
-          f.field('Name', 'user', { value: 'admin', required: true, autocomplete: 'username' }),
+          f.field('Name', 'user', { required: true, autocomplete: 'username' }),
           f.password('Password'),
         ]),
+        more('Forgot your password?', ...this.#o.resetHelp),
       ],
-      null,
+      this.#openFrame(),
     );
+  }
+
+  #openFrame(): OpenFrame {
+    return { signedOut: true, identity: this.#o.identity };
   }
 
   /** The header and nav of a signed-in page. */
@@ -962,10 +983,12 @@ export class AdminServer {
         };
       case '/held': {
         const held = await actions.held();
+        const former = await actions.former();
+        const target = actions.csms().url;
         const exported = actions.exportedHeld();
         return {
           title: 'Refused Messages',
-          lead: 'Transaction messages the CSMS refused after every attempt, and messages that waited for an earlier CSMS. The controller sends them only on request.',
+          lead: 'Transaction messages the CSMS refused after every attempt, and messages that wait for an earlier CSMS. The controller sends them only on request.',
           body: [
             card(
               null,
@@ -983,7 +1006,34 @@ export class AdminServer {
                     ]),
                   ),
             ),
-            // EVtivity mode: the CSMS asks for the messages again.
+            ...former.map((one) =>
+              card(
+                'Messages for an Earlier CSMS',
+                table(null, [
+                  ['CSMS Address', one.url === '-' ? 'None was set up' : one.url],
+                  ['Mode', modeLabel(one.mode)],
+                  ['Identity of the Controller', one.identity],
+                ]),
+                table(
+                  ['Station', 'Waiting', 'Oldest'],
+                  one.stations.map((s) => [
+                    s.stationId,
+                    badge(`${String(s.count)} waiting`, 'warn'),
+                    new Date(s.oldestAt).toISOString(),
+                  ]),
+                ),
+                target !== null &&
+                  f.confirm('/held/former', {
+                    open: 'Send to the Present CSMS',
+                    warning: `They go to ${target}. Do this only when it is the same CSMS under a new address, or when its operator should have them. They cannot be taken back.`,
+                    check: 'I want to send these messages there',
+                    submit: 'Send',
+                    // The address the operator reads here: another one by then is refused.
+                    hidden: { owner: one.owner, target },
+                  }),
+              ),
+            ),
+            // EVtivity mode: the CSMS asks for the refused messages again.
             universal &&
               card(
                 'Send Again',
@@ -1163,41 +1213,43 @@ export class AdminServer {
       ),
       sec.problems.length > 0 && p(badge(sec.problems.join('; '), 'bad')),
       sec.caSource === 'bootstrap' && FROM_BOOTSTRAP,
+      sec.caSource === 'csms' && note('The CSMS sends these CAs.'),
       table(
         ['Subject', 'SHA-256 fingerprint', 'Valid until'],
         sec.cas.map((c) => [subjectLine(c.subject), c.fingerprint256, c.validTo]),
         'No station client CA set up: no client certificate counts, and stations sign in with a password.',
       ),
-      sec.caSource !== 'bootstrap' && [
-        REQUIRED_NOTE,
-        f.form(
-          '/certificate/client-ca',
-          'Upload',
-          [
-            f.field('CA certificates', 'ca', {
-              textarea: true,
-              file: '.pem,.crt,.cer,.txt',
-              required: true,
-              hint: 'PEM, 1 to 4 CA certificates, at most 64 KiB. Upload the root or issuing CA of the member certificates (stations may send their intermediates, up to 3), and the next one during a CA change. Each must be a CA certificate valid now.',
-            }),
-            adminPassword(f),
-          ],
-          { hidden },
-        ),
-        sec.cas.length > 0 &&
-          f.confirm(
-            '/certificate/client-ca/remove',
-            {
-              open: 'Remove the station client CA',
-              warning:
-                'Profile 3 stations are disconnected and refused until a CA is uploaded again.',
-              check: 'I want to remove the station client CA.',
-              submit: 'Remove',
-              hidden,
-            },
-            adminPassword(f),
+      sec.caSource !== 'bootstrap' &&
+        sec.caSource !== 'csms' && [
+          REQUIRED_NOTE,
+          f.form(
+            '/certificate/client-ca',
+            'Upload',
+            [
+              f.field('CA certificates', 'ca', {
+                textarea: true,
+                file: '.pem,.crt,.cer,.txt',
+                required: true,
+                hint: 'PEM, 1 to 4 CA certificates, at most 64 KiB. Upload the root or issuing CA of the member certificates (stations may send their intermediates, up to 3), and the next one during a CA change. Each must be a CA certificate valid now.',
+              }),
+              adminPassword(f),
+            ],
+            { hidden },
           ),
-      ],
+          sec.cas.length > 0 &&
+            f.confirm(
+              '/certificate/client-ca/remove',
+              {
+                open: 'Remove the station client CA',
+                warning:
+                  'Profile 3 stations are disconnected and refused until a CA is uploaded again.',
+                check: 'I want to remove the station client CA.',
+                submit: 'Remove',
+                hidden,
+              },
+              adminPassword(f),
+            ),
+        ],
     );
     const rulesCard = card(
       'Member Certificate Rules',
@@ -1341,6 +1393,17 @@ export class AdminServer {
         universal,
         problems.length === 0 ? banner('ok', success ?? 'Saved.') : banner('bad', null, problems),
       );
+    };
+    /** The row before what it names (U8). False when it could not be written: then nothing happens. */
+    const recorded = async (event: string, detail: string): Promise<boolean> => {
+      try {
+        await this.#audit(req, account, event, detail);
+        return true;
+      } catch (err) {
+        this.#o.logger.error({ err, event }, 'audit row not written');
+        await done(['Nothing was done: the audit log could not be written.'], '/held');
+        return false;
+      }
     };
     /** Audit first, then the change (U8); a failed change gets its own row. Shows the result. */
     const change = async (
@@ -1572,9 +1635,34 @@ export class AdminServer {
       }
       case '/held/retry': {
         const stationId = value('stationId').trim();
-        await this.#audit(req, account, 'held_retry', stationId === '' ? 'all' : stationId);
+        if (!(await recorded('held_retry', stationId === '' ? 'all' : stationId))) return;
         const released = await actions.retryHeld(stationId === '' ? null : stationId);
         await done([], '/held', `${String(released)} messages released for delivery.`);
+        return;
+      }
+      case '/held/former': {
+        const owner = value('owner');
+        const target = actions.csms().url;
+        const one = (await actions.former()).find((f) => f.owner === owner);
+        const problem =
+          one === undefined
+            ? 'No messages wait for this CSMS.'
+            : body.get('confirm') !== '1'
+              ? 'Confirm where the messages go.'
+              : target === null || body.get('target') !== target
+                ? 'The controller has another CSMS now. Read the page again.'
+                : null;
+        if (one === undefined || problem !== null) {
+          const detail = `${owner.slice(0, 200)}: ${problem ?? ''}`;
+          if (await recorded('held_former_sent_refused', detail))
+            await done([problem ?? ''], '/held');
+          return;
+        }
+        const count = one.stations.reduce((n, s) => n + s.count, 0);
+        const detail = `${String(count)} messages for ${owner} to ${target ?? ''}`;
+        if (!(await recorded('held_former_sent', detail))) return;
+        const sent = await actions.sendFormer(owner);
+        await done([], '/held', `${String(sent)} messages released for delivery.`);
         return;
       }
       case '/held/delete': {
@@ -1583,13 +1671,13 @@ export class AdminServer {
           await done(['the password is wrong'], '/held');
           return;
         }
-        await this.#audit(req, account, 'held_delete', String(actions.exportedHeld()));
+        if (!(await recorded('held_delete', String(actions.exportedHeld())))) return;
         const deleted = await actions.deleteExportedHeld();
         await done([], '/held', `${String(deleted)} messages deleted.`);
         return;
       }
       case '/held/export': {
-        await this.#audit(req, account, 'held_export', '');
+        if (!(await recorded('held_export', ''))) return;
         const { file, delivered } = await actions.exportHeld();
         res.once('finish', delivered);
         res.writeHead(200, {

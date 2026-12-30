@@ -37,6 +37,16 @@ class FakeSocket extends EventEmitter {
     this.close(1006);
   }
   ping(): void {}
+  paused = false;
+  /** It was read again at least once. */
+  resumed = false;
+  pause(): void {
+    this.paused = true;
+  }
+  resume(): void {
+    this.paused = false;
+    this.resumed = true;
+  }
 }
 
 const basicRequest = (protocols: AdmitRequest['protocols'] = ['ocpp2.1']): AdmitRequest => ({
@@ -48,7 +58,7 @@ const basicRequest = (protocols: AdmitRequest['protocols'] = ['ocpp2.1']): Admit
 });
 
 let scheduler: ManualScheduler;
-let results: CsmsConnectResult[];
+let results: (CsmsConnectResult | Promise<CsmsConnectResult>)[];
 let attempts: CsmsConnectOptions[];
 let cached: Set<string>;
 let acceptWithoutAuth: boolean;
@@ -57,19 +67,32 @@ let accepted: string[];
 let rejected: string[];
 let states: ConnectionStates;
 let owed: () => Promise<boolean>;
+/** EVtivity mode, with or without a certificate of the controller. */
+let evtivity: { client: boolean } | null;
+/** Stations that count as unverified from some moment on. */
+let unverified: string[];
 
 function members(limits: CutOffLimits = NO_LOCAL_LIMITS): MemberConnections {
   const logger = memoryLogger().logger;
   states = new ConnectionStates({ setConnectionState: () => Promise.resolve() }, logger);
   return new MemberConnections({
     csmsBaseUrl: 'wss://csms.test/ocpp',
-    csmsCa: 'ca',
+    csmsCa: () => 'ca',
     scheduler,
     logger,
     states,
     handshakeTimeoutS: () => 30,
     pingIntervalS: () => 0,
     random: () => 0,
+    ...(evtivity === null
+      ? {}
+      : {
+          namesCertificates: true,
+          lcClient: () => (evtivity?.client === true ? { cert: 'C', key: 'K' } : null),
+          onCertificateAccepted: (id) => {
+            for (const entry of [...cached]) if (entry.startsWith(`${id}:`)) cached.delete(entry);
+          },
+        }),
     credentials: {
       newAttempt: () => 1,
       accepted: (id) => {
@@ -103,6 +126,9 @@ function members(limits: CutOffLimits = NO_LOCAL_LIMITS): MemberConnections {
           return Promise.resolve({ status: 'Accepted' });
         },
         mode: () => 'online',
+        unverified: () => {
+          unverified.push(pair.stationId);
+        },
         csmsLost: () => {
           record.lost++;
         },
@@ -116,8 +142,8 @@ function members(limits: CutOffLimits = NO_LOCAL_LIMITS): MemberConnections {
     },
     connect: (options) => {
       attempts.push(options);
-      const result = results.shift() ?? { ok: false, reason: 'unreachable', error: 'down' };
-      return Promise.resolve(result);
+      const down: CsmsConnectResult = { ok: false, reason: 'unreachable', error: 'down' };
+      return Promise.resolve(results.shift() ?? down);
     },
   });
 }
@@ -129,7 +155,13 @@ function socketResult(protocol: 'ocpp2.1' | 'ocpp1.6' = 'ocpp2.1'): {
   const socket = new FakeSocket();
   return {
     socket,
-    result: { ok: true, socket: socket as unknown as WebSocket, protocol, compressed: false },
+    result: {
+      ok: true,
+      socket: socket as unknown as WebSocket,
+      protocol,
+      compressed: false,
+      serverRoot: null,
+    },
   };
 }
 
@@ -150,6 +182,8 @@ beforeEach(() => {
   accepted = [];
   rejected = [];
   owed = () => Promise.resolve(false);
+  evtivity = null;
+  unverified = [];
 });
 
 describe('what is owed at an online admission (I6)', () => {
@@ -204,10 +238,13 @@ describe('offline admission (LC.060 to LC.092)', () => {
 
   it('marks a cache-verified admission verified and one without authentication not (trust, LC.061)', async () => {
     cached.add('CS01:secret');
-    expect(await members().admit(basicRequest())).toMatchObject({ accept: true, verified: true });
+    expect(await members().admit(basicRequest())).toMatchObject({
+      accept: true,
+      proven: { what: 'password', by: 'controller' },
+    });
     cached.clear();
     acceptWithoutAuth = true;
-    expect(await members().admit(basicRequest())).toMatchObject({ accept: true, verified: false });
+    expect(await members().admit(basicRequest())).toMatchObject({ accept: true, proven: null });
   });
 
   it('LC.061 admits an unknown station unverified only when AcceptConnectionWithoutAuthentication is true', async () => {
@@ -250,7 +287,7 @@ function membersOptionsWithClient(): ConstructorParameters<typeof MemberConnecti
   states = new ConnectionStates({ setConnectionState: () => Promise.resolve() }, logger);
   return {
     csmsBaseUrl: 'wss://csms.test/ocpp',
-    csmsCa: 'ca',
+    csmsCa: () => 'ca',
     scheduler,
     logger,
     states,
@@ -267,6 +304,7 @@ function membersOptionsWithClient(): ConstructorParameters<typeof MemberConnecti
       return {
         callStation: () => Promise.resolve({}),
         mode: () => 'online',
+        unverified: () => undefined,
         csmsLost: () => undefined,
         csmsBack: () => Promise.resolve('online'),
         resumeDrain: () => undefined,
@@ -413,5 +451,169 @@ describe('OCPP 1.6 cut-off (plan 7.8)', () => {
     await settle();
     await settle();
     expect(station.closed).toBe(CSMS_GONE_CLOSE);
+  });
+});
+
+describe('a station whose certificate counts no more, with a password beside it (S26)', () => {
+  const both = (protocols: AdmitRequest['protocols'] = ['ocpp2.1']): AdmitRequest => {
+    const request = basicRequest(protocols);
+    const certificate = { commonName: 'CS01', fingerprint256: 'AA' };
+    return { ...request, credentials: { ...request.credentials, certificate } };
+  };
+  const refused: CsmsConnectResult = { ok: false, reason: 'unauthorized', status: 401 };
+  const down: CsmsConnectResult = { ok: false, reason: 'unreachable', error: 'down' };
+  const busy: CsmsConnectResult = { ok: false, reason: 'refused', status: 503 };
+
+  /** Connected with its certificate, by the CSMS or, without one of the controller, offline. */
+  async function connected(client = true, protocols: AdmitRequest['protocols'] = ['ocpp2.1']) {
+    evtivity = { client };
+    const m = members();
+    const csms = socketResult(protocols[0] === 'ocpp1.6' ? 'ocpp1.6' : 'ocpp2.1');
+    results.push(client ? csms.result : down);
+    const station = open(await m.admit(both(protocols)));
+    attempts.length = 0;
+    return { m, station, csms: csms.socket };
+  }
+
+  it('goes on once the CSMS took the password, and is not read before', async () => {
+    const { m, station, csms } = await connected();
+    results.push(socketResult().result);
+    const proving = m.passwordOnly('CS01');
+    expect([station.paused, csms.closed]).toEqual([true, 1000]);
+    await proving;
+    expect(attempts.map((a) => a.auth)).toEqual([{ kind: 'basic', header: 'Basic abc' }]);
+    expect([station.paused, station.closed, sessions[0]?.lost]).toEqual([false, undefined, 0]);
+    expect(sessions[0]?.back).toHaveLength(1);
+    expect(accepted).toEqual(['CS01']);
+  });
+
+  it('is closed when the CSMS refuses the password', async () => {
+    const { m, station } = await connected();
+    results.push(refused);
+    await m.passwordOnly('CS01');
+    expect([station.closed, station.resumed, sessions[0]?.lost]).toEqual([1000, false, 0]);
+    expect([rejected, accepted]).toEqual([['CS01'], []]);
+  });
+
+  describe.each([
+    ['cannot be reached', down],
+    ['answers 503', busy],
+  ])('the CSMS %s', (_name, answer) => {
+    // The controller without a certificate admitted it offline, on its certificate alone.
+    it.each([
+      ['relayed with its certificate', true],
+      ['admitted offline on its certificate', false],
+    ])('is closed without a proof of its password: %s', async (_way, client) => {
+      const { m, station } = await connected(client);
+      results.push(answer);
+      await m.passwordOnly('CS01');
+      expect([station.closed, station.resumed]).toEqual([CSMS_GONE_CLOSE, false]);
+      // And nothing tries again for it.
+      attempts.length = 0;
+      scheduler.advance(600_000);
+      await settle();
+      expect(attempts).toEqual([]);
+    });
+
+    it('is closed when the cache holds another password', async () => {
+      const { m, station } = await connected();
+      cached.add('CS01:the right one');
+      acceptWithoutAuth = true;
+      results.push(answer);
+      await m.passwordOnly('CS01');
+      expect([station.closed, station.resumed]).toEqual([CSMS_GONE_CLOSE, false]);
+    });
+
+    it('goes on offline with the password in the cache, until the CSMS decides', async () => {
+      const { m, station } = await connected();
+      cached.add('CS01:secret');
+      results.push(answer, refused);
+      await m.passwordOnly('CS01');
+      expect([station.closed, station.paused, sessions[0]?.lost]).toEqual([undefined, false, 1]);
+      expect(unverified).toEqual([]);
+      m.csmsReachable();
+      await settle();
+      expect(station.closed).toBe(1000);
+    });
+
+    it('goes on unverified where the operator admits such stations, but never a 1.6 one', async () => {
+      acceptWithoutAuth = true;
+      const { m, station } = await connected();
+      results.push(answer);
+      await m.passwordOnly('CS01');
+      expect([station.closed, station.paused, unverified]).toEqual([undefined, false, ['CS01']]);
+      const old = await connected(true, ['ocpp1.6']);
+      results.push(answer);
+      await old.m.passwordOnly('CS01');
+      expect(old.station.closed).toBe(CSMS_GONE_CLOSE);
+    });
+  });
+
+  it('that signed in with its password alone and was accepted has nothing to prove', async () => {
+    evtivity = { client: false };
+    const m = members();
+    results.push(socketResult().result);
+    const station = open(await m.admit(both()));
+    await m.passwordOnly('CS01');
+    expect([attempts.length, station.closed, station.paused]).toEqual([1, undefined, false]);
+  });
+
+  describe('that signed in with its password alone, and the controller has a certificate since', () => {
+    const PASSWORD_ALONE = { kind: 'basic', header: 'Basic abc' };
+    /** Its connection to the CSMS was lost. */
+    async function lost() {
+      evtivity = { client: false };
+      const m = members();
+      const csms = socketResult();
+      results.push(csms.result);
+      const station = open(await m.admit(both()));
+      evtivity = { client: true };
+      attempts.length = 0;
+      csms.socket.emit('close', 1006, Buffer.alloc(0));
+      await settle();
+      return { m, station };
+    }
+
+    it('comes back with its password alone after its certificate stopped counting', async () => {
+      const { m, station } = await lost();
+      await m.passwordOnly('CS01');
+      expect(attempts).toEqual([]);
+      results.push(socketResult().result);
+      m.csmsReachable();
+      await settle();
+      expect(attempts.map((a) => a.auth)).toEqual([PASSWORD_ALONE]);
+      expect(sessions[0]?.back).toHaveLength(1);
+      expect([station.closed, station.paused]).toEqual([undefined, false]);
+    });
+
+    it('gives an attempt up that is on its way with the certificate', async () => {
+      const { m, station } = await lost();
+      const old = socketResult();
+      let answer: (result: CsmsConnectResult) => void = () => undefined;
+      results.push(new Promise((resolve) => (answer = resolve)));
+      m.csmsReachable();
+      await settle();
+      expect(attempts.map((a) => a.auth.kind)).toEqual(['certificate']);
+      const next = socketResult();
+      results.push(next.result);
+      await m.passwordOnly('CS01');
+      await settle();
+      expect(attempts.at(-1)?.auth).toEqual(PASSWORD_ALONE);
+      answer(old.result);
+      await settle();
+      expect(attempts).toHaveLength(2);
+      expect([old.socket.closed, next.socket.closed]).toEqual([1000, undefined]);
+      expect(sessions[0]?.back).toHaveLength(1);
+      expect([station.closed, station.paused]).toEqual([undefined, false]);
+    });
+  });
+
+  it('never opens the offline way later with a password beside a certificate that counts', async () => {
+    cached.add('CS01:an older one');
+    const { station } = await connected();
+    station.close(1000);
+    expect([accepted, [...cached]]).toEqual([[], []]);
+    results.push(down);
+    expect(await members().admit(basicRequest())).toMatchObject({ accept: false, status: 503 });
   });
 });

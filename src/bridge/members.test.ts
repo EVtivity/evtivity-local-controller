@@ -21,10 +21,18 @@ const request: AdmitRequest = {
   relayHeaders: { 'x-evtivity-simulator': 'css' },
 };
 
+/** A lost CSMS socket leaves the station connected. */
+const OFFLINE = {
+  checkCached: () => Promise.resolve('none' as const),
+  acceptWithoutAuth: () => false,
+  owed: () => Promise.resolve(false),
+};
+
 function setup(
   result: CsmsConnectResult | ((options: CsmsConnectOptions) => CsmsConnectResult),
   lcClient?: { cert: string; key: string },
   cached: string[] = [],
+  evtivity = false,
 ) {
   const { logger, lines } = memoryLogger();
   const failures: string[] = [];
@@ -41,7 +49,7 @@ function setup(
   const attempts: CsmsConnectOptions[] = [];
   const members = new MemberConnections({
     csmsBaseUrl: 'wss://csms.test/ocpp',
-    csmsCa: 'ca',
+    csmsCa: () => 'ca',
     scheduler: new ManualScheduler(),
     logger,
     onCsmsFailure: (problem) => failures.push(problem),
@@ -49,6 +57,8 @@ function setup(
     handshakeTimeoutS: () => 30,
     pingIntervalS: () => 0,
     ...(lcClient === undefined ? {} : { lcClient: () => lcClient }),
+    namesCertificates: evtivity,
+    ...(evtivity ? { offline: OFFLINE } : {}),
     credentials: {
       newAttempt: () => 1,
       accepted: (id: string) => {
@@ -61,6 +71,7 @@ function setup(
       stop: () => undefined,
       callStation: () => Promise.reject(new Error('none')),
       mode: () => 'online',
+      unverified: () => undefined,
       csmsLost: () => undefined,
       csmsBack: () => Promise.resolve('online'),
       resumeDrain: () => undefined,
@@ -160,6 +171,7 @@ describe('one version per CSMS upgrade (LC.020)', () => {
             socket: new EventEmitter() as unknown as WebSocket,
             protocol: o.protocols[0] as 'ocpp2.1',
             compressed: false,
+            serverRoot: null,
           }
         : refusal;
 
@@ -301,12 +313,91 @@ describe('profile 3 members (LC.081, LC.082)', () => {
   });
 });
 
+describe('EVtivity mode: a certificate beside a password (S26)', () => {
+  const basic = { header: 'Basic x', username: 'CS01', password: 'p' };
+  const both: AdmitRequest = {
+    ...request,
+    credentials: { basic, certificate: { commonName: 'CS01', fingerprint256: 'AA' } },
+  };
+  const refusing: CsmsConnectResult = { ok: false, reason: 'unauthorized', status: 401 };
+  const HEADER = 'x-evtivity-member-certificate';
+
+  it('relays both, so that the CSMS uses what the profile of the station asks for', async () => {
+    const { members, attempts } = setup(refusing, { cert: 'C', key: 'K' }, [], true);
+    await members.admit(both);
+    expect(attempts[0]?.auth).toEqual({
+      kind: 'certificate',
+      cert: 'C',
+      key: 'K',
+      authorization: 'Basic x',
+    });
+    expect(attempts[0]?.relayHeaders?.[HEADER]).toBe('AA');
+    // The certificate alone waits for the one of the controller; with a password it need not.
+    const without = setup(refusing, undefined, [], true);
+    await without.members.admit(both);
+    expect(without.attempts[0]?.auth).toEqual({ kind: 'basic', header: 'Basic x' });
+    expect(without.attempts[0]?.relayHeaders).not.toHaveProperty(HEADER);
+  });
+
+  /** One side of a pair. */
+  class Side extends EventEmitter {
+    readonly OPEN = 1;
+    readonly CLOSED = 3;
+    readyState = 1;
+    close(): void {
+      this.readyState = 3;
+      this.emit('close');
+    }
+    ping(): void {}
+    terminate(): void {}
+    pause(): void {}
+    resume(): void {}
+  }
+  const socket = () => new Side() as unknown as WebSocket;
+
+  it('asks the CSMS again with the password alone once the certificate counts no more', async () => {
+    let refuses = false;
+    const { members, attempts } = setup(
+      () =>
+        refuses
+          ? refusing
+          : { ok: true, socket: socket(), protocol: 'ocpp2.1', compressed: true, serverRoot: null },
+      { cert: 'C', key: 'K' },
+      [],
+      true,
+    );
+    const connected = async (): Promise<Side> => {
+      const station = new Side();
+      const decision = await members.admit(both);
+      if (!decision.accept) throw new Error('not admitted');
+      decision.onOpen(station as unknown as WebSocket);
+      return station;
+    };
+    const first = await connected();
+    await members.passwordOnly('CS01');
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]?.auth).toEqual({ kind: 'basic', header: 'Basic x' });
+    expect(attempts[1]?.relayHeaders).not.toHaveProperty(HEADER);
+    expect(first.readyState).toBe(1);
+    // Nothing is left to change.
+    await members.passwordOnly('CS01');
+    expect(attempts).toHaveLength(2);
+
+    // On security profile 3 the CSMS refuses the password, and the station is out.
+    const second = await connected();
+    refuses = true;
+    await members.passwordOnly('CS01');
+    expect(second.readyState).toBe(3);
+  });
+});
+
 describe('what admission caches (LC.052, LC.055)', () => {
   const open = (): CsmsConnectResult => ({
     ok: true,
     socket: new EventEmitter() as unknown as WebSocket,
     protocol: 'ocpp2.1',
     compressed: true,
+    serverRoot: null,
   });
 
   it('caches the password of a profile 2 station the CSMS accepted', async () => {
@@ -358,7 +449,7 @@ describe('admission rechecked after the CSMS handshake (L4)', () => {
     const csms = new FakeWs();
     const members = new MemberConnections({
       csmsBaseUrl: 'wss://csms.test/ocpp',
-      csmsCa: 'ca',
+      csmsCa: () => 'ca',
       scheduler: new ManualScheduler(),
       logger: memoryLogger().logger,
       states,
@@ -369,6 +460,7 @@ describe('admission rechecked after the CSMS handshake (L4)', () => {
         stop: () => undefined,
         callStation: () => Promise.reject(new Error('none')),
         mode: () => 'online',
+        unverified: () => undefined,
         csmsLost: () => undefined,
         csmsBack: () => Promise.resolve('online'),
         resumeDrain: () => undefined,
@@ -384,6 +476,7 @@ describe('admission rechecked after the CSMS handshake (L4)', () => {
         socket: csms as unknown as WebSocket,
         protocol: 'ocpp2.1',
         compressed: true,
+        serverRoot: null,
       });
     };
     return { members, states, csms, open };
@@ -469,7 +562,7 @@ describe('open admission slots (Universal mode plan 5.1, MAX_MEMBERS)', () => {
     });
     const members = new MemberConnections({
       csmsBaseUrl: 'wss://csms.test/ocpp',
-      csmsCa: 'ca',
+      csmsCa: () => 'ca',
       scheduler: new ManualScheduler(),
       logger: memoryLogger().logger,
       states,
@@ -481,6 +574,7 @@ describe('open admission slots (Universal mode plan 5.1, MAX_MEMBERS)', () => {
         stop: () => undefined,
         callStation: () => Promise.reject(new Error('none')),
         mode: () => 'online',
+        unverified: () => undefined,
         csmsLost: () => undefined,
         csmsBack: () => Promise.resolve('online'),
         resumeDrain: () => undefined,

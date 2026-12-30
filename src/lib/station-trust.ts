@@ -112,11 +112,105 @@ export interface TrustView {
   csoName: string;
   denied: ReadonlySet<string>;
   profileOf(stationId: string): 2 | 3;
+  /**
+   * The common names a certificate of a member may have: one per certificate that counts (a renewal
+   * may carry the other allowed name). Without those another member has too.
+   */
+  namesOf(stationId: string): ReadonlySet<string>;
+  /** Members the CSMS blocked: no credential signs them in, also while the CSMS is away. */
+  blocked: ReadonlySet<string>;
+  /** EVtivity mode: the CSMS knows the profile of each member and decides about its password. */
+  csmsDecides: boolean;
+  /** SHA-256 of the authorities of the CSMS, whose certificates it signed itself. */
+  csmsAuthorities: ReadonlySet<string>;
 }
 
 export interface TrustStore {
   internal(key: `lc:${string}`): string | undefined;
   setInternal(entries: Record<`lc:${string}`, string>): Promise<void>;
+}
+
+/** The list the CSMS sends in EVtivity mode (DataTransfer `StationTrust`), as received. */
+export const CSMS_TRUST_KEY = 'lc:csmsStationTrust';
+/** The same list again, written in the same commit: one readable copy is enough (safety rule S23). */
+export const CSMS_TRUST_COPY_KEY = 'lc:csmsStationTrustCopy';
+/**
+ * Stored in the place of a list that is out of date: the CSMS sent one before, and may have revoked a
+ * certificate since. Not the same as no list, which a CSMS that sends none has for good.
+ */
+export const OUTDATED_LIST = 'outdated';
+/**
+ * The members the last list blocked, written in the same commit as it. A list that is outdated or does
+ * not read admits no certificate, but passwords go on, so who is blocked must outlive the list: until
+ * the next one says otherwise (safety rule S28).
+ */
+export const CSMS_BLOCKED_KEY = 'lc:csmsBlocked';
+export const STATION_TRUST_MESSAGE_ID = 'StationTrust';
+/** Most authorities, certificates above them, names of a member and revoked certificates. */
+const MAX_LIST_CAS = 20;
+// The CSMS stores up to 5 above each authority. One list too long is refused as a whole.
+const MAX_LIST_CHAIN = 5 * MAX_LIST_CAS;
+const MAX_NAMES = 20;
+const MAX_REVOKED = 5000;
+
+interface CsmsTrustList {
+  authorities: X509Certificate[];
+  /**
+   * The certificates above the authorities. Only the TLS check needs them: it ends a path at a
+   * self-signed certificate alone. Never an authority whose certificates count, or every other
+   * authority below the same root would count too.
+   */
+  chain: X509Certificate[];
+  /** Members with a certificate that has another name than their id: all names that count. */
+  names: ReadonlyMap<string, readonly string[]>;
+  revoked: string[];
+  blocked: string[];
+}
+
+/** Every one a CA; null when one is not or does not parse. */
+function caCertificates(pems: unknown, most: number): X509Certificate[] | null {
+  if (!Array.isArray(pems) || pems.length > most) return null;
+  const cas: X509Certificate[] = [];
+  for (const pem of pems as unknown[]) {
+    try {
+      const cert = new X509Certificate(String(pem));
+      if (!cert.ca) return null;
+      cas.push(cert);
+    } catch {
+      return null;
+    }
+  }
+  return cas;
+}
+
+const isName = (value: unknown): value is string => typeof value === 'string' && value !== '';
+
+/** Reads a list; null when any part of it is not valid. */
+export function parseCsmsTrust(data: unknown): CsmsTrustList | null {
+  const list = (data ?? {}) as Partial<Record<keyof CsmsTrustList | 'schemaVersion', unknown>>;
+  if (list.schemaVersion !== 1) return null;
+  const { names, revoked, blocked } = list;
+  const authorities = caCertificates(list.authorities, MAX_LIST_CAS);
+  const chain = caCertificates(list.chain, MAX_LIST_CHAIN);
+  if (authorities === null || chain === null) return null;
+  if (!Array.isArray(names) || !Array.isArray(revoked) || revoked.length > MAX_REVOKED) return null;
+  if (!Array.isArray(blocked) || !blocked.every(isName)) return null;
+  const named = new Map<string, readonly string[]>();
+  for (const entry of names as unknown[]) {
+    const { stationId, names: own } = (entry ?? {}) as { stationId?: unknown; names?: unknown };
+    if (!isName(stationId) || !Array.isArray(own)) return null;
+    if (own.length === 0 || own.length > MAX_NAMES || !own.every(isName)) return null;
+    named.set(stationId, own);
+  }
+  const denied = (revoked as unknown[]).map((text) => normalizeFingerprint(String(text)));
+  if (denied.includes(null)) return null;
+  return {
+    authorities,
+    chain,
+    names: named,
+    revoked: denied.filter((fp) => fp !== null),
+    blocked,
+  };
 }
 
 const NO_RULES: MemberCertRules = { csoName: '', denied: [] };
@@ -138,6 +232,15 @@ export class StationTrust {
   #rules: MemberCertRules = NO_RULES;
   #profile3 = new Set<string>();
   #unreadable: string[] = [];
+  /**
+   * Null: none was ever sent. `outdated`, `unreadable`: one was, and no certificate counts until the
+   * next one arrives, also none of the authority in the bootstrap file.
+   */
+  #fromCsms: CsmsTrustList | 'outdated' | 'unreadable' | null = null;
+  /** Whom the CSMS blocked, whatever became of its list. */
+  #blocked: ReadonlySet<string> = new Set();
+  readonly #readsCsms: boolean;
+  readonly #members: () => readonly string[];
 
   /**
    * `csoName`: EVtivity mode's CSO name source, the variable the CSMS sets
@@ -148,8 +251,14 @@ export class StationTrust {
     store: TrustStore;
     bootstrapCa?: string;
     csoName?: () => string;
+    /** EVtivity mode: the CSMS sends the authorities (safety rule S21). */
+    fromCsms?: boolean;
+    /** The members now, whose identities are names too. */
+    members?: () => readonly string[];
     logger: Logger;
   }) {
+    this.#readsCsms = o.fromCsms === true;
+    this.#members = o.members ?? (() => []);
     this.#store = o.store;
     this.#bootstrapCa = o.bootstrapCa;
     this.#csoName = o.csoName;
@@ -198,33 +307,120 @@ export class StationTrust {
         problems.push('member profiles unreadable');
       }
     }
+    this.#fromCsms = this.#readsCsms ? this.#storedList() : null;
+    if (this.#fromCsms === 'unreadable') problems.push('authorities of the CSMS unreadable');
+    if (this.#fromCsms === 'outdated')
+      problems.push('waiting for the list of the CSMS: its last one is outdated');
+    this.#blocked = new Set(this.#readsCsms ? this.#blockedNow(problems) : []);
     this.#unreadable = problems;
     for (const p of problems) this.#logger.error({ problem: p }, 'profile 3 settings unreadable');
   }
 
-  /** The station client CA PEM for the TLS context, or undefined for none. */
+  /**
+   * The station client CA PEM for the TLS context, or undefined for none: the authorities that count
+   * and, for the path alone, the certificates above them. `view().cas` decides which certificate
+   * counts.
+   */
   stationClientCa(): string | undefined {
-    return this.#cas.length === 0 ? undefined : this.#cas.map((c) => c.toString()).join('');
+    const cas = this.#all();
+    if (cas.length === 0) return undefined;
+    const above = typeof this.#fromCsms === 'string' ? [] : (this.#fromCsms?.chain ?? []);
+    return [...new Set([...cas, ...above].map((c) => c.toString()))].join('');
+  }
+
+  /** The list the CSMS sent last, from either copy. */
+  #storedList(): CsmsTrustList | 'outdated' | 'unreadable' | null {
+    const copies = [CSMS_TRUST_KEY, CSMS_TRUST_COPY_KEY] as const;
+    const texts = copies.map((key) => this.#store.internal(key) ?? '').filter((t) => t !== '');
+    if (texts.includes(OUTDATED_LIST)) return 'outdated';
+    for (const text of texts) {
+      try {
+        const list = parseCsmsTrust(JSON.parse(text));
+        if (list !== null) return list;
+      } catch {
+        // The other copy may read.
+      }
+    }
+    return texts.length === 0 ? null : 'unreadable';
+  }
+
+  #blockedNow(problems: string[]): readonly string[] {
+    if (this.#fromCsms !== null && typeof this.#fromCsms !== 'string')
+      return this.#fromCsms.blocked;
+    const text = this.#store.internal(CSMS_BLOCKED_KEY) ?? '';
+    if (text === '') return [];
+    try {
+      const ids = JSON.parse(text) as unknown;
+      if (Array.isArray(ids) && ids.every(isName)) return ids;
+    } catch {
+      // Said below.
+    }
+    // Neither the list nor this reads. The others keep charging: a blocked member has no cached
+    // password any more (it went when the list came), and no certificate counts.
+    problems.push('blocked stations of the CSMS unreadable');
+    return [];
+  }
+
+  /**
+   * Every CA whose certificates count now: those of this controller, then those the CSMS named. None
+   * while the list of the CSMS is outdated or does not read: it also says which ones are revoked.
+   */
+  #all(): X509Certificate[] {
+    if (typeof this.#fromCsms === 'string') return [];
+    const own = new Set(this.#cas.map((c) => c.fingerprint256));
+    const more = this.#fromCsms?.authorities.filter((c) => !own.has(c.fingerprint256)) ?? [];
+    return [...this.#cas, ...more];
+  }
+
+  /**
+   * Stores the list the CSMS sent (EVtivity mode): it replaces the one before. False when it is not
+   * valid; the one before then stays.
+   */
+  async setFromCsms(data: unknown): Promise<boolean> {
+    const list = this.#readsCsms ? parseCsmsTrust(data) : null;
+    if (list === null) return false;
+    const text = JSON.stringify(data);
+    await this.#write({
+      [CSMS_TRUST_KEY]: text,
+      [CSMS_TRUST_COPY_KEY]: text,
+      [CSMS_BLOCKED_KEY]: list.blocked.length === 0 ? '' : JSON.stringify(list.blocked),
+    });
+    return true;
   }
 
   /** Where the CA set comes from. */
-  caSource(): 'bootstrap' | 'store' | 'none' {
+  caSource(): 'bootstrap' | 'store' | 'csms' | 'none' {
     if (this.#bootstrapCa !== undefined) return 'bootstrap';
-    return this.#cas.length === 0 ? 'none' : 'store';
+    if (this.#cas.length > 0) return 'store';
+    return this.#all().length === 0 ? 'none' : 'csms';
   }
 
   view(): TrustView {
     const profile3 = this.#profile3;
+    const list = typeof this.#fromCsms === 'string' ? null : this.#fromCsms;
+    const members = this.#members();
+    const listed = (id: string): readonly string[] => list?.names.get(id) ?? [id];
+    const namesOf = (id: string): ReadonlySet<string> => {
+      const others = new Set([...members, ...(list?.names.keys() ?? [])]);
+      others.delete(id);
+      const taken = new Set([...others].flatMap(listed));
+      return new Set(listed(id).filter((name) => !taken.has(name)));
+    };
     return {
-      cas: this.#cas,
+      cas: this.#all(),
       csoName: this.rules().csoName,
-      denied: new Set(this.#rules.denied),
+      denied: new Set([...this.#rules.denied, ...(list?.revoked ?? [])]),
       profileOf: (id) => (profile3.has(id) || profile3.has('*') ? 3 : 2),
+      namesOf,
+      blocked: this.#blocked,
+      csmsDecides: this.#readsCsms,
+      csmsAuthorities: new Set(list?.authorities.map((ca) => ca.fingerprint256)),
     };
   }
 
+  /** Whom the controller trusts for station certificates now, wherever it comes from. */
   cas(): CaInfo[] {
-    return this.#cas.map(info);
+    return this.#all().map(info);
   }
 
   rules(): MemberCertRules {

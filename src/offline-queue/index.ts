@@ -15,6 +15,7 @@ export interface QueueStore {
   queuedSummary(): Promise<{ stationId: string; count: number }[]>;
   queuedCount(stationId: string): Promise<number>;
   releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]>;
+  releaseFormer(owner: string): Promise<{ stationId: string; count: number }[]>;
   deleteQueued(stationId: string, seq: number): Promise<boolean>;
 }
 
@@ -75,6 +76,11 @@ export class OfflineQueue {
   /** Releases the held messages of one station, or of all, for the next drain. */
   releaseHeld(stationId: string | null): Promise<{ stationId: string; count: number }[]> {
     return this.#store.releaseHeld(stationId);
+  }
+
+  /** The operator gives the messages of one CSMS before to the present one. */
+  releaseFormer(owner: string): Promise<{ stationId: string; count: number }[]> {
+    return this.#store.releaseFormer(owner);
   }
 
   /** Removes a message the CSMS answered, or one LC.230 says to drop. */

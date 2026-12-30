@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 import type { X509Certificate } from 'node:crypto';
+import { derAt, derChildren } from '../lib/der-read.js';
 import type { TrustView } from '../lib/station-trust.js';
 
 /** OIDs of the extended key usages that allow a TLS client certificate (L12). */
@@ -35,8 +36,13 @@ export type CredentialDecision =
       certificate?: { commonName: string; fingerprint256: string };
       /** The password stays usable: a profile 2 member's Basic header. */
       basic: boolean;
+      /** Why the certificate it showed beside its password does not count (EVtivity mode). */
+      ignored?: string;
     }
   | { ok: false; reason: string };
+
+/** The refusal of a member the CSMS blocked. */
+export const BLOCKED = 'blocked by the CSMS';
 
 /** Most intermediates between a member certificate and a CA of the set. */
 export const MAX_INTERMEDIATES = 3;
@@ -46,42 +52,6 @@ const signs = (issuer: X509Certificate, cert: X509Certificate): boolean =>
 
 const validAt = (cert: X509Certificate, nowMs: number): boolean =>
   nowMs >= cert.validFromDate.getTime() && nowMs < cert.validToDate.getTime();
-
-/** One DER element: its tag and the bounds of its content in the buffer. */
-interface Der {
-  tag: number;
-  start: number;
-  end: number;
-}
-
-/** Reads the DER element at `at` (definite lengths only, as DER requires); null when malformed. */
-function derAt(buf: Buffer, at: number, limit: number): Der | null {
-  if (at + 2 > limit) return null;
-  const tag = buf[at] as number;
-  let length = buf[at + 1] as number;
-  let start = at + 2;
-  if (length & 0x80) {
-    const n = length & 0x7f;
-    if (n === 0 || n > 4 || start + n > limit) return null;
-    length = 0;
-    for (let i = 0; i < n; i++) length = length * 256 + (buf[start + i] as number);
-    start += n;
-  }
-  const end = start + length;
-  return end > limit ? null : { tag, start, end };
-}
-
-/** The child elements of a constructed element; null when one is malformed. */
-function derChildren(buf: Buffer, parent: Der): Der[] | null {
-  const out: Der[] = [];
-  for (let at = parent.start; at < parent.end;) {
-    const child = derAt(buf, at, parent.end);
-    if (child === null) return null;
-    out.push(child);
-    at = child.end;
-  }
-  return out;
-}
 
 const BASIC_CONSTRAINTS_OID = Buffer.from([0x55, 0x1d, 0x13]);
 
@@ -134,7 +104,7 @@ function mayIssue(cert: X509Certificate, below: number): boolean {
 }
 
 /**
- * True when the leaf chains to a CA of the set (review L2): directly, or through at most
+ * The CA of the set the leaf chains to, or null (review L2): directly, or through at most
  * MAX_INTERMEDIATES intermediates from the presented chain, each a CA certificate valid now that
  * signed the link below it. Every issuer, the CA of the set too, must be a CA whose
  * pathLenConstraint allows the intermediates below it, so a recheck after a CA change applies the
@@ -146,23 +116,57 @@ function chainsToSet(
   chain: readonly X509Certificate[],
   cas: readonly X509Certificate[],
   nowMs: number,
-): boolean {
+): X509Certificate | null {
   let current = leaf;
   const used = new Set<string>();
   for (let depth = 0; depth <= MAX_INTERMEDIATES; depth++) {
     // `depth` intermediates lie below an issuer found at this step.
-    if (cas.some((ca) => validAt(ca, nowMs) && mayIssue(ca, depth) && signs(ca, current)))
-      return true;
-    if (depth === MAX_INTERMEDIATES) return false;
+    const end = cas.find((ca) => validAt(ca, nowMs) && mayIssue(ca, depth) && signs(ca, current));
+    if (end !== undefined) return end;
+    if (depth === MAX_INTERMEDIATES) return null;
     const next = chain.find(
       (c) =>
         !used.has(c.fingerprint256) && mayIssue(c, depth) && validAt(c, nowMs) && signs(c, current),
     );
-    if (next === undefined) return false;
+    if (next === undefined) return null;
     used.add(next.fingerprint256);
     current = next;
   }
-  return false;
+  return null;
+}
+
+type CredentialInput = {
+  stationId: string;
+  presented: PresentedCertificate | undefined;
+  /** A Basic header whose user is the station id was sent. */
+  basic: boolean;
+  trust: TrustView;
+  nowMs: number;
+  /**
+   * The connection is open already. In EVtivity mode the day a certificate expires ends none (safety
+   * rule S24): the station renews over it.
+   */
+  open?: boolean;
+};
+
+/** Why a presented certificate signs the member in, or not. */
+function certificateProblem(cert: PresentedCertificate, o: CredentialInput): string | null {
+  const { leaf } = cert;
+  const { trust, nowMs } = o;
+  if (!cert.authorized) return 'certificate does not verify';
+  const stays = o.open === true && trust.csmsDecides;
+  if (!stays && !validAt(leaf, nowMs)) return 'certificate not valid now';
+  const authority = chainsToSet(leaf, cert.chain ?? [], trust.cas, nowMs);
+  if (authority === null) return 'certificate not issued by the station client CA';
+  if (typeof cert.commonName !== 'string' || !trust.namesOf(o.stationId).has(cert.commonName))
+    return 'certificate CN is not the station id';
+  if (!clientAuthUsage(cert.extKeyUsage)) return 'certificate not for client authentication';
+  // The CSMS signed it for this station with its own organization in it. The name the operator set
+  // is for the certificates of other authorities.
+  const asksForCso = trust.csoName !== '' && !trust.csmsAuthorities.has(authority.fingerprint256);
+  if (asksForCso && (typeof cert.organization !== 'string' || cert.organization !== trust.csoName))
+    return 'certificate O is not the CSO name';
+  return trust.denied.has(leaf.fingerprint256) ? 'certificate denied' : null;
 }
 
 /**
@@ -170,45 +174,35 @@ function chainsToSet(
  * the design plan, invariants P1 to P3), at connect and at every
  * recheck after a trust change. A presented certificate counts only with a CA set: it must have
  * verified at the handshake, be issued by a CA of the current set (a replaced or removed CA counts
- * no more), be valid at the controller clock, carry one CN equal to the member id, allow client
- * authentication, name the configured CSO in one O (A00.FR.404) and not be denied. A certificate
- * that fails is refused, never passed over for the password. A profile 3 member signs in only
- * with a certificate.
+ * no more), be valid at the controller clock, carry one CN that is a name of the member (its id, or
+ * its serial number where the CSMS says so, OCPP 2.1 A00.FR.511), allow client
+ * authentication, name the configured CSO in one O (A00.FR.404) and not be denied. A profile 3 member
+ * signs in only with a certificate. A member the CSMS blocked signs in with nothing.
+ *
+ * In Universal mode a certificate that fails is refused, never passed over for the password. In
+ * EVtivity mode the CSMS knows the security profile of the station and decides about its password
+ * (safety rule S26): many stations show a certificate whenever a server asks, so one that does not
+ * count is left out and the password goes to the CSMS alone, which refuses it on profile 3.
  */
-export function memberCredential(o: {
-  stationId: string;
-  presented: PresentedCertificate | undefined;
-  /** A Basic header whose user is the station id was sent. */
-  basic: boolean;
-  trust: TrustView;
-  nowMs: number;
-}): CredentialDecision {
-  const profile = o.trust.profileOf(o.stationId);
-  const cert = o.trust.cas.length === 0 ? undefined : o.presented;
-  if (cert !== undefined) {
-    const leaf = cert.leaf;
-    if (!cert.authorized) return { ok: false, reason: 'certificate does not verify' };
-    if (!(o.nowMs >= leaf.validFromDate.getTime() && o.nowMs < leaf.validToDate.getTime()))
-      return { ok: false, reason: 'certificate not valid now' };
-    if (!chainsToSet(leaf, cert.chain ?? [], o.trust.cas, o.nowMs))
-      return { ok: false, reason: 'certificate not issued by the station client CA' };
-    if (typeof cert.commonName !== 'string' || cert.commonName !== o.stationId)
-      return { ok: false, reason: 'certificate CN is not the station id' };
-    if (!clientAuthUsage(cert.extKeyUsage))
-      return { ok: false, reason: 'certificate not for client authentication' };
-    if (
-      o.trust.csoName !== '' &&
-      (typeof cert.organization !== 'string' || cert.organization !== o.trust.csoName)
-    )
-      return { ok: false, reason: 'certificate O is not the CSO name' };
-    if (o.trust.denied.has(leaf.fingerprint256)) return { ok: false, reason: 'certificate denied' };
+export function memberCredential(o: CredentialInput): CredentialDecision {
+  const { trust } = o;
+  if (trust.blocked.has(o.stationId)) return { ok: false, reason: BLOCKED };
+  const profile = trust.profileOf(o.stationId);
+  const cert = trust.cas.length === 0 ? undefined : o.presented;
+  const problem = cert === undefined ? null : certificateProblem(cert, o);
+  if (cert !== undefined && problem === null) {
     return {
       ok: true,
-      certificate: { commonName: cert.commonName, fingerprint256: leaf.fingerprint256 },
+      certificate: {
+        commonName: String(cert.commonName),
+        fingerprint256: cert.leaf.fingerprint256,
+      },
       basic: profile === 2 && o.basic,
     };
   }
+  if (problem !== null && !(trust.csmsDecides && o.basic && profile === 2))
+    return { ok: false, reason: problem };
   if (profile === 3) return { ok: false, reason: 'profile 3 member without a valid certificate' };
   if (!o.basic) return { ok: false, reason: 'no credentials' };
-  return { ok: true, basic: true };
+  return { ok: true, basic: true, ...(problem === null ? {} : { ignored: problem }) };
 }

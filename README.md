@@ -37,7 +37,7 @@ Use a Local Controller when a site must keep charging and billing through intern
 | Site budget               | Fixed: the capacity of the top of the local tree                                                           | Sent by the CSMS, following the rest of the site      |
 | Controller updates        | Started on the admin page                                                                                  | Sent by the CSMS                                      |
 | Server certificate        | From the bootstrap file, or uploaded on the admin page                                                     | From the bootstrap file until the CSMS signs one      |
-| Profile 3 stations        | Station client CA, rules and controller certificate uploaded on the admin page, or from the bootstrap file | From the bootstrap file                               |
+| Profile 3 stations        | Station client CA, rules and controller certificate uploaded on the admin page, or from the bootstrap file | From the CSMS, and from the bootstrap file            |
 | Messages the CSMS refuses | Kept; retry and export on the admin page                                                                   | Kept; reported to the CSMS and retried from there     |
 | Visible to the CSMS       | Only the stations                                                                                          | The stations and the controller                       |
 
@@ -146,6 +146,8 @@ The controller image is `ghcr.io/evtivity/evtivity-local-controller`. It reads o
 | `keys`          | `provider: "file"` with `passphraseFile`, a container runtime secret, and `storeKeyFile`. Every key file must be encrypted PKCS#8 under that passphrase                                                                                |
 
 With security profile 2 the CSMS can change the password of the controller's own connection (`SetVariables` `SecurityCtrlr.BasicAuthPassword`; **Rotate Credentials** on the controller page of the EVtivity CSMS). The controller keeps the new password in its encrypted store and offers it from the next connection on. It also keeps the last one that worked and the one of the bootstrap file, and tries the next of them when the CSMS refuses one. After a change the bootstrap password no longer works at the CSMS: when the store is lost, set a new password in the CSMS and in the bootstrap file.
+
+Everything the CSMS gave the controller (passwords, certificates, root certificates, the authorities of the stations) belongs to that CSMS. When you change the address of the CSMS or the identity of the controller, or switch to Universal mode, the controller signs in with the bootstrap file at the next start and holds back the messages that wait for the CSMS before. If the change was an error, correct it: at the next start the controller uses that data again and sends the messages. Only the list of station authorities is not used again: until the CSMS sends the new one, stations with a certificate wait. Stations with a password do not. The controller keeps the sign-in of one other CSMS it was connected to and gives it to nobody else. A new setup code deletes the passwords and certificates. The messages stay under **Refused Messages** on the admin page. When you change only the CSMS root CA file, the controller keeps its password and its certificate and forgets the root certificates and authorities, which the CSMS sends again.
 
 ### Prepare the Files
 

@@ -100,9 +100,6 @@ describe('the bootstrap file and what the admin page stored', () => {
     expect(next.applied).toEqual({
       [SETUP_ID_KEY]: 'two',
       [OWN_SETUP_KEY]: '',
-      'lc:ownPasswords': '',
-      // In the same commit: a power cut never loses what the next step has to clean up.
-      'lc:csmsChanged': 'compare',
     });
   });
 

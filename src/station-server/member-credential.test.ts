@@ -10,6 +10,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import type { TrustView } from '../lib/station-trust.js';
 import { createTestPki } from '../testing/pki.js';
 import {
+  BLOCKED,
   basicConstraints,
   memberCredential,
   type PresentedCertificate,
@@ -48,6 +49,10 @@ function trust(o: Partial<TrustView> & { profile3?: string[] } = {}): TrustView 
     csoName: o.csoName ?? '',
     denied: o.denied ?? new Set(),
     profileOf: (id) => (p3.has(id) ? 3 : 2),
+    namesOf: o.namesOf ?? ((id) => new Set([id])),
+    blocked: o.blocked ?? new Set(),
+    csmsDecides: o.csmsDecides ?? false,
+    csmsAuthorities: o.csmsAuthorities ?? new Set(),
   };
 }
 
@@ -66,6 +71,40 @@ const decide = (
 
 describe('memberCredential (profile 3 plan, P1 to P3)', () => {
   const good = presented(pki.station('CS01').cert);
+
+  it('compares the name with those the CSMS gave the member (A00.FR.511)', () => {
+    const serial = presented(pki.station('SN-77').cert);
+    const named = trust({ namesOf: (id) => new Set([id === 'CS01' ? 'SN-77' : id]) });
+    expect(decide(serial, named)).toMatchObject({ ok: true });
+    expect(decide(serial, trust())).toMatchObject({ ok: false });
+    // Its identity is no name of its certificate then.
+    expect(decide(good, named)).toMatchObject({ ok: false });
+    // Renewed with the other allowed name: both count until the CSMS drops one.
+    const both = trust({ namesOf: () => new Set(['CS01', 'SN-77']) });
+    for (const cert of [good, serial]) expect(decide(cert, both)).toMatchObject({ ok: true });
+  });
+
+  it('lets a member the CSMS blocked in with nothing', () => {
+    const refused = { ok: false, reason: BLOCKED };
+    for (const csmsDecides of [true, false]) {
+      const blocked = trust({ blocked: new Set(['CS01']), csmsDecides });
+      expect(decide(good, blocked)).toEqual(refused);
+      expect(decide(undefined, blocked, { basic: true })).toEqual(refused);
+      expect(decide(good, blocked, { basic: true })).toEqual(refused);
+      expect(decide(undefined, blocked, { basic: true, stationId: 'CS02' }).ok).toBe(true);
+    }
+  });
+
+  it('counts an authority below a root, and no sister of it', () => {
+    const inter = trust({ cas: [new X509Certificate(pki.intermediateCaCert)] });
+    expect(decide(presented(pki.intermediateStation('CS01').cert), inter).ok).toBe(true);
+    // TLS verified it: it knows the root for the path.
+    expect(decide(presented(pki.sisterStation('CS01').cert), inter)).toEqual({
+      ok: false,
+      reason: 'certificate not issued by the station client CA',
+    });
+    expect(decide(good, inter).ok).toBe(false);
+  });
 
   it('LC.081 admits a profile 3 member with a certificate of the CA, its CN and client usage', () => {
     expect(decide(good, trust({ profile3: ['CS01'] }))).toEqual({
@@ -229,5 +268,62 @@ describe('memberCredential (profile 3 plan, P1 to P3)', () => {
     expect(decide(good, none, { basic: true })).toEqual({ ok: true, basic: true });
     expect(decide(good, none)).toEqual({ ok: false, reason: 'no credentials' });
     expect(decide(good, trust({ cas: [], profile3: ['CS01'] }))).toMatchObject({ ok: false });
+  });
+});
+
+describe('memberCredential in EVtivity mode: the CSMS decides about a password (S26)', () => {
+  const good = presented(pki.station('CS01').cert);
+  const evtivity = (o: Parameters<typeof trust>[0] = {}) => trust({ csmsDecides: true, ...o });
+  /** What a charger may show beside its password, and why it does not count. */
+  const OTHERS: [string, PresentedCertificate, TrustView][] = [
+    [
+      'of a factory',
+      { ...presented(pki.rogueStation('CS01').cert), authorized: false },
+      evtivity(),
+    ],
+    ['of another authority', presented(pki.rogueStation('CS01').cert), evtivity()],
+    ['of another charger', presented(pki.station('CS02').cert), evtivity()],
+    ['revoked', good, evtivity({ denied: new Set([good.leaf.fingerprint256]) })],
+  ];
+
+  it.each(OTHERS)('goes on with the password beside a certificate %s', (_name, cert, view) => {
+    expect(decide(cert, view, { basic: true })).toEqual({
+      ok: true,
+      basic: true,
+      ignored: expect.any(String) as string,
+    });
+    // The certificate alone opens nothing, and Universal mode refuses as before.
+    expect(decide(cert, view)).toMatchObject({ ok: false });
+    expect(decide(cert, { ...view, csmsDecides: false }, { basic: true })).toMatchObject({
+      ok: false,
+    });
+  });
+
+  it('takes both when the certificate counts', () => {
+    expect(decide(good, evtivity(), { basic: true })).toMatchObject({
+      ok: true,
+      certificate: { commonName: 'CS01' },
+      basic: true,
+    });
+  });
+
+  it('gives a station that this controller holds on profile 3 no way in by its password', () => {
+    const [, cert, view] = OTHERS[0] ?? [];
+    if (cert === undefined || view === undefined) throw new Error('no case');
+    const held = { ...view, profileOf: () => 3 as const };
+    expect(decide(cert, held, { basic: true })).toMatchObject({ ok: false });
+  });
+
+  it('asks no organization of a certificate the CSMS signed', () => {
+    const named = { csoName: 'Another Company' };
+    const ofCsms = new Set([CA.fingerprint256]);
+    expect(decide(good, evtivity({ ...named, csmsAuthorities: ofCsms }))).toMatchObject({
+      ok: true,
+    });
+    // One of the authority in the bootstrap file is asked as before.
+    expect(decide(good, evtivity(named))).toMatchObject({
+      ok: false,
+      reason: 'certificate O is not the CSO name',
+    });
   });
 });

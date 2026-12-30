@@ -7,9 +7,12 @@ import {
   type CertificateSignedRequest,
   type ClearChargingProfileRequest,
   type DataTransferRequest,
+  type DeleteCertificateRequest,
   type GetBaseReportRequest,
+  type GetInstalledCertificateIdsRequest,
   type GetReportRequest,
   type GetVariablesRequest,
+  type InstallCertificateRequest,
   type PublishFirmwareRequest,
   type ResetRequest,
   type SendLocalListRequest,
@@ -19,6 +22,7 @@ import {
   type UnpublishFirmwareRequest,
   type UpdateFirmwareRequest,
 } from '@evtivity/ocpp-protocol';
+import type { CertificateHash } from '../csms-link/csms-trust.js';
 import type { CsmsClock } from '../lib/csms-clock.js';
 import type { Logger } from '../lib/logger.js';
 import type { Scheduler } from '../lib/scheduler.js';
@@ -28,6 +32,7 @@ import { LC_CERTIFICATE_CUSTOM_DATA, LC_KEY_TYPES, type LcCertificate } from './
 
 export * from './boot.js';
 export * from './lc-certificate.js';
+export * from './own-certificate.js';
 export * from './security-events.js';
 
 /** The answer to one CSMS call: a CALLRESULT payload or a CALLERROR. */
@@ -71,6 +76,13 @@ export interface OwnHandlersOptions {
   ) => Promise<{ status: 'Accepted' | 'Rejected'; reason?: string }>;
   /** The LC's local authorization list and cache (LC02, plan 8.6). */
   authData: LocalAuthData;
+  /** The roots of the CSMS (M03 to M05) and the controller's own client certificate (A02). */
+  roots: {
+    install(pem: string): Promise<string | null>;
+    list(): CertificateHash[];
+    remove(hash: CertificateHash): Promise<'Accepted' | 'Failed' | 'NotFound'>;
+  };
+  ownCertificate: { request(): Promise<void> };
   /** The LCCertificate requests, for the CSMS's trigger (LCD-53). */
   lcCertificate: Pick<LcCertificate, 'canRequest' | 'forceRequest'>;
   /**
@@ -115,6 +127,9 @@ export const HANDLED_ACTIONS = [
   'TriggerMessage',
   'DataTransfer',
   'CertificateSigned',
+  'InstallCertificate',
+  'GetInstalledCertificateIds',
+  'DeleteCertificate',
   'SendLocalList',
   'GetLocalListVersion',
   'ClearCache',
@@ -210,6 +225,30 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
             : { status: result.status, statusInfo: { reasonCode: result.reason.slice(0, 20) } },
       };
     },
+    // The controller has no use for the other roots: a station keeps its own.
+    InstallCertificate: async (req: InstallCertificateRequest) => {
+      if (req.certificateType !== 'CSMSRootCertificate') return { payload: { status: 'Rejected' } };
+      const problem = await o.roots.install(req.certificate);
+      return {
+        payload:
+          problem === null
+            ? { status: 'Accepted' }
+            : { status: 'Rejected', statusInfo: { reasonCode: problem.slice(0, 20) } },
+      };
+    },
+    GetInstalledCertificateIds: (req: GetInstalledCertificateIdsRequest) => {
+      const asked = req.certificateType?.includes('CSMSRootCertificate') !== false;
+      const roots = asked ? o.roots.list() : [];
+      if (roots.length === 0) return Promise.resolve({ payload: { status: 'NotFound' } });
+      const certificateHashDataChain = roots.map((certificateHashData) => ({
+        certificateType: 'CSMSRootCertificate',
+        certificateHashData,
+      }));
+      return Promise.resolve({ payload: { status: 'Accepted', certificateHashDataChain } });
+    },
+    DeleteCertificate: async (req: DeleteCertificateRequest) => ({
+      payload: { status: await o.roots.remove(req.certificateHashData) },
+    }),
     // LC02.FR.130, D01: the cluster's local list. Refused (Failed) while LocalAuthorizationList
     // is not an active function, as GetLocalListVersion then reports no list (D02.FR.03).
     SendLocalList: async (req: SendLocalListRequest) => {
@@ -282,8 +321,20 @@ export function createOwnHandlers(o: OwnHandlersOptions): {
         return Promise.resolve({ payload: { status: 'Accepted' } });
       }
       if (req.requestedMessage === 'SignChargingStationCertificate') {
-        // LCD-53: only the LCCertificate (the LC has no station certificate of its own), and
-        // only when OcppLcUrl names a DNS name, so an Accepted trigger is never one that fails.
+        // Without the LCCertificate customData: the client certificate of the own connection (A02).
+        if (req.customData === undefined) {
+          o.scheduler.after(0, () => {
+            o.ownCertificate.request().catch((err: unknown) => {
+              o.logger.warn(
+                { err },
+                'client certificate not requested; the CSMS triggers it again',
+              );
+            });
+          });
+          return Promise.resolve({ payload: { status: 'Accepted' } });
+        }
+        // LCD-53: only when OcppLcUrl names a DNS name, so an Accepted trigger is never one that
+        // fails.
         if (!isLcCertificateTrigger(req.customData) || !o.lcCertificate.canRequest()) {
           return Promise.resolve({ payload: { status: 'Rejected' } });
         }

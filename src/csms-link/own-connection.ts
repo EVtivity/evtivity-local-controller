@@ -45,11 +45,12 @@ export class NotConnectedError extends Error {
 export interface OwnConnectionOptions {
   baseUrl: string;
   identity: string;
-  ca: string;
+  /** The CSMS roots of the next attempt. */
+  ca: () => string;
   /** The credentials of the next attempt; read at each one (the password can change). */
   auth: () => CsmsAuth;
-  /** The CSMS refused (401, 403) or accepted the credentials of the last attempt. */
-  onAuth: (accepted: boolean) => void;
+  /** What came of the last attempt: the CSMS took or refused (401, 403) it, or gave no answer. */
+  onAuth: (result: 'accepted' | 'refused' | 'no_answer') => void;
   scheduler: Scheduler;
   logger: Logger;
   /** Seconds; read at each use so a SetVariables change applies to the next call. */
@@ -72,6 +73,7 @@ export class OwnConnection implements OwnLink {
   readonly #correlator: Correlator;
   #problem: PlainProblem | null = null;
   #socket: WebSocket | undefined;
+  #serverRoot: string | null = null;
   #enabled = false;
   #connecting = false;
   #attempt = 0;
@@ -102,6 +104,16 @@ export class OwnConnection implements OwnLink {
     if (this.#socket !== undefined) closeSocket(this.#socket, this.#o.scheduler, 1000, reason);
   }
 
+  /** Closes the open connection, and opens another one with the credentials and roots of then. */
+  reconnect(reason: string): void {
+    if (this.#socket !== undefined) closeSocket(this.#socket, this.#o.scheduler, 1000, reason);
+  }
+
+  /** The root of the server certificate of the open connection, SHA-256; null when unknown. */
+  serverRoot(): string | null {
+    return this.#socket === undefined ? null : this.#serverRoot;
+  }
+
   /** Why the last attempt did not open; null once one did. */
   problem(): PlainProblem | null {
     return this.#problem;
@@ -124,13 +136,14 @@ export class OwnConnection implements OwnLink {
       baseUrl: this.#o.baseUrl,
       identity: this.#o.identity,
       protocols: ['ocpp2.1'],
-      ca: this.#o.ca,
+      ca: this.#o.ca(),
       auth: this.#o.auth(),
       handshakeTimeoutMs: this.#o.messageTimeoutS() * 1000,
     });
     this.#connecting = false;
-    if (result.ok) this.#o.onAuth(true);
-    else if (result.reason === 'unauthorized') this.#o.onAuth(false);
+    this.#o.onAuth(
+      result.ok ? 'accepted' : result.reason === 'unauthorized' ? 'refused' : 'no_answer',
+    );
     this.#problem = result.ok ? null : plainFailure(result);
     if (!result.ok) {
       this.#o.logger.warn(failureFields(result), 'own CSMS connection failed');
@@ -145,6 +158,7 @@ export class OwnConnection implements OwnLink {
     this.#attempt = 0;
     const socket = result.socket;
     this.#socket = socket;
+    this.#serverRoot = result.serverRoot;
     // A protocol error closes this socket and the LC reconnects; it never ends the process (H1).
     socket.on('error', (err: Error & { code?: string }) => {
       this.#o.logger.warn({ code: err.code, message: err.message }, 'own CSMS websocket error');

@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { z } from 'zod';
+import { IN_USE_FILE } from '../admin/reset-request.js';
 import { releaseBaseUrlProblem } from '../firmware/native-location.js';
 import type { bootstrapSchema } from '../lib/bootstrap.js';
 import { canonicalHost } from '../lib/host-names.js';
@@ -34,6 +35,20 @@ function asSetupError(err: unknown): unknown {
     );
   }
   return new SetupError(err.detail === '' ? err.message : `${err.message} (${err.detail})`);
+}
+
+/** Refuses without administrator rights: every file would look missing, and the advice be wrong. */
+export async function requireRights(
+  paths: NativePaths,
+  what: string,
+  platform: string = process.platform,
+): Promise<void> {
+  await readdir(paths.config).catch((err: unknown) => {
+    if (!['EACCES', 'EPERM'].includes(errorCode(err) ?? '')) return;
+    throw new SetupError(
+      `${what} needs administrator rights. ${platform === 'win32' ? 'Run it in a command prompt opened as administrator.' : 'Run it with sudo.'}`,
+    );
+  });
 }
 
 export interface SetupOptions {
@@ -89,7 +104,8 @@ async function unusedUniversal(paths: NativePaths): Promise<boolean> {
   return (
     current !== null &&
     current.security === undefined &&
-    existsSync(join(paths.data, 'admin-first-run-code'))
+    existsSync(join(paths.data, 'admin-first-run-code')) &&
+    !existsSync(join(paths.data, IN_USE_FILE))
   );
 }
 
@@ -107,9 +123,9 @@ async function setStoreAside(storeFile: string, nowMs: number): Promise<string |
       if (errorCode(err) !== 'ENOENT') throw err;
     }
   }
-  // The launcher's record and store copies belong to the store that moved.
+  // The launcher's record, store copies and the mark of a reset belong to the store that moved.
   for (const name of await readdir(folder)) {
-    if (name === 'launcher.json' || name.startsWith('store-snapshot-')) {
+    if (name === 'launcher.json' || name === IN_USE_FILE || name.startsWith('store-snapshot-')) {
       await rm(join(folder, name), { recursive: true, force: true });
     }
   }

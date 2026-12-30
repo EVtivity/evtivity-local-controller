@@ -17,6 +17,8 @@ export interface StubConnection {
   /** The EVtivity simulator marker header, when relayed (LCD-72). */
   simulatorMarker: string | undefined;
   clientCertCn: string | undefined;
+  /** The certificate of the member the controller names (safety rule S18). */
+  memberCertificate: string | undefined;
   extensions: string;
   socket: WebSocket;
   /** Text frames received, as received. */
@@ -32,6 +34,7 @@ export interface CsmsStubOptions {
     identity: string,
     authorization: string | undefined,
     certCn: string | undefined,
+    memberCertificate?: string,
   ) => number | null;
   /** Answers a CALL on a connection; undefined leaves it unanswered. */
   answer?: (
@@ -97,7 +100,7 @@ export class CsmsStub {
     this.#server = createServer({
       cert: options.pki.csmsCert,
       key: options.pki.csmsKey,
-      ca: options.pki.caCert,
+      ca: options.pki.caCert + options.pki.rogueCaCert,
       requestCert: true,
       rejectUnauthorized: false,
     });
@@ -122,7 +125,13 @@ export class CsmsStub {
         socket instanceof TLSSocket && socket.authorized && typeof peer?.subject.CN === 'string'
           ? peer.subject.CN
           : undefined;
-      const status = options.authorize?.(identity, req.headers.authorization, certCn) ?? null;
+      const status =
+        options.authorize?.(
+          identity,
+          req.headers.authorization,
+          certCn,
+          [req.headers['x-evtivity-member-certificate']].flat()[0],
+        ) ?? null;
       if (status !== null) {
         this.refused.push({ identity, status });
         socket.end(
@@ -138,6 +147,7 @@ export class CsmsStub {
           authorization: req.headers.authorization,
           simulatorMarker: [req.headers['x-evtivity-simulator']].flat()[0],
           clientCertCn: certCn,
+          memberCertificate: [req.headers['x-evtivity-member-certificate']].flat()[0],
           extensions: ws.extensions,
           socket: ws,
           frames: [],
@@ -164,6 +174,15 @@ export class CsmsStub {
         });
       });
     });
+  }
+
+  /** The operator changes the server certificate: every connection ends, the next ones see it. */
+  changeCertificate(tls: { cert: string; key: string }): void {
+    this.#server.setSecureContext({
+      ...tls,
+      ca: this.#o.pki.caCert + this.#o.pki.rogueCaCert,
+    });
+    for (const client of this.#wss.clients) client.terminate();
   }
 
   async start(port = 0, host = '127.0.0.1'): Promise<number> {
@@ -195,8 +214,13 @@ export class CsmsStub {
   }
 
   async stop(): Promise<void> {
-    for (const client of this.#wss.clients) client.terminate();
     this.#wss.close();
+    await this.away();
+  }
+
+  /** Out of reach until `start(port)`. */
+  async away(): Promise<void> {
+    for (const client of this.#wss.clients) client.terminate();
     this.#server.closeAllConnections();
     await new Promise<void>((resolve) =>
       this.#server.close(() => {

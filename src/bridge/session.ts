@@ -189,6 +189,8 @@ export interface BridgeSession {
   /** Sends an LC-initiated call to the station (an `lc-` id); its reply is never forwarded. */
   callStation(action: string, payload: Record<string, unknown>): Promise<Record<string, unknown>>;
   mode(): SessionMode;
+  /** The station has no proven credentials any more: from now on as one of LC.061. */
+  unverified(): void;
   /** The CSMS socket of the pair is gone: answer the station locally from now on (LC.110). */
   csmsLost(): void;
   /**
@@ -1313,6 +1315,11 @@ export function createBridgeSession(pair: MemberPair, deps: BridgeDeps): BridgeS
   return {
     callStation,
     mode: () => mode,
+    unverified() {
+      bootAccepted = false;
+      bootCall = undefined;
+      localBoot = undefined;
+    },
     csmsLost() {
       generation++;
       detach();

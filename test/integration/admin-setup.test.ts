@@ -246,7 +246,9 @@ describe('who gets through a step', () => {
     expect(lc.controller.mode.controllerMode()).toBe('universal');
     expect(lc.controller.deviceModel.internal('lc:ownSetupEnc')).toBe('');
     // A new CSMS is never offered a password of the one before.
-    expect(lc.controller.deviceModel.internal('lc:ownPasswords')).toBe('');
+    expect(lc.controller.deviceModel.internal('lc:ownPasswords')).toBeUndefined();
+    // Nor does the store keep it.
+    expect([...lc.controller.deviceModel.stored().values()].join()).not.toContain('an-old-one');
   });
 });
 
@@ -455,7 +457,9 @@ describe('a setup code while a transaction waits', () => {
     await (
       await station()
     )('Heartbeat', {});
-    expect(await lc.controller.store.heldSummary()).toMatchObject([
+    // The new CSMS never hears of them. The operator finds them on the page.
+    expect(await lc.controller.store.heldSummary()).toEqual([]);
+    expect(await lc.controller.store.formerSummary()).toMatchObject([
       { stationId: 'CS01', count: 2 },
     ]);
     expect(got(second)).toEqual([]);
@@ -463,7 +467,7 @@ describe('a setup code while a transaction waits', () => {
     expect(await lc.controller.store.getAuthCache('04A1:ISO14443')).toBeNull();
     client.cookie = undefined;
     await signIn();
-    expect((await client.send('GET', '/held')).body).toContain('2 refused');
+    expect((await client.send('GET', '/held')).body).toContain('2 waiting');
   });
 
   it('for the same CSMS and controller keeps everything and delivers it', async () => {

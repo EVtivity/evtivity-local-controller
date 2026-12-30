@@ -89,6 +89,8 @@ main{max-width:1120px;margin:0 auto;padding:var(--s5)}
 .unit{font-weight:400}
 .req{color:var(--danger-text);font-weight:600}
 input:not([type="checkbox"]),select,textarea{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--control);border-radius:var(--radius-in);background:var(--surface);color:var(--text);font:inherit;transition:border-color .15s,box-shadow .15s}
+select{appearance:none;padding-right:36px;text-overflow:ellipsis;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:right 17px center,right 12px center;background-size:5px 5px;background-repeat:no-repeat}
+@media (forced-colors:active){select{appearance:auto;padding-right:12px;background-image:none}}
 input:not([type="checkbox"]):hover,select:hover,textarea:hover{border-color:var(--text)}
 input:not([type="checkbox"]):focus-visible,select:focus-visible,textarea:focus-visible{outline:none;border-color:var(--ring);box-shadow:0 0 0 3px color-mix(in srgb,var(--ring) 35%,transparent)}
 textarea{min-height:9em;font-family:var(--mono);font-size:13px;line-height:1.45;resize:vertical}
@@ -146,6 +148,7 @@ tbody tr:hover > *{background:color-mix(in srgb,var(--subtle) 60%,transparent)}
 .auth{max-width:440px;margin:var(--s6) auto}
 .auth-brand{display:flex;flex-direction:column;align-items:center;gap:var(--s2);margin:0 0 var(--s5);text-align:center}
 .auth-brand .wordmark{font-size:22px}
+.auth-brand .identity{max-width:100%;overflow-wrap:anywhere}
 .auth h1{font-size:20px;line-height:28px;margin-bottom:var(--s4)}
 .auth .btn{width:100%}
 

@@ -10,7 +10,7 @@ export const HELD_MESSAGES_ID = 'HeldMessages';
 export const RETRY_HELD_MESSAGES_ID = 'RetryHeldMessages';
 
 export interface HeldMessagesOptions {
-  queue: Pick<OfflineQueue, 'held' | 'releaseHeld' | 'queued' | 'queuedCount'>;
+  queue: Pick<OfflineQueue, 'held' | 'releaseHeld' | 'releaseFormer' | 'queued' | 'queuedCount'>;
   /** The LC's own connection. */
   link: {
     call(action: string, payload: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -134,17 +134,23 @@ export class HeldMessages {
   ): Promise<{ status: 'Accepted' | 'Rejected'; data?: { released: number } }> {
     const request = parseRetryHeld(data);
     if (request === null) return { status: 'Rejected' };
-    const released = await this.#o.queue.releaseHeld(request.stationId);
+    const released = this.#deliver(await this.#o.queue.releaseHeld(request.stationId));
+    return { status: 'Accepted', data: { released } };
+  }
+
+  /** The operator, on the page of the controller, sends the messages of one CSMS before to this one. */
+  async sendFormer(owner: string): Promise<number> {
+    return this.#deliver(await this.#o.queue.releaseFormer(owner));
+  }
+
+  #deliver(released: { stationId: string; count: number }[]): number {
     let total = 0;
     for (const { stationId, count } of released) {
       total += count;
       this.#o.resumeDrain(stationId);
     }
-    this.#o.logger.info(
-      { released: total, stationId: request.stationId },
-      'held TransactionEvents released',
-    );
+    this.#o.logger.info({ released: total }, 'held TransactionEvents released');
     this.report();
-    return { status: 'Accepted', data: { released: total } };
+    return total;
   }
 }

@@ -23,11 +23,22 @@ let certificate: { dnsName: boolean; forced: number; types: string[] };
 let charging: string[];
 let firmwareCalls: { kind: string; payload: unknown }[];
 
+const HASH = {
+  hashAlgorithm: 'SHA256',
+  issuerNameHash: 'aa',
+  issuerKeyHash: 'bb',
+  serialNumber: '1',
+} as const;
+let roots: string[];
+let ownRequests: number;
+
 beforeEach(async () => {
   scheduler = new ManualScheduler(Date.parse('2026-12-12T10:00:00.000Z'));
   calls = [];
   resets = [];
   budgets = [];
+  roots = [];
+  ownRequests = 0;
   bootStatus = 'Pending';
   list = { version: 0, entries: new Map(), cacheCleared: 0 };
   certificate = { dnsName: true, forced: 0, types: [] };
@@ -109,6 +120,21 @@ beforeEach(async () => {
       },
     },
     onCertificateSigned: () => Promise.resolve({ status: 'Rejected', reason: 'no open request' }),
+    roots: {
+      install: (pem) => {
+        if (pem === 'bad') return Promise.resolve('not a root, whatever else it may be');
+        roots.push(pem);
+        return Promise.resolve(null);
+      },
+      list: () => roots.map(() => HASH),
+      remove: () => Promise.resolve(roots.pop() === undefined ? 'NotFound' : 'Accepted'),
+    },
+    ownCertificate: {
+      request: () => {
+        ownRequests++;
+        return Promise.resolve();
+      },
+    },
     lcCertificate: {
       canRequest: () => certificate.dnsName,
       forceRequest: (type) => {
@@ -431,9 +457,8 @@ describe('own connection handlers (plan 7.3)', () => {
     expect(certificate.types).toEqual(['ec', 'rsa']);
   });
 
-  it('TriggerMessage SignChargingStationCertificate is Rejected without the LCCertificate customData, for an EVSE, or without a DNS name (LCD-53)', async () => {
+  it('TriggerMessage SignChargingStationCertificate is Rejected with other customData, for an EVSE, or without a DNS name (LCD-53)', async () => {
     for (const request of [
-      { requestedMessage: 'SignChargingStationCertificate' },
       {
         requestedMessage: 'SignChargingStationCertificate',
         customData: {
@@ -503,5 +528,42 @@ describe('the zone budget on the own connection (plan 8.4, safety spec 10.6)', (
       payload: { status: 'Unknown' },
     });
     expect(budgets).toEqual([{ clear: byId }, { clear: byPurpose }]);
+  });
+});
+
+describe('the certificates of the controller itself (M03 to M05, A02)', () => {
+  const payload = async (action: string, request: unknown) => {
+    const result = await handlers.handle(action, request);
+    return 'payload' in result ? result.payload : result;
+  };
+  const ask = { certificateType: ['CSMSRootCertificate'] };
+
+  it('installs, lists and deletes CSMS roots, and no other kind', async () => {
+    expect(await payload('GetInstalledCertificateIds', ask)).toEqual({ status: 'NotFound' });
+    const install = (certificateType: string, certificate: string) =>
+      payload('InstallCertificate', { certificateType, certificate });
+    expect(await install('CSMSRootCertificate', 'root')).toEqual({ status: 'Accepted' });
+    expect(await install('V2GRootCertificate', 'root')).toEqual({ status: 'Rejected' });
+    expect(await install('CSMSRootCertificate', 'bad')).toEqual({
+      status: 'Rejected',
+      statusInfo: { reasonCode: 'not a root, whatever' },
+    });
+    const chain = [{ certificateType: 'CSMSRootCertificate', certificateHashData: HASH }];
+    const listed = { status: 'Accepted', certificateHashDataChain: chain };
+    expect(await payload('GetInstalledCertificateIds', ask)).toEqual(listed);
+    // Without a type every certificate is asked for.
+    expect(await payload('GetInstalledCertificateIds', {})).toEqual(listed);
+    const other = { certificateType: ['V2GRootCertificate'] };
+    expect(await payload('GetInstalledCertificateIds', other)).toEqual({ status: 'NotFound' });
+    const remove = { certificateHashData: HASH };
+    expect(await payload('DeleteCertificate', remove)).toEqual({ status: 'Accepted' });
+    expect(await payload('DeleteCertificate', remove)).toEqual({ status: 'NotFound' });
+  });
+
+  it('asks for its client certificate on a trigger without customData', async () => {
+    const trigger = { requestedMessage: 'SignChargingStationCertificate' };
+    expect(await payload('TriggerMessage', trigger)).toEqual({ status: 'Accepted' });
+    scheduler.advance(0);
+    expect([ownRequests, certificate.forced]).toEqual([1, 0]);
   });
 });

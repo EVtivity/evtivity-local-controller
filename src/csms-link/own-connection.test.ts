@@ -55,7 +55,7 @@ function own(
   return new OwnConnection({
     baseUrl: stub.url,
     identity: 'LC01',
-    ca: pki.caCert,
+    ca: () => pki.caCert,
     auth: () => ({ kind: 'basic', header: 'Basic x' }),
     onAuth: () => undefined,
     scheduler,
@@ -80,7 +80,7 @@ function own(
 describe('OwnConnection', () => {
   it('logs why the CSMS certificate was refused, and no credential', async () => {
     const { logger, lines } = memoryLogger();
-    const link = own(new ManualScheduler(), [], [], { ca: pki.rogueCaCert, logger });
+    const link = own(new ManualScheduler(), [], [], { ca: () => pki.rogueCaCert, logger });
     link.connect();
     await waitFor(() => lines().length > 0, 'the failure in the log');
     expect(lines()[0]).toMatchObject({

@@ -1,7 +1,6 @@
 // Copyright (c) 2026-2027 EVtivity. All rights reserved.
 // SPDX-License-Identifier: BUSL-1.1
 
-import { readdir } from 'node:fs/promises';
 import { get } from 'node:http';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -10,7 +9,6 @@ import { platformId } from '../firmware/native-location.js';
 import { HEALTH_HOST } from '../lib/health.js';
 import { createLogger } from '../lib/logger.js';
 import { setAsideStores, setAsideText } from '../offline-queue/set-aside.js';
-import { errorCode } from './fs-safe.js';
 import { readHostSettings } from './host-settings.js';
 import { launch, payloadVersion } from './launcher.js';
 import { takeLock } from './lock.js';
@@ -18,8 +16,9 @@ import { watchLog } from './log-limit.js';
 import { loadReleaseKeys } from './manifest.js';
 import { parentGone } from './parent-gone.js';
 import { nativePaths } from './paths.js';
+import { resetPassword } from './reset-password.js';
 import { runCommand, serviceControl } from './service-control.js';
-import { SetupError, setup } from './setup.js';
+import { SetupError, requireRights, setup } from './setup.js';
 import { stagePackage } from './stage-package.js';
 import { readActive, readStage, readState } from './state-files.js';
 import { NativeUpdater, PASS_MS } from './updater.js';
@@ -35,13 +34,19 @@ Usage:
   evtivity-lc setup --csms <address> [--code <setup code>]
                                     set it up for an EVtivity CSMS (EVtivity mode)
   evtivity-lc status                show the version, the services and the last update
+  evtivity-lc reset-password        remove a lost password of the admin page and show a new code
+  evtivity-lc version               show the version of the package
 
 Options of setup:
   --dns-name <name>     the name stations and browsers reach this host under
   --identity <id>       the identity of the controller
   --admin-local-only    the admin page answers on this host only
   --releases-from <url> take updates from this mirror of the release page
+  --universal           Universal mode, said explicitly
   --reconfigure         replace the settings of a controller that is set up
+
+Option of reset-password:
+  --yes                 do not ask before the restart
 `;
 
 const paths = nativePaths();
@@ -162,14 +167,37 @@ async function runSetup(args: string[]): Promise<number> {
   return 0;
 }
 
-async function status(): Promise<number> {
-  // Without the rights every line below would say that nothing is set up.
-  await readdir(paths.config).catch((err: unknown) => {
-    if (!['EACCES', 'EPERM'].includes(errorCode(err) ?? '')) return;
-    throw new SetupError(
-      `The status needs administrator rights. ${process.platform === 'win32' ? 'Run it in a command prompt opened as administrator.' : 'Run it with sudo.'}`,
-    );
+async function runResetPassword(args: string[]): Promise<number> {
+  const { values } = parseArgs({ args, options: { yes: { type: 'boolean' } } });
+  if (process.getuid !== undefined && process.getuid() !== 0 && !process.env['LC_NATIVE_PREFIX']) {
+    throw new SetupError('Resetting the password needs administrator rights. Run it with sudo.');
+  }
+  await requireRights(paths, 'Resetting the password');
+  await resetPassword({
+    paths,
+    platform: process.platform,
+    service: serviceControl(),
+    print: (line) => {
+      console.log(line);
+    },
+    terminal: process.stdout.isTTY,
+    confirm: async () => {
+      if (values.yes === true) return true;
+      if (!process.stdin.isTTY) throw new SetupError('Say --yes to go on without a question.');
+      const terminal = createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await terminal.question('Go on? [y/N] ');
+      terminal.close();
+      return /^y(es)?$/i.test(answer.trim());
+    },
+    pause: () => sleep(1_000),
+    running: async () =>
+      (await healthy((await readHostSettings(paths)).healthPort))?.running === true,
   });
+  return 0;
+}
+
+async function status(): Promise<number> {
+  await requireRights(paths, 'The status');
   const [active, state, stage] = [
     await readActive(paths),
     await readState(paths),
@@ -249,6 +277,7 @@ async function main(args: string[]): Promise<number> {
   const [command, sub] = args;
   if (command === 'setup') return runSetup(args.slice(1));
   if (command === 'status') return status();
+  if (command === 'reset-password') return runResetPassword(args.slice(1));
   if (command === 'version' || command === '--version') {
     console.log(await payloadVersion(paths.packageDir));
     return 0;
