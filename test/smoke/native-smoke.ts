@@ -26,6 +26,7 @@ import { createServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { release as osRelease, tmpdir, type as osType } from 'node:os';
 import { join } from 'node:path';
+import { connect as tlsConnect } from 'node:tls';
 import { isDeepStrictEqual } from 'node:util';
 import Database from 'better-sqlite3-multiple-ciphers';
 import { loadBootstrap } from '../../src/lib/bootstrap.js';
@@ -52,6 +53,7 @@ const PLATFORM = `${process.platform === 'win32' ? 'win' : process.platform}-${p
 const STATION_PASSWORD = 'station-password-1';
 const ADMIN_PASSWORD = 'correct horse battery staple 1';
 const CODE = 'ABCDE-FGHJK-MNPQR-STVWX-YZ2345';
+const INSTALLER_CODE = 'BCDEF-GHJKM-NPQRS-TVWXY-Z23456';
 const OWN_PASSWORD = 'made-at-redemption-1';
 
 let checks = 0;
@@ -94,7 +96,8 @@ async function waitUntil(test: () => Promise<boolean>, what: string, ms = 60_000
 // ---- The CSMS, with the setup code route and the release page beside it.
 
 let csmsDown = false;
-let codeUses = 0;
+/** The codes the setup page of the CSMS takes, each once. */
+const codes = new Set<string>();
 const stub: CsmsStub = mode.csms({
   pki,
   stations: { CS01: STATION_PASSWORD, CS02: STATION_PASSWORD },
@@ -125,7 +128,8 @@ const page = createServer({ cert: pki.csmsCert, key: pki.csmsKey }, (req, res) =
     let text = '';
     req.on('data', (c: Buffer) => (text += c.toString('utf8')));
     req.on('end', () => {
-      const good = (JSON.parse(text) as { code?: string }).code === CODE && ++codeUses === 1;
+      const code = (JSON.parse(text) as { code?: string }).code ?? '';
+      const good = codes.delete(code);
       res.writeHead(good ? 200 : 404).end(
         JSON.stringify(
           good
@@ -260,15 +264,23 @@ async function configuration(): Promise<Configuration> {
   rmSync(work, { recursive: true });
   return { files, store };
 }
+/** A row without its values: the key of a setting, else its columns. */
+function rowName(row: unknown): string {
+  const { key } = row as { key?: unknown };
+  return typeof key === 'string' ? key : `a row (${Object.keys(row as object).join(', ')})`;
+}
 function unchanged(before: Configuration, after: Configuration, when: string): void {
-  check(isDeepStrictEqual(before.files, after.files), `configuration files ${when}`, [
-    before.files,
-    after.files,
-  ]);
+  // Names only: rows hold private keys, and the output is public.
+  const names = new Set([...Object.keys(before.files), ...Object.keys(after.files)]);
+  check(
+    isDeepStrictEqual(before.files, after.files),
+    `configuration files ${when}`,
+    [...names].filter((name) => before.files[name] !== after.files[name]),
+  );
   for (const [table, rows] of Object.entries(before.store)) {
     const now = after.store[table] ?? [];
-    const only = (a: unknown[], b: unknown[]): unknown[] =>
-      a.filter((row) => !b.some((other) => isDeepStrictEqual(row, other)));
+    const only = (a: unknown[], b: unknown[]): string[] =>
+      a.filter((row) => !b.some((other) => isDeepStrictEqual(row, other))).map(rowName);
     check(isDeepStrictEqual(rows, now), `${table} ${when}`, {
       before: only(rows, now),
       after: only(now, rows),
@@ -282,6 +294,25 @@ let station: Extract<TestStationResult, { ok: true }> | undefined;
 /** What the station trusts: the certificate the controller serves, as installed at the start. */
 const stationCa = (): string =>
   own ? readFileSync(join(paths.config, 'station.crt'), 'utf8') : pki.caCert;
+/** The certificate served on the station port at one address: whose it is and who signed it. */
+function served(address: string): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = tlsConnect(
+      { host: address, port: 8443, servername: 'localhost', rejectUnauthorized: false },
+      () => {
+        const { subject, issuer, fingerprint256 } = socket.getPeerCertificate();
+        resolve(
+          `${address}: ${JSON.stringify({ subject: subject.CN, issuer: issuer.CN, fingerprint256 })}`,
+        );
+        socket.destroy();
+      },
+    );
+    socket.setTimeout(5_000, () => socket.destroy(new Error('no answer')));
+    socket.once('error', (err) => {
+      resolve(`${address}: ${err.message}`);
+    });
+  });
+}
 async function connect(): Promise<void> {
   const end = Date.now() + 60_000;
   for (;;) {
@@ -290,13 +321,20 @@ async function connect(): Promise<void> {
       id: 'CS01',
       ca: stationCa(),
       password: STATION_PASSWORD,
+      // The controller listens on IPv4 only; localhost may lead to another program on ::1 first.
+      tls: { family: 4 },
     });
     if (s.ok) {
       station = s;
       new SimStation(s.socket, { protocol: 'ocpp2.1' });
       return;
     }
-    if (Date.now() > end) throw new Error(`the station does not connect: ${JSON.stringify(s)}`);
+    if (Date.now() > end) {
+      console.log(await served('127.0.0.1'));
+      console.log(await served('::1'));
+      console.log(await host.listeners(8443));
+      throw new Error(`the station does not connect: ${JSON.stringify(s)}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
 }
@@ -553,6 +591,67 @@ async function update(
   return last();
 }
 
+/** Windows and macOS: the installer does the setup itself, with the answers of a person. */
+async function installerSetsUp(): Promise<void> {
+  if (host.installAndSetUp === null) return;
+  const file = join(releases, 'pages', 'v9.0.1', host.file('9.0.1'));
+  const port = 8444;
+  const installer = host.installAndSetUp;
+  await host.planted?.(async (path) => {
+    const { code, text } = await installer(file, {});
+    check(code === 2 && text.includes(path), `the installer refuses ${path}`, { code, text });
+    check(!existsSync(paths.bootstrap), 'and sets nothing up there');
+  });
+  if (own) {
+    // A code the CSMS does not know: the installer says why nothing is set up.
+    const refused = await installer(file, { csms: { address: base, code: CODE } });
+    check(refused.text.includes('unknown, used or expired'), 'a refused code is named', refused);
+    check(process.platform !== 'win32' || refused.code === 3, 'and ends with 3', refused.code);
+    check(!existsSync(paths.bootstrap), 'nothing is set up with it');
+    codes.add(INSTALLER_CODE);
+  }
+  const done = await installer(file, {
+    // An address with slashes at the end too.
+    ...(own ? { csms: { address: `${base}/`, code: INSTALLER_CODE } } : {}),
+    port,
+  });
+  check(done.code === 0, 'the installer ends well', done);
+  check(!done.text.includes(INSTALLER_CODE), 'the installer prints no setup code');
+  check(done.text.includes('EVtivity Local Controller runs.'), 'the installer sets up', done.text);
+  const { stationListen, csmsUrl } = await loadBootstrap(paths.bootstrap);
+  check(stationListen.port === port, 'the port of the installer counts', stationListen);
+  check(csmsUrl === (own ? stub.url : undefined), 'the address of the installer counts', csmsUrl);
+  await runs('9.0.1');
+  step('the installer did the setup, on another station port');
+}
+
+// Before the run: the lines below it are never reached.
+/**
+ * No settings: the controller's own records of updates and of stores set aside, and a request for
+ * its server certificate that waits for the CSMS. It may start one at any time it is connected; the
+ * certificates themselves are compared.
+ */
+const OWN_RECORDS = [
+  'lc:firmwareUpdate',
+  'lc:firmwareStatusLast',
+  'lc:storesTakenOver',
+  'lc:lcCertificatePendingKey',
+  'lc:lcCertificatePendingAt',
+  'lc:lcCertificateRsaPendingKey',
+  'lc:lcCertificateRsaPendingAt',
+];
+function ownSettings(c: Configuration): Configuration {
+  return {
+    ...c,
+    store: {
+      ...c.store,
+      config: (c.store['config'] ?? []).filter(
+        (row) => !OWN_RECORDS.includes((row as { key: string }).key),
+      ),
+    },
+  };
+}
+
 // ---- The run.
 
 try {
@@ -564,6 +663,8 @@ try {
   const setupArgs = own
     ? ['--csms', base, '--code', CODE]
     : ['--dns-name', 'localhost', '--identity', OWN_ID];
+  await installerSetsUp();
+  codes.add(CODE);
   let text: string;
   if (linux) {
     const script = join(releases, 'pages', 'v9.0.1', 'install.sh');
@@ -581,8 +682,7 @@ try {
     );
     text = await sh('sh', script, ...from, ...setupArgs);
   } else {
-    await install('9.0.1');
-    // The macOS package sets Universal mode up by itself; nobody has used it, so setup replaces it.
+    // Once more with the release page of the test, which no installer takes, and the usual port.
     const done = await host.lc('setup', '--releases-from', base, '--reconfigure', ...setupArgs);
     check(done.code === 0, 'setup ends well', done.text);
     text = done.text;
@@ -657,12 +757,12 @@ try {
   check(
     before.store['offline_queue']?.length === 2,
     'two messages wait',
-    before.store['offline_queue'],
+    before.store['offline_queue']?.length,
   );
   check(
     (before.store['config']?.length ?? 0) > 5,
     'the store holds settings',
-    before.store['config'],
+    before.store['config']?.map(rowName),
   );
 
   const handed = await install('9.0.2');
@@ -709,7 +809,11 @@ try {
   );
   await new Promise((resolve) => setTimeout(resolve, 12_000));
   check((await host.pid()) === running, 'the controller was not restarted');
-  unchanged(settled, await configuration(), 'after installing the same version');
+  unchanged(
+    ownSettings(settled),
+    ownSettings(await configuration()),
+    'after installing the same version',
+  );
   step('same version again: nothing changed, no restart');
 
   await status('Occupied');
@@ -779,7 +883,7 @@ try {
     async () => (await configuration()).store['offline_queue']?.length === 0,
     'the empty queue after the way back',
   );
-  unchanged(good, ownSettings(await configuration()), 'after a failed upgrade');
+  unchanged(ownSettings(good), ownSettings(await configuration()), 'after a failed upgrade');
   step('a broken version goes back: settings of before, its messages delivered, its store kept');
 
   if (linux) {
@@ -800,7 +904,7 @@ try {
   check((await update('9.0.5')) === 'Installed', 'the update is installed');
   await runs('9.0.5');
   await connect();
-  unchanged(good, ownSettings(await configuration()), 'after an update from the CSMS');
+  unchanged(ownSettings(good), ownSettings(await configuration()), 'after an update from the CSMS');
   step('updated through the controller; a changed download was refused');
 
   const started = Date.now();
@@ -808,7 +912,7 @@ try {
   await runs('9.0.5');
   const seconds = Math.round((Date.now() - started) / 1000);
   check(seconds < 90, 'without waiting for the ten minutes', seconds);
-  unchanged(good, ownSettings(await configuration()), 'after an older version');
+  unchanged(ownSettings(good), ownSettings(await configuration()), 'after an older version');
   step(`an older version that cannot read the store went back after ${String(seconds)} s`);
 
   running = await host.pid();
@@ -866,20 +970,4 @@ try {
   console.log(String(err).slice(0, 6000));
   console.log((await host.logs()).slice(-6000));
   process.exit(1);
-}
-
-/** The controller's own records of updates and of stores set aside are no settings. */
-function ownSettings(c: Configuration): Configuration {
-  return {
-    ...c,
-    store: {
-      ...c.store,
-      config: (c.store['config'] ?? []).filter(
-        (row) =>
-          !['lc:firmwareUpdate', 'lc:firmwareStatusLast', 'lc:storesTakenOver'].includes(
-            (row as { key: string }).key,
-          ),
-      ),
-    },
-  };
 }

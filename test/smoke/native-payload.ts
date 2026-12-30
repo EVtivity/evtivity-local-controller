@@ -138,6 +138,8 @@ try {
           service('updater', 'loop');
         },
       },
+      running: () => Promise.resolve(false),
+      portTaken: () => Promise.resolve(false),
       waitHealthy: () => runs(version).then(() => true),
     },
   );

@@ -4,6 +4,16 @@
 set -e
 state='/Library/Application Support/EVtivity/Local Controller'
 lc=/usr/local/evtivity-lc/bin/evtivity-lc
+# A management tool may leave the answers here: { "csms": "...", "code": "...", "port": 8443 },
+# each of them optional.
+request="$state/setup-request.json"
+csms='' code='' port=''
+if [ -f "$request" ]; then
+  csms=$(plutil -extract csms raw -o - "$request" 2> /dev/null) || csms=''
+  code=$(plutil -extract code raw -o - "$request" 2> /dev/null) || code=''
+  port=$(plutil -extract port raw -o - "$request" 2> /dev/null) || port=''
+  rm -f "$request"
+fi
 make() { mkdir -p "$1" && chown "$2" "$1" && chmod "$3" "$1"; }
 make "$state" root:wheel 755
 make "$state/config" root:_evtivitylc 750
@@ -52,17 +62,11 @@ if [ -f "$state/config/bootstrap.json" ]; then
   exit 0
 fi
 
-# A management tool may leave the answers here: { "csms": "...", "code": "..." }.
-request="$state/setup-request.json"
-csms='' code=''
-if [ -f "$request" ]; then
-  csms=$(plutil -extract csms raw -o - "$request" 2> /dev/null) || csms=''
-  code=$(plutil -extract code raw -o - "$request" 2> /dev/null) || code=''
-  rm -f "$request"
-fi
 # The files are in place whatever setup says: it can be run again in Terminal.
-if [ -n "$csms" ]; then "$lc" setup --csms "$csms" --code "$code" || true
-else "$lc" setup || true; fi
+set --
+[ -z "$port" ] || set -- --station-port "$port"
+[ -z "$csms" ] || set -- "$@" --csms "$csms" --code "$code"
+"$lc" setup "$@" || true
 # The person at the Mac goes on in the browser. The part after # never leaves the browser; the page
 # puts the code into its field. Not for "installer" in Terminal or a management tool.
 code_file="$state/data/admin-first-run-code"

@@ -20,9 +20,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { markInUse } from '../admin/reset-request.js';
 import { loadBootstrap } from '../lib/bootstrap.js';
 import { loadKeys } from '../lib/keys.js';
+import { openStore } from '../store/index.js';
 import { createTestPki } from '../testing/pki.js';
 import { freePort } from '../testing/station.js';
 import { nativePaths, type NativePaths } from './paths.js';
+import { portTaken } from './port-taken.js';
 import { openWindowsFirewall } from './windows-firewall.js';
 import { serviceControl } from './service-control.js';
 import { SetupError, requireRights, setup, type SetupDeps, type SetupOptions } from './setup.js';
@@ -72,6 +74,8 @@ async function run(o: SetupOptions = {}, d: Partial<SetupDeps> = {}): Promise<vo
     },
     print: (line) => printed.push(line),
     waitHealthy: () => Promise.resolve(true),
+    running: () => Promise.resolve(false),
+    portTaken: () => Promise.resolve(false),
     ...d,
   });
 }
@@ -241,7 +245,98 @@ describe('evtivity-lc setup', () => {
     rmSync(paths.bootstrap);
     await run();
     rmSync(join(paths.data, 'admin-first-run-code'));
+    writeFileSync(join(paths.data, 'lc.db'), 'transactions');
     await expect(withCsms()).rejects.toThrow('--reconfigure');
+  });
+
+  describe('a Universal controller without a first-run code', () => {
+    const storeFile = (): string => join(paths.data, 'lc.db');
+    /** What a controller that was started leaves: its store, with an account when somebody used it. */
+    const started = async (rows: Record<string, string>): Promise<void> => {
+      const { storeKey } = await loadKeys(await loadBootstrap(paths.bootstrap));
+      const store = await openStore({ path: storeFile(), key: storeKey, onFatal: () => undefined });
+      await store.setConfig({ 'lc:some': 'value', ...rows });
+      await store.close();
+    };
+    const stores = (): string[] => readdirSync(paths.data).filter((n) => /^lc\.db\.\d/.test(n));
+
+    it.each(['linux', 'darwin', 'win32'])(
+      'is replaced when it ended before it wrote one (%s)',
+      async (platform) => {
+        await run({}, { platform });
+        await started({});
+        await withCsms({}, { platform });
+        expect((await loadBootstrap(paths.bootstrap)).identity).toBe('LC-GARAGE');
+        expect(printed).toContain(
+          `The old store is kept as ${join(paths.data, stores()[0] ?? 'none')}.`,
+        );
+        // Also when it never made a store.
+        rmSync(paths.bootstrap);
+        await run({}, { platform });
+        await withCsms({}, { platform });
+        expect(received).toHaveLength(2);
+      },
+    );
+
+    it.each([
+      ['its code was used', { 'lc:adminAccountEnc': '{"user":"admin"}' }],
+      ['its password was reset', { 'lc:adminAccountEnc': '' }],
+    ])('stays when %s', async (_what, rows) => {
+      await run();
+      await started(rows);
+      const before = readFileSync(paths.bootstrap, 'utf8');
+      await expect(withCsms()).rejects.toThrow('--reconfigure');
+      expect(received).toEqual([]);
+      expect(readFileSync(paths.bootstrap, 'utf8')).toBe(before);
+      expect(stores()).toEqual([]);
+    });
+
+    it('stays when its store cannot be read', async () => {
+      await run();
+      writeFileSync(storeFile(), 'no store');
+      await expect(withCsms()).rejects.toThrow('--reconfigure');
+    });
+
+    it('stays when its code expired', async () => {
+      await run();
+      await started({});
+      writeFileSync(join(paths.data, 'admin-first-run-code'), 'x');
+      const later = { now: () => Date.now() + 24 * 60 * 60_000 + 1_000 };
+      await expect(withCsms({}, later)).rejects.toThrow('--reconfigure');
+      await withCsms();
+    });
+
+    it.each([
+      ['by hand, with a CSMS', { setup: undefined, csmsUrl: 'wss://csms.example/ocpp' }],
+      ['by hand, without one', { setup: undefined }],
+      ['by setup, and a person added a CSMS', { csmsUrl: 'wss://csms.example/ocpp' }],
+    ])('stays when its file was written %s', async (_what, changes) => {
+      await run();
+      await started({});
+      const file = JSON.parse(readFileSync(paths.bootstrap, 'utf8')) as object;
+      const code = join(paths.data, 'admin-first-run-code');
+      for (const [admin, firstRun] of [
+        [{ enabled: false }, false],
+        [{ enabled: true }, true],
+      ] as const) {
+        const text = JSON.stringify({ ...file, ...changes, admin });
+        writeFileSync(paths.bootstrap, text);
+        if (firstRun) writeFileSync(code, 'x');
+        await expect(withCsms()).rejects.toThrow('--reconfigure');
+        expect(readFileSync(paths.bootstrap, 'utf8')).toBe(text);
+      }
+      expect(received).toEqual([]);
+      expect(stores()).toEqual([]);
+    });
+
+    it('stays when it kept the store of EVtivity mode', async () => {
+      await withCsms();
+      await started({});
+      await run({ reconfigure: true, identity: 'LC-GARAGE' });
+      writeFileSync(join(paths.data, 'admin-first-run-code'), 'x');
+      await expect(withCsms()).rejects.toThrow('--reconfigure');
+      expect(stores()).toEqual([]);
+    });
   });
 
   it('never takes a controller whose password was reset for one nobody has used', async () => {
@@ -280,6 +375,98 @@ describe('evtivity-lc setup', () => {
       run({}, { secureFolders: () => Promise.reject(new Error('denied')) }),
     ).rejects.toThrow('access rights');
     expect(readdirSync(paths.config)).toEqual([]);
+  });
+
+  describe('the ports', () => {
+    const port = async (): Promise<number> =>
+      (await loadBootstrap(paths.bootstrap)).stationListen.port;
+    const uses =
+      (...ports: number[]) =>
+      (p: number): Promise<boolean> =>
+        Promise.resolve(ports.includes(p));
+
+    it('a port the person gives goes before the one the CSMS names, everywhere', async () => {
+      await withCsms();
+      expect(await port()).toBe(8443);
+      answer = { status: 200, body: { ...bundle, stationPort: 7443 } };
+      await withCsms({ reconfigure: true });
+      expect(await port()).toBe(7443);
+      await withCsms({ reconfigure: true, stationPort: 9000 }, { platform: 'linux' });
+      const { stationListen } = await loadBootstrap(paths.bootstrap);
+      expect(stationListen).toMatchObject({
+        port: 9000,
+        publicUrl: 'wss://lc01.site.example:9000/ocpp',
+      });
+      expect(printed.join('\n')).toContain('ufw allow 9000/tcp');
+    });
+
+    it('says which port another program uses, before the setup code is used', async () => {
+      await expect(run({}, { portTaken: uses(8443) })).rejects.toThrow(
+        /uses port 8443\. .*--station-port/,
+      );
+      await expect(withCsms({ stationPort: 9000 }, { portTaken: uses(9000) })).rejects.toThrow(
+        'uses port 9000',
+      );
+      await expect(withCsms({}, { portTaken: uses(9443) })).rejects.toThrow(
+        /uses port 9443, which the admin page/,
+      );
+      await expect(run({ stationPort: 9443 })).rejects.toThrow('itself uses port 9443');
+      await expect(run({ stationPort: 8081 })).rejects.toThrow('itself uses port 8081');
+      expect(received).toEqual([]);
+      expect(calls).toEqual([]);
+      expect(readdirSync(paths.config)).toEqual([]);
+      await run({ stationPort: 9000 }, { portTaken: uses(8443) });
+      expect(await port()).toBe(9000);
+    });
+
+    it('says that the setup code is used up when the port the CSMS names is taken', async () => {
+      await expect(withCsms({}, { portTaken: uses(8443) })).rejects.toThrow(
+        /uses port 8443\. .* create a new one/,
+      );
+      expect(received).toHaveLength(1);
+      expect(calls).toEqual([]);
+      expect(readdirSync(paths.config)).not.toContain('bootstrap.json');
+    });
+
+    it('does not take the running controller of this computer for another program', async () => {
+      await run();
+      const taken = { portTaken: uses(8443, 9443) };
+      await run({ reconfigure: true }, { ...taken, running: () => Promise.resolve(true) });
+      expect(await port()).toBe(8443);
+      // It does not run: another program has its port, maybe the reason why.
+      await expect(withCsms({ reconfigure: true }, { portTaken: uses(8443) })).rejects.toThrow(
+        'uses port 8443',
+      );
+    });
+
+    it('finds out by listening', async () => {
+      const server = createServer();
+      await new Promise<void>((resolve) => server.listen(0, '0.0.0.0', resolve));
+      const { port: used } = server.address() as AddressInfo;
+      const none = (): Promise<string> => Promise.resolve('');
+      expect(await portTaken(used, none)).toBe(true);
+      await new Promise((resolve) => server.close(resolve));
+      expect(await portTaken(used, none)).toBe(false);
+    });
+
+    it('on Windows asks for the listeners, in any language', async () => {
+      const port = await freePort();
+      const taken = (list: string): Promise<boolean> =>
+        portTaken(port, () => Promise.resolve(`\r\n${list}\r\n`), 'win32');
+      const p = String(port);
+      expect(await taken(`  TCP    0.0.0.0:${p}     0.0.0.0:0       LISTENING`)).toBe(true);
+      expect(await taken(`  TCP    0.0.0.0:${p}     0.0.0.0:0       ABH\u00d6REN`)).toBe(true);
+      expect(await taken(`  TCP    [::]:${p}        [::]:0          LISTENING`)).toBe(true);
+      // Another port, the other end of a connection, and UDP.
+      expect(await taken(`  TCP    0.0.0.0:1${p}    0.0.0.0:0       LISTENING`)).toBe(false);
+      expect(await taken(`  TCP    10.0.0.2:5000    10.0.0.3:${p}   ESTABLISHED`)).toBe(false);
+      expect(await taken(`  UDP    0.0.0.0:${p}     *:*`)).toBe(false);
+      // One that only this computer reaches, or a port Windows keeps for itself.
+      const server = createServer();
+      await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
+      expect(await taken('')).toBe(true);
+      await new Promise((resolve) => server.close(resolve));
+    });
   });
 
   it('stops when units of a container setup would hide the services of the package', async () => {

@@ -3,13 +3,15 @@
 
 import { X509Certificate, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { z } from 'zod';
+import { FIRST_RUN_CODE_TTL_MS } from '../admin/auth.js';
 import { IN_USE_FILE } from '../admin/reset-request.js';
 import { releaseBaseUrlProblem } from '../firmware/native-location.js';
 import type { bootstrapSchema } from '../lib/bootstrap.js';
+import { DEFAULT_HEALTH_PORT } from '../lib/health.js';
 import { canonicalHost } from '../lib/host-names.js';
 import { createSelfSigned } from '../lib/self-signed.js';
 import { SetupCodeError, redeemSetupCode, setupUrl } from '../setup/setup-code.js';
@@ -17,6 +19,7 @@ import { errorCode, readJson, writeAtomic } from './fs-safe.js';
 import { readHostSettings } from './host-settings.js';
 import type { NativePaths } from './paths.js';
 import type { ServiceControl } from './service-control.js';
+import { hadAdminAccount } from './used-store.js';
 
 /** Something the person at the keyboard can act on; printed without a stack. */
 export class SetupError extends Error {
@@ -58,6 +61,8 @@ export interface SetupOptions {
   dnsName?: string;
   /** Universal mode: the controller's identity. */
   identity?: string;
+  /** The port the stations connect to; it goes before the one the CSMS names. */
+  stationPort?: number;
   /** The admin page answers on this host only. */
   adminLocalOnly?: boolean;
   /** Where updates come from, instead of the public release page: a mirror. */
@@ -76,6 +81,10 @@ export interface SetupDeps {
   now?: () => number;
   /** The health check after the start; false when the controller did not get healthy in time. */
   waitHealthy: (port: number) => Promise<boolean>;
+  /** Whether the controller that is set up here runs and listens on its ports. */
+  running: () => Promise<boolean>;
+  /** Whether a program uses the port (`portTaken`). */
+  portTaken: (port: number) => Promise<boolean>;
   /** Windows: gives the state folders their rights. Called before a secret is written. */
   secureFolders?: () => Promise<void>;
   /** Windows: opens the ports of the bootstrap file. */
@@ -98,15 +107,29 @@ function hostDnsName(platform: string, computer: string): string {
   return platform === 'darwin' && !name.includes('.') ? `${name}.local` : name;
 }
 
-/** True while the controller is set up but nobody used its first-run code: nothing is lost yet. */
-async function unusedUniversal(paths: NativePaths): Promise<boolean> {
-  const current = (await readJson(paths.bootstrap)) as { security?: unknown } | null;
-  return (
-    current !== null &&
-    current.security === undefined &&
-    existsSync(join(paths.data, 'admin-first-run-code')) &&
-    !existsSync(join(paths.data, IN_USE_FILE))
-  );
+/**
+ * True while the controller is set up for Universal mode and nobody has used it: a new setup may
+ * replace it. Only a file this setup wrote can say so: a person who wrote one, or added a CSMS to
+ * it, uses the controller, also without the admin page. A first-run code that waits proves it, until it expires. Without one the controller
+ * either ended before it wrote one, or somebody used it: the store tells.
+ */
+async function unusedUniversal(paths: NativePaths, nowMs: number): Promise<boolean> {
+  const current = (await readJson(paths.bootstrap)) as Record<string, unknown> | null;
+  if (current?.['setup'] === undefined) return false;
+  if (current['csmsUrl'] !== undefined || current['security'] !== undefined) return false;
+  if (existsSync(join(paths.data, IN_USE_FILE))) return false;
+  const code = await lstat(join(paths.data, 'admin-first-run-code')).catch(() => null);
+  if (code !== null) return nowMs - code.mtimeMs < FIRST_RUN_CODE_TTL_MS;
+  return !(await hadAdminAccount(paths));
+}
+
+/** The ports of the controller that is set up here. */
+async function ownPorts(paths: NativePaths): Promise<unknown[]> {
+  const current = (await readJson(paths.bootstrap)) as {
+    stationListen?: { port?: unknown };
+    admin?: { port?: unknown };
+  } | null;
+  return [current?.stationListen?.port, current?.admin?.port];
 }
 
 /** Moves the store of another identity away. It may hold transactions a CSMS has not got yet. */
@@ -150,7 +173,7 @@ export async function setup(o: SetupOptions, d: SetupDeps): Promise<void> {
     }
   }
   const configured = existsSync(paths.bootstrap);
-  if (configured && o.reconfigure !== true && !(await unusedUniversal(paths))) {
+  if (configured && o.reconfigure !== true && !(await unusedUniversal(paths, now()))) {
     throw new SetupError(
       'This controller is set up already. Run setup again with --reconfigure to replace its settings.',
     );
@@ -162,10 +185,32 @@ export async function setup(o: SetupOptions, d: SetupDeps): Promise<void> {
   }
   const mirrorProblem = o.releasesFrom === undefined ? null : releaseBaseUrlProblem(o.releasesFrom);
   if (mirrorProblem !== null) throw new SetupError(`--releases-from ${mirrorProblem}.`);
+  if (o.stationPort === ADMIN_PORT || o.stationPort === DEFAULT_HEALTH_PORT) {
+    throw new SetupError(
+      `The controller itself uses port ${String(o.stationPort)}. Choose another port for the stations with --station-port.`,
+    );
+  }
+  // A controller that does not run may be the one that found its port taken.
+  const own = (await d.running()) ? await ownPorts(paths) : [];
+  const taken = async (port: number): Promise<boolean> =>
+    !own.includes(port) && (await d.portTaken(port));
+  const stationPortTaken = (port: number): SetupError =>
+    new SetupError(
+      `Another program on this computer uses port ${String(port)}. Choose another port for the stations: --station-port <number>, or /PORT=<number> for the Windows installer.`,
+    );
+  if (await taken(ADMIN_PORT)) {
+    throw new SetupError(
+      `Another program on this computer uses port ${String(ADMIN_PORT)}, which the admin page of the controller needs. Stop that program or change its port, and run setup again.`,
+    );
+  }
+  // Before the setup code is used up. The port the CSMS names is known only after that.
+  const chosenPort = o.stationPort ?? (o.csms === undefined ? STATION_PORT : undefined);
+  if (chosenPort !== undefined && (await taken(chosenPort))) throw stationPortTaken(chosenPort);
 
   try {
     await d.secureFolders?.();
-  } catch {
+  } catch (err) {
+    if (err instanceof SetupError) throw err;
     throw new SetupError(
       `The access rights of the folder ${dirname(paths.config)} could not be set. Run setup as administrator.`,
     );
@@ -207,13 +252,18 @@ export async function setup(o: SetupOptions, d: SetupDeps): Promise<void> {
           throw asSetupError(err);
         });
   if (bundle !== null) print('The CSMS accepted the setup code.');
+  const stationPort = chosenPort ?? bundle?.stationPort ?? STATION_PORT;
+  if (chosenPort === undefined && (await taken(stationPort))) {
+    throw new SetupError(
+      `${stationPortTaken(stationPort).message} The setup code is used up: create a new one in the CSMS.`,
+    );
+  }
 
   const dnsName = bundle?.dnsName ?? o.dnsName ?? hostDnsName(d.platform, d.computer ?? hostname());
   const identity =
     bundle?.identity ??
     o.identity ??
     `LC-${hostname().replace(/[^A-Za-z0-9-]/g, '-')}`.slice(0, 48);
-  const stationPort = bundle?.stationPort ?? STATION_PORT;
   const storeFile = join(paths.data, 'lc.db');
 
   const certificateFile = join(paths.config, 'station.crt');
@@ -233,11 +283,15 @@ export async function setup(o: SetupOptions, d: SetupDeps): Promise<void> {
   }
 
   const before = (await readJson(paths.bootstrap)) as { identity?: unknown } | null;
+  const unused = await unusedUniversal(paths, now());
   await d.service.stop();
-  const sameStore = before?.identity === identity && !(await unusedUniversal(paths));
-  if (!sameStore) {
+  const sameStore = before?.identity === identity && !unused;
+  if (sameStore) {
+    // Its store holds data, so no later setup takes it for an unused one.
+    if (existsSync(storeFile)) await writeAtomic(join(paths.data, IN_USE_FILE), '', 0o600);
+  } else {
     const aside = await setStoreAside(storeFile, now());
-    if (aside !== null && o.reconfigure === true) print(`The old store is kept as ${aside}.`);
+    if (aside !== null) print(`The old store is kept as ${aside}.`);
   }
   const caFile = join(paths.config, 'csms-ca.pem');
   if (bundle !== null) await writeAtomic(caFile, bundle.csmsRootCaPem);

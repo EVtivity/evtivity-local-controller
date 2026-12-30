@@ -5,7 +5,17 @@
 // manager, the service manager and another user's view of the files.
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativePaths, type NativePaths } from '../../src/native/paths.js';
@@ -32,6 +42,12 @@ export async function sh(command: string, ...args: string[]): Promise<string> {
   return text.trim();
 }
 
+/** What a person or a management tool gives the installer for the setup. */
+export interface Answers {
+  csms?: { address: string; code: string };
+  port?: number;
+}
+
 export interface Host {
   paths: NativePaths;
   /** The folder of the package. */
@@ -40,6 +56,19 @@ export interface Host {
   file(version: string): string;
   /** Installs or upgrades with the package manager; its output where it has one. */
   install(file: string): Promise<string>;
+  /**
+   * Installs and has the installer do the setup with these answers; null where a script does both.
+   * `text` is what the setup said, `code` the end of the installer (macOS always reports success).
+   */
+  installAndSetUp:
+    ((file: string, answers: Answers) => Promise<{ code: number | null; text: string }>) | null;
+  /**
+   * Windows: what an ordinary user put in the place of the state folders before the first
+   * installation; `tryInstall` gets the path the installer must refuse.
+   */
+  planted: ((tryInstall: (path: string) => Promise<void>) => Promise<void>) | null;
+  /** Who listens on a port, for the report of a failed connection. */
+  listeners(port: number): Promise<string>;
   /** Removes the package and keeps the settings and data. */
   remove(): Promise<unknown>;
   /** Removes everything; null when the platform has no such step. */
@@ -75,6 +104,9 @@ function linux(): Host {
       apt
         ? sh('apt-get', 'install', '-y', '--reinstall', '--allow-downgrades', file)
         : sh('rpm', '-U', '--force', file),
+    installAndSetUp: null,
+    planted: null,
+    listeners: async (port) => (await tryRun('ss', '-Hltnp', `sport = :${String(port)}`)).text,
     remove: () =>
       apt
         ? sh('apt-get', 'remove', '-y', 'evtivity-lc')
@@ -130,6 +162,27 @@ function macos(): Host {
     program: '/usr/local/evtivity-lc',
     file: (v) => `evtivity-lc-${v}-arm64.pkg`,
     install: (file) => sh('/usr/sbin/installer', '-pkg', file, '-target', '/'),
+    planted: null,
+    installAndSetUp: async (file, { csms, port }) => {
+      const state = '/Library/Application Support/EVtivity/Local Controller';
+      mkdirSync(state, { recursive: true });
+      const request = join(state, 'setup-request.json');
+      const answers = { ...(csms && { csms: csms.address, code: csms.code }), port };
+      writeFileSync(request, JSON.stringify(answers), { mode: 0o600 });
+      // The scripts of a package write to the log of the installer.
+      const log = '/var/log/install.log';
+      const start = existsSync(log) ? statSync(log).size : 0;
+      const { code, text } = await tryRun('/usr/sbin/installer', '-pkg', file, '-target', '/');
+      if (existsSync(request)) throw new Error('the file with the setup code is still there');
+      // The system writes it a moment later: it is complete when it stops growing.
+      for (let size = -1; size !== statSync(log).size;) {
+        size = statSync(log).size;
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      }
+      return { code, text: `${text}${readFileSync(log).subarray(start).toString('utf8')}` };
+    },
+    listeners: async (port) =>
+      (await tryRun('/usr/sbin/lsof', '-nP', `-iTCP:${String(port)}`, '-sTCP:LISTEN')).text,
     remove: () => sh(lc, 'uninstall'),
     purge: () => sh(lc, 'uninstall', '--purge'),
     lc: (...args) => tryRun(lc, ...args),
@@ -192,11 +245,40 @@ function windows(): Host {
     rmSync(program);
     rmdirSync(paths.root);
   };
+  /** Runs a command as an ordinary user made for the test; its output, with DONE when it worked. */
+  const asUser = async (command: string): Promise<string> => {
+    const user = 'lcsmoke';
+    const password = 'Smoke-Test-1!x';
+    if ((await tryRun(net, 'user', user)).code !== 0) await sh(net, 'user', user, password, '/add');
+    const result = join(process.env['PUBLIC'] ?? 'C:\\Users\\Public', 'lc-smoke.txt');
+    // whoami proves that it can run anything at all.
+    const script = `$c = New-Object PSCredential('${user}', (ConvertTo-SecureString '${password}' -AsPlainText -Force)); Start-Process cmd.exe -Credential $c -WorkingDirectory C:\\ -Wait -WindowStyle Hidden -ArgumentList '/c whoami > "${result}" & ${command} >> "${result}" 2>&1 && echo DONE >> "${result}"'; Get-Content '${result}'; Remove-Item '${result}'`;
+    const text = await powershell(script);
+    if (!text.toLowerCase().includes(user)) throw new Error(`the test user ran nothing: ${text}`);
+    return text;
+  };
   return {
     paths,
     program: paths.root,
     file: (v) => `evtivity-lc-${v}-setup-${arch}.exe`,
     install: (file) => sh(file, '/S', '/NOSETUP'),
+    installAndSetUp: async (file, { csms, port }) => {
+      const { code, text } = await tryRun(
+        file,
+        '/S',
+        // As a person types it: no quotes around the address.
+        ...(csms === undefined ? [] : [`/CSMS=${csms.address}`, `/CODE=${csms.code}`]),
+        ...(port === undefined ? [] : [`/PORT=${String(port)}`]),
+      );
+      const log = join(paths.root, 'setup.log');
+      if ((code === 2 || code === 3) && !text.includes(log))
+        throw new Error(`the installer names no log: ${text}`);
+      return { code, text: `${text}${existsSync(log) ? readFileSync(log, 'utf8') : ''}` };
+    },
+    listeners: (port) =>
+      powershell(
+        `Get-NetTCPConnection -State Listen -LocalPort ${String(port)} | ForEach-Object { "$($_.LocalAddress) $((Get-Process -Id $_.OwningProcess).Path)" }`,
+      ),
     remove: () => uninstall(),
     purge: () => uninstall('/PURGE'),
     lc: (...args) =>
@@ -218,17 +300,30 @@ function windows(): Host {
         "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object CommandLine -like '*app\\dist\\main.js*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
       ),
     serviceName: () => powershell('(Get-Service EvtivityLc).DisplayName'),
-    readableByOthers: async (file) => {
-      // An ordinary user made for the test: whoami proves that it can run anything at all.
-      const user = 'lcsmoke';
-      const password = 'Smoke-Test-1!x';
-      if ((await tryRun(net, 'user', user)).code !== 0)
-        await sh(net, 'user', user, password, '/add');
-      const result = join(process.env['PUBLIC'] ?? 'C:\\Users\\Public', 'lc-smoke.txt');
-      const script = `$c = New-Object PSCredential('${user}', (ConvertTo-SecureString '${password}' -AsPlainText -Force)); Start-Process cmd.exe -Credential $c -WorkingDirectory C:\\ -Wait -WindowStyle Hidden -ArgumentList '/c whoami > "${result}" & type "${file}" >> "${result}" 2>&1 && echo READ >> "${result}"'; Get-Content '${result}'; Remove-Item '${result}'`;
-      const text = await powershell(script);
-      if (!text.toLowerCase().includes(user)) throw new Error(`the test user ran nothing: ${text}`);
-      return text.includes('READ');
+    readableByOthers: async (file) => (await asUser(`type "${file}"`)).includes('DONE'),
+    planted: async (tryInstall) => {
+      const vendor = join(state, '..');
+      // A folder of the user, ready with one for the settings.
+      const made = await asUser(`mkdir "${paths.config}"`);
+      if (!made.includes('DONE')) throw new Error(`the user could not make a folder: ${made}`);
+      await tryInstall(vendor);
+      rmSync(vendor, { recursive: true });
+      // A link of the user below a folder of the administrators, to a place only they may change.
+      const target = mkdtempSync(
+        join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'smoke-'),
+      );
+      const rights = (): Promise<string> => sh(join(system32, 'icacls.exe'), target);
+      const before = await rights();
+      mkdirSync(vendor);
+      const linked = await asUser(`mklink /J "${state}" "${target}"`);
+      if (!linked.includes('DONE')) throw new Error(`the user could not make a link: ${linked}`);
+      await tryInstall(state);
+      if (readdirSync(target).length > 0 || (await rights()) !== before)
+        throw new Error('the installer wrote through a link');
+      // The link itself, not its target.
+      rmdirSync(state);
+      rmSync(target, { recursive: true });
+      rmSync(vendor, { recursive: true });
     },
     trust: (pem) => {
       const file = join(tmpdir(), 'smoke-ca.crt');

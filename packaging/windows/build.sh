@@ -5,11 +5,20 @@
 # Usage: packaging/windows/build.sh <x64|arm64>...
 # Env: OUT (default packaging/out), LC_VERSION (default package.json),
 #      LC_KEYS (default packaging/keys/release-keys.json).
-# Needs node, curl and makensis (NSIS 3, https://nsis.sourceforge.io; the nsis package of the
-# distribution, which its package manager checks).
+# Needs node, curl and makensis (https://nsis.sourceforge.io) of the version in packaging/tools.json
+# or newer: install-nsis.sh installs it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 [ $# -gt 0 ] || { sed -n '2,9p' "$0"; exit 2; }
+# An installer of an older NSIS has a known hole (install-nsis.sh).
+node -e '
+  const least = JSON.parse(require("node:fs").readFileSync("packaging/tools.json", "utf8")).nsis.version;
+  const of = (text) => (/^v?(\d+)\.(\d+)/.exec(text) ?? [0, 0, 0]).slice(1).map(Number);
+  const [major, minor] = of(process.argv[1]);
+  const [m, n] = of(least);
+  if (major > m || (major === m && minor >= n)) process.exit(0);
+  console.error(`makensis ${process.argv[1]} is older than ${least}: run packaging/windows/install-nsis.sh`);
+  process.exit(1);' "$(makensis -VERSION)"
 # WinSW runs a program as a Windows service (MIT, https://github.com/winsw/winsw).
 tool() {
   node -p 'process.argv[2].split("/").reduce((o, k) => o[k], JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).winsw)' \

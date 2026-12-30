@@ -240,7 +240,7 @@ jobs:
       - run: node packaging/build-payload.mjs ${{ matrix.platforms }}
       - if: matrix.name == 'windows'
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq nsis > /dev/null
+          packaging/windows/install-nsis.sh
           packaging/windows/build.sh x64 arm64
       - if: matrix.name == 'macos'
         run: |
@@ -310,8 +310,11 @@ jobs:
   github-release:
     name: GitHub release
     needs: [prepare, publish, packages]
-    # Without the signing keys the packages are skipped; a failed one stops the release.
-    if: ${{ !cancelled() && !failure() }}
+    # Off, the packages are skipped. On, only signed packages make a release: a failed installer
+    # test skips the signing, which would otherwise look like packages that are off.
+    if: >-
+      ${{ !cancelled() && needs.publish.result == 'success' &&
+      (vars.NATIVE_PACKAGES != 'true' || needs.packages.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -343,7 +346,4 @@ jobs:
           docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM }}' > sbom.spdx.json
           files=(sbom.spdx.json)
           [ ! -d packages ] || files+=(packages/*)
-          flags=()
-          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
-          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${flags[@]}" \
-            "${files[@]}"
+          bash scripts/github-release.sh "$TAG" notes.md "$PRERELEASE" "${files[@]}"

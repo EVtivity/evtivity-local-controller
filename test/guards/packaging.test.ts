@@ -17,6 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const ROOT = resolve(import.meta.dirname, '../..');
@@ -102,6 +103,87 @@ describe('the macOS installation', () => {
   });
 });
 
+describe('the answers a management tool leaves for the macOS package', () => {
+  const answersOf = (): string => part(script('postinstall'), 'request=', 'make() {');
+  it.each([
+    [{}, 'setup'],
+    [{ port: 9000 }, 'setup --station-port 9000'],
+    [
+      { csms: 'https://csms.example/api/', code: 'AB-CD' },
+      'setup --csms https://csms.example/api/ --code AB-CD',
+    ],
+    [
+      { csms: 'https://c', code: 'AB', port: 9000 },
+      'setup --station-port 9000 --csms https://c --code AB',
+    ],
+  ])('%j', (answers, wanted) => {
+    // plutil is only on a Mac: -extract <key> raw -o - <file>
+    command(
+      'plutil',
+      `exec "${process.execPath}" -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"))[process.argv[1]]; if (v === undefined) process.exit(1); console.log(v)' "$2" "$6"`,
+    );
+    command('lc', 'echo "$*"; exit 1');
+    const request = join(dir, 'setup-request.json');
+    writeFileSync(request, JSON.stringify(answers));
+    const text = `${answersOf()}${part(script('postinstall'), 'set --\n', '# The person at the Mac')}`;
+    expect(sh(`state=${dir}\nlc=${dir}/lc\n${text}`)).toEqual({ status: 0, out: `${wanted}\n` });
+    expect(existsSync(request)).toBe(false);
+  });
+
+  it('their file with the setup code goes before anything that can end the installation', () => {
+    const request = join(dir, 'setup-request.json');
+    writeFileSync(request, 'not JSON');
+    expect(sh(`state=${dir}\n${answersOf()}`).status).toBe(0);
+    expect(existsSync(request)).toBe(false);
+    const before = script('postinstall').split('request="$state/setup-request.json"')[0];
+    // Comments, the two paths and nothing else.
+    expect(before?.split('\n').filter((line) => !/^(#|$|set -e$|state=|lc=)/.test(line))).toEqual(
+      [],
+    );
+  });
+});
+
+describe('the release workflow', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+
+  it('makes no release when a package job did not succeed', () => {
+    const job = part(`${workflow}#end`, '  github-release:', '#end');
+    const condition = part(job, '${{', '}}').slice(3);
+    /** The condition with the results of the jobs before it, read as JavaScript. */
+    const runs = (on: string, packages: string, publish = 'success'): unknown =>
+      runInNewContext(condition, {
+        cancelled: () => false,
+        vars: { NATIVE_PACKAGES: on },
+        needs: { publish: { result: publish }, packages: { result: packages } },
+      });
+    expect(runs('true', 'success')).toBe(true);
+    for (const result of ['skipped', 'failure', 'cancelled'])
+      expect(runs('true', result)).toBe(false);
+    expect(runs('', 'skipped')).toBe(true);
+    expect(runs('', 'skipped', 'failure')).toBe(false);
+    // The signing waits for the installer tests and is skipped with them.
+    const sign = part(workflow, '  packages:\n', '  github-release:');
+    expect(sign).toContain('needs: [prepare, installers, desktop-packages]');
+    expect(sign).not.toMatch(/always\(\)|failure\(\)|cancelled\(\)/);
+  });
+
+  it('completes a release that exists already', () => {
+    const release = (exists: boolean, prerelease: string): string[] => {
+      rmSync(join(dir, 'calls'), { force: true });
+      command('gh', `echo "$*" >> ${dir}/calls; [ "$2" != view ] || ${exists ? 'true' : 'false'}`);
+      const run = sh(`bash ${ROOT}/scripts/github-release.sh v1.2.3 notes.md ${prerelease} a b`);
+      expect(run).toEqual({ status: 0, out: '' });
+      return readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').slice(1);
+    };
+    const texts = '--title v1.2.3 --notes-file notes.md --verify-tag';
+    expect(release(false, 'false')).toEqual([`release create v1.2.3 ${texts} a b`]);
+    expect(release(true, 'true')).toEqual([
+      'release upload v1.2.3 --clobber a b',
+      `release edit v1.2.3 ${texts} --prerelease --latest=false --draft=false`,
+    ]);
+  });
+});
+
 describe('the signing step', () => {
   const sign = (keys: string[], key: string): { status: number | null; out: string } => {
     const file = join(dir, 'keys.json');
@@ -130,5 +212,32 @@ describe('the signing step', () => {
     expect(sign([current.pub, current.pub], current.key).out).toContain('must hold two keys');
     // The spare signs once the current one is out of use.
     expect(sign([current.pub, spare.pub], spare.key).status).toBe(0);
+  });
+});
+
+describe('the NSIS that makes the Windows installers', () => {
+  const file = (path: string): string => readFileSync(join(ROOT, path), 'utf8');
+
+  it.each([
+    ['v3.11', 0],
+    ['v3.11-1', 0],
+    ['v3.13', 0],
+    ['v4.0', 0],
+    ['v3.09-4', 1],
+    ['v2.51', 1],
+    ['', 1],
+  ])('%s ends with %i', (version, status) => {
+    command('makensis', `echo '${version}'`);
+    command('node', `exec "${process.execPath}" "$@"`);
+    const check = part(file('packaging/windows/build.sh'), "node -e '", '# WinSW runs');
+    expect(sh(check).status).toBe(status);
+  });
+
+  it('is the pinned one in the workflows', () => {
+    for (const name of ['installers', 'release']) {
+      const workflow = file(`.github/workflows/${name}.yml`);
+      expect(workflow).toContain('packaging/windows/install-nsis.sh');
+      expect(workflow).not.toMatch(/apt-get install[^\n]*nsis/);
+    }
   });
 });

@@ -6,11 +6,11 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
-export type Run = (command: string, args: string[]) => Promise<string>;
+export type Run = (command: string, args: string[], timeoutMs?: number) => Promise<string>;
 
 const execFileAsync = promisify(execFile);
-export const runCommand: Run = async (command, args) =>
-  (await execFileAsync(command, args, { timeout: 90_000 })).stdout;
+export const runCommand: Run = async (command, args, timeoutMs = 90_000) =>
+  (await execFileAsync(command, args, { timeout: timeoutMs })).stdout;
 
 /** The two services of a native install. */
 export interface ServiceControl {

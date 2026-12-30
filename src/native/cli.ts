@@ -16,8 +16,10 @@ import { watchLog } from './log-limit.js';
 import { loadReleaseKeys } from './manifest.js';
 import { parentGone } from './parent-gone.js';
 import { nativePaths } from './paths.js';
+import { portTaken } from './port-taken.js';
 import { resetPassword } from './reset-password.js';
 import { runCommand, serviceControl } from './service-control.js';
+import { openSetupLog, type SetupLog } from './setup-log.js';
 import { SetupError, requireRights, setup } from './setup.js';
 import { stagePackage } from './stage-package.js';
 import { readActive, readStage, readState } from './state-files.js';
@@ -40,6 +42,7 @@ Usage:
 Options of setup:
   --dns-name <name>     the name stations and browsers reach this host under
   --identity <id>       the identity of the controller
+  --station-port <port> the port the stations connect to (8443, or the one the CSMS names)
   --admin-local-only    the admin page answers on this host only
   --releases-from <url> take updates from this mirror of the release page
   --universal           Universal mode, said explicitly
@@ -102,6 +105,18 @@ async function waitHealthy(port: number): Promise<boolean> {
   return false;
 }
 
+/** `--station-port` as a number. */
+function portOf(text: string): number {
+  const port = /^\d{1,5}$/.test(text) ? Number(text) : 0;
+  if (port < 1 || port > 65535) {
+    throw new SetupError(`${text} is not a port. Give a number from 1 to 65535.`);
+  }
+  return port;
+}
+
+/** What setup says, kept in a file too: for the Windows installer. */
+let setupLog: SetupLog | undefined;
+
 async function runSetup(args: string[]): Promise<number> {
   const { values } = parseArgs({
     args,
@@ -110,12 +125,18 @@ async function runSetup(args: string[]): Promise<number> {
       code: { type: 'string' },
       'dns-name': { type: 'string' },
       identity: { type: 'string' },
+      'station-port': { type: 'string' },
       'admin-local-only': { type: 'boolean' },
       reconfigure: { type: 'boolean' },
       'releases-from': { type: 'string' },
       universal: { type: 'boolean' },
+      // For the Windows installer.
+      log: { type: 'boolean' },
     },
   });
+  if (values.log === true) setupLog = openSetupLog(paths.root);
+  const stationPort =
+    values['station-port'] === undefined ? undefined : portOf(values['station-port']);
   if (values.csms === undefined && values.code !== undefined) {
     throw new SetupError('--code needs the address of the CSMS: --csms https://...');
   }
@@ -138,6 +159,7 @@ async function runSetup(args: string[]): Promise<number> {
       ...(values['dns-name'] === undefined ? {} : { dnsName: values['dns-name'] }),
       ...(values.identity === undefined ? {} : { identity: values.identity }),
       ...(values['releases-from'] === undefined ? {} : { releasesFrom: values['releases-from'] }),
+      ...(stationPort === undefined ? {} : { stationPort }),
       adminLocalOnly: values['admin-local-only'] === true,
       reconfigure: values.reconfigure === true,
     },
@@ -147,9 +169,17 @@ async function runSetup(args: string[]): Promise<number> {
       service: serviceControl(),
       print: (line) => {
         console.log(line);
+        setupLog?.line(line);
       },
       waitHealthy,
-      terminal: process.stdout.isTTY,
+      running: async () => {
+        const settings = await readHostSettings(paths).catch(() => null);
+        const health = settings === null ? null : await healthy(settings.healthPort);
+        return health?.running === true || health?.healthy === true;
+      },
+      portTaken: (port) => portTaken(port, runCommand),
+      // With a log the first-run code stays in its own file.
+      terminal: process.stdout.isTTY && setupLog === undefined,
       ...(process.platform === 'win32'
         ? {
             secureFolders: () => secureWindowsFolders(paths, runCommand),
@@ -301,10 +331,17 @@ async function main(args: string[]): Promise<number> {
     // The script deletes this program too: it runs in place of it.
     process.execve?.('/bin/sh', ['sh', `${paths.root}/uninstall.sh`, ...args.slice(1)]);
   }
+  if (command === 'updater' && sub === 'secure-folders') {
+    // The Windows installer, before anything else touches the state folders.
+    setupLog = openSetupLog(paths.root);
+    await secureWindowsFolders(paths, runCommand);
+    return 0;
+  }
   if (command === 'updater' && sub === 'stage-package') {
-    // An upgrade sets the rights of the folders again.
     if (process.platform === 'win32') {
-      await secureWindowsFolders(paths, runCommand);
+      // The installer has just done it with secure-folders, and shows no output when it is silent.
+      if (args.includes('--from-installer')) setupLog = openSetupLog(paths.root);
+      else await secureWindowsFolders(paths, runCommand);
       await openWindowsFirewall(paths, runCommand);
     }
     const { version, result } = await stagePackage(paths);
@@ -328,5 +365,6 @@ try {
     err instanceof SetupError ||
     (err as { code?: string }).code?.startsWith('ERR_PARSE_ARGS') === true;
   console.error(known ? (err as Error).message : err);
+  setupLog?.line(known ? (err as Error).message : String(err));
   process.exit(1);
 }

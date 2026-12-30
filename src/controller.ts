@@ -232,7 +232,6 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     },
   });
   const takenOver: string[] = [];
-  const storesSetAside = (await setAsideStores(bootstrap.storeFile)).map(setAsideText);
   let queueDepth = await store.queueDepth();
   // The bootstrap file and what the admin page stored, decided in one place.
   const settings = await loadSettings(store, bootstrap, keys.csmsCa);
@@ -298,6 +297,8 @@ export async function startController(o: ControllerOptions): Promise<Controller>
     report: (text) => takenOver.push(text),
     logger,
   });
+  // What the admin page says about them: read after the messages were taken over.
+  const storesSetAside = (await setAsideStores(bootstrap.storeFile)).map(setAsideText);
   // S21: from here on every reader gets the data of this CSMS and nothing else.
   await takeOwnership({ store, deviceModel, csms, logger });
   // The first connection to it that opens, of the controller or of a station.

@@ -1,8 +1,11 @@
 ; The Windows installer of the EVtivity Local Controller (packaging/windows/build.sh fills the
 ; defines). NSIS, zlib compression: free for every use, no agreement.
 ;
-; Silent: evtivity-lc-<version>-setup-<arch>.exe /S [/CSMS=<address> /CODE=<setup code>] [/NOSETUP]
+; Silent: evtivity-lc-<version>-setup-<arch>.exe /S [/CSMS=<address> /CODE=<setup code>]
+;   [/PORT=<port of the stations>] [/NOSETUP]
 ; A controller that is set up keeps its settings; the options are for a first installation.
+; Exit codes: 0 done; 1 not for this computer, or cancelled; 2 the installation failed; 3 installed,
+; but the setup did not finish. With 2 and 3 setup.log in the installation folder says why.
 Unicode true
 ManifestDPIAware true
 ManifestSupportedOS Win10
@@ -15,6 +18,7 @@ RequestExecutionLevel admin
 !include x64.nsh
 !include FileFunc.nsh
 !include TextFunc.nsh
+!include "${HERE}/options.nsh"
 
 !define PRODUCT "EVtivity Local Controller"
 !define PUBLISHER "EVtivity"
@@ -60,10 +64,12 @@ Var Configured
 Var Mode
 Var Csms
 Var Code
+Var Port
 Var Setup
 Var Finish
 Var Result
 Var State
+Var Updater
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${LICENSE}"
@@ -93,11 +99,18 @@ Var State
   ${If} $Result != 0
     !insertmacro Run '"$INSTDIR\service\${ID}.exe" install'
     !insertmacro Run '"$SYSDIR\sc.exe" config ${ID} obj= "NT SERVICE\${ID}"'
-    !insertmacro Run '"$SYSDIR\sc.exe" failureflag ${ID} 1'
+    ${If} $Result == 0
+      !insertmacro Run '"$SYSDIR\sc.exe" failureflag ${ID} 1'
+    ${EndIf}
     ${If} $Result != 0
-      DetailPrint "The service ${ID} could not be made."
-      SetErrorLevel 2
-      Abort
+      ; The next installation makes it anew, not one half made that runs with every right.
+      !insertmacro Run '"$SYSDIR\sc.exe" delete ${ID}'
+      StrCpy $Finish "The service ${ID} could not be made."
+      FileOpen $0 "$INSTDIR\setup.log" a
+      FileSeek $0 0 END
+      FileWrite $0 "$Finish$\r$\n"
+      FileClose $0
+      Call Fail
     ${EndIf}
   ${EndIf}
 !macroend
@@ -131,22 +144,19 @@ Function .onInit
 
   ReadEnvStr $State ProgramData
   StrCpy $State "$State\EVtivity\Local Controller"
-  StrCpy $Configured no
-  ${If} ${FileExists} "$State\config\bootstrap.json"
-    StrCpy $Configured yes
-  ${EndIf}
   StrCpy $Mode universal
   StrCpy $Setup yes
   ${GetParameters} $0
   ClearErrors
-  ${GetOptions} $0 "/CSMS=" $Csms
+  ${Option} "$0" "/CSMS=" $Csms
   ${IfNot} ${Errors}
     StrCpy $Mode evtivity
   ${EndIf}
   ClearErrors
-  ${GetOptions} $0 "/CODE=" $Code
+  ${Option} "$0" "/CODE=" $Code
+  ${Option} "$0" "/PORT=" $Port
   ClearErrors
-  ${GetOptions} $0 "/NOSETUP" $1
+  ${Option} "$0" "/NOSETUP" $1
   ${IfNot} ${Errors}
     StrCpy $Setup no
   ${EndIf}
@@ -171,9 +181,34 @@ Function OpenAdminPage
   ${EndIf}
 FunctionEnd
 
+; $Finish in the details, and for a silent installation, which shows no page, to whoever started it.
+Function SayFinish
+  DetailPrint "$Finish"
+  ${If} ${Silent}
+    System::Call 'kernel32::GetStdHandle(i -11) p .r1'
+    ${If} $1 P= 0
+      System::Call 'kernel32::AttachConsole(i -1)'
+      System::Call 'kernel32::GetStdHandle(i -11) p .r1'
+    ${EndIf}
+    FileWrite $1 "$\r$\n$Finish$\r$\n"
+  ${EndIf}
+FunctionEnd
+
+; Ends an installation that failed; the reason is in setup.log. The updater that ran goes on.
+Function Fail
+  StrCpy $Finish "The installation stopped. The reason is in the file $INSTDIR\setup.log."
+  Call SayFinish
+  ${If} $Updater == 0
+    !insertmacro Run '"$SYSDIR\net.exe" start EvtivityLcUpdater'
+  ${EndIf}
+  SetErrorLevel 2
+  Abort
+FunctionEnd
+
 Section Install
   ; The updater of the old version ends; the controller goes on and is never stopped here.
   !insertmacro Run '"$SYSDIR\net.exe" stop EvtivityLcUpdater'
+  StrCpy $Updater $Result
 
   ; Windows does not replace a program that runs, but renames it. The leftovers of the last upgrade
   ; are free by now, or go at the next one.
@@ -187,6 +222,7 @@ Section Install
   File /r "${PAYLOAD}/*"
   SetOutPath "$INSTDIR\bin"
   File "${HERE}/evtivity-lc.cmd"
+  File "${HERE}/state-folders.ps1"
   SetOutPath "$INSTDIR\keys"
   File "/oname=release-keys.json" "${KEYS}"
   SetOutPath "$INSTDIR"
@@ -199,21 +235,25 @@ Section Install
   !insertmacro ServiceProgram EvtivityLcUpdater
   SetOutPath "$INSTDIR"
 
+  ; Every user may make folders below ProgramData: refuses ones that are not the administrators',
+  ; closes the rest and makes the missing ones (state-folders.ps1). Nothing before this reads or writes there.
+  !insertmacro Run '${CLI} updater secure-folders'
+  ${If} $Result != 0
+    Call Fail
+  ${EndIf}
+  StrCpy $Configured no
+  ${If} ${FileExists} "$State\config\bootstrap.json"
+    StrCpy $Configured yes
+  ${EndIf}
+
   !insertmacro Service EvtivityLc
   !insertmacro Service EvtivityLcUpdater
-  CreateDirectory "$State\config"
-  CreateDirectory "$State\data"
-  CreateDirectory "$State\updater"
-  CreateDirectory "$State\updates"
-  CreateDirectory "$State\logs"
 
-  ; Gives the folders their rights, opens the ports of a controller that is set up (setup does it for
-  ; a new one), then makes this version ready.
-  !insertmacro Run '${CLI} updater stage-package'
+  ; Opens the ports of a controller that is set up (setup does it for a new one), then makes this
+  ; version ready. secure-folders has just done the folders.
+  !insertmacro Run '${CLI} updater stage-package --from-installer'
   ${If} $Result != 0
-    DetailPrint "The controller could not be made ready."
-    SetErrorLevel 2
-    Abort
+    Call Fail
   ${EndIf}
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -245,21 +285,26 @@ Section Install
   ${If} $Setup == no
     Return
   ${EndIf}
+  StrCpy $0 "--log"
+  ${If} $Port != ""
+    StrCpy $0 '$0 --station-port "$Port"'
+  ${EndIf}
   ${If} $Mode == evtivity
-    !insertmacro Run '${CLI} setup --csms "$Csms" --code "$Code"'
+    !insertmacro Run '${CLI} setup $0 --csms "$Csms" --code "$Code"'
     ${If} $Result == 0
       StrCpy $Finish "The controller has its settings from the CSMS and connects to it. The controller page of the CSMS shows it online."
       Return
     ${EndIf}
   ${Else}
-    !insertmacro Run '${CLI} setup'
+    !insertmacro Run '${CLI} setup $0'
     ${If} $Result == 0
       StrCpy $Finish "The admin page guides you through the setup: the admin password, your CSMS and the stations.$\r$\n$\r$\nThe browser warns about the certificate of the page. That is expected: this computer made it. Continue to the page."
       Return
     ${EndIf}
   ${EndIf}
   ; The files stay: the setup can run again.
-  StrCpy $Finish "The setup did not finish; the details show why. Run it again in a command prompt run as administrator:$\r$\n$\r$\n$\"$INSTDIR\bin\evtivity-lc.cmd$\" setup"
+  StrCpy $Finish "The setup did not finish. The reason is in the file $INSTDIR\setup.log. Run it again in a command prompt run as administrator:$\r$\n$\r$\n$\"$INSTDIR\bin\evtivity-lc.cmd$\" setup"
+  Call SayFinish
   SetErrorLevel 3
 SectionEnd
 
@@ -295,5 +340,8 @@ Section Uninstall
     ; The folder above, when nothing else of EVtivity is in it.
     ReadEnvStr $0 ProgramData
     RMDir "$0\EVtivity"
+    ; What state-folders.ps1 wrote down; it stays as long as the folders do.
+    DeleteRegKey HKLM "Software\EVtivity\Local Controller"
+    DeleteRegKey /ifempty HKLM "Software\EVtivity"
   ${EndIf}
 SectionEnd

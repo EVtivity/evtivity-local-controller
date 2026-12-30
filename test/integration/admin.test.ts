@@ -68,6 +68,32 @@ async function setUp(client: AdminClient): Promise<void> {
   expect(signIn.status).toBe(303);
 }
 
+describe('admin page status', () => {
+  it('says what became of the messages of a store set aside, from the first start on (I8)', async () => {
+    await start();
+    if (lc === undefined) throw new Error('no controller');
+    const { dir, storeKey } = lc;
+    await lc.controller.stop();
+    const aside = join(dir, 'store-set-aside-2027-01-02T03-04-05-000Z');
+    mkdirSync(aside);
+    writeFileSync(join(aside, 'lc.db'), 'no store');
+    lc = await startTestController({
+      pki,
+      mode: 'universal',
+      admin: true,
+      csmsUrl: 'wss://127.0.0.1:1/ocpp',
+      reuse: { dir, storeKey },
+    });
+    const client = new AdminClient(lc.controller.adminPort ?? 0, pki.caCert);
+    await setUp(client);
+    const { body } = await client.send('GET', '/');
+    expect(body).toContain(
+      'store-set-aside-2027-01-02T03-04-05-000Z: its messages could not be read',
+    );
+    expect(body).not.toContain('taken over at the next start');
+  });
+});
+
 describe('admin page first run and sign-in (plan 5.4, Task 17)', () => {
   it('takes the first-run code once, refuses a wrong code and a weak password, removes the file', async () => {
     const client = await start();

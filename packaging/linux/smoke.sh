@@ -8,6 +8,8 @@
 #      next run), REUSE=1 (uses them). MODES (default "universal evtivity").
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+[ "$(git rev-parse --is-shallow-repository)" = false ] ||
+  { echo "needs the whole history: git fetch --unshallow (fetch-depth: 0 in a workflow)"; exit 1; }
 images=("$@")
 [ $# -gt 0 ] || images=(debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 rockylinux/rockylinux:9 fedora:43)
 host=$(docker info --format '{{.Architecture}}')
